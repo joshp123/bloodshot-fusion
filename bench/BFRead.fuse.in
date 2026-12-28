@@ -1,5 +1,5 @@
 -- Internal Fusion render test with no UI or per-frame interprocess calls.
--- AI, GPT-6.3 Astra, 2026.12.28. Use on isolated UHD charts only.
+-- Use on isolated UHD charts only.
 FuRegisterClass("BFRead",CT_Tool,{REGS_Name="BFRead",REGS_Category="BF checks",REG_TimeVariant=true,REG_NoPreCalcProcess=true,REG_NoBlendCtrls=true,REG_NoObjMatCtrls=true,REG_NoMotionBlurCtrls=true})
 function Create()
     Src=self:AddInput("Source","Source",{LINKID_DataType="Image",LINK_Main=1,INP_SendRequest=false,INP_Required=false,INP_AcceptsDoD=false})

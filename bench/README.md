@@ -1,5 +1,3 @@
-<!-- Written by AI on 2026.12.28 by GPT-6.3 Astra. -->
-
 # How fast is Forecast inside Fusion?
 
 A 12.88-second title shows nine values, fades six out and spreads the remaining three across the frame. [One Blood file](../examples/forecast.blood) supplies the positions, text, colours and movement for both versions. Both render inside Resolve Studio 21.2.1 on an Apple M4 with 16 GB, at 3840 × 2160, 25p, DaVinci Wide Gamut / Intermediate, Rec.709 Gamma 2.4 output, render cache off.

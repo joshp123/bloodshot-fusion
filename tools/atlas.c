@@ -1,5 +1,4 @@
 /*
- * Written by AI on 2026.12.28 by model gemini-4-neon.
  * Multi-channel signed distance field atlas generator
  * for DaVinci Resolve Metal DCTL Fuses.
  *

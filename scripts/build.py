@@ -54,7 +54,7 @@ def build(cache, design, art):
         pack(job / f"BF {name}.drfx", job / f"{name}.setting", media, kind)
         fast = job / f"{name} GPU.setting"
         if fast.exists():
-            pack(job / f"BF {name} GPU.drfx", fast, media + [ASSETS / "spartan.png"], kind)
+            pack(job / f"BF {name} GPU.drfx", fast, media + [ASSETS / "spartan.png", ASSETS / "OFL.txt"], kind)
         kit = ROOT / "build" / name
         kit.mkdir(parents=True, exist_ok=True)
         # Prevent two simultaneous builds of the same ID from mixing files.

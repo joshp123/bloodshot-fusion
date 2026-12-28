@@ -1,5 +1,3 @@
-<!-- Written by AI on 2026.12.28 by GPT-6.3 Astra. -->
-
 # From a Blood file to a Resolve clip
 
 | Change | Where it belongs |
