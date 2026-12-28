@@ -29,8 +29,8 @@ The [ready-made kits](kits) target **Resolve Studio 21.2.1 on Apple silicon, UHD
 ./scripts/fusion install kits/Forecast --gpu
 ./scripts/fusion install kits/Passage
 ./scripts/fusion install kits/Typeset
-./scripts/fusion install kits/Tweet
-./scripts/fusion install kits/Tweet --gpu
+./scripts/fusion install kits/Twitter
+./scripts/fusion install kits/Twitter --gpu
 ```
 
 3. Open Resolve. In **Edit → Effects → Titles**, search for **BF Forecast**. Drag it above footage, extend it to 13 seconds, then change **08:00 (%)** under Values. The number and bar move together. Move **Focus at (s)** earlier to bring the three selected columns forward. For a five-second title, move it to 2 seconds.
@@ -42,8 +42,8 @@ The installer copies the selected package into the user's Resolve Fusion/Templat
 
 | Design | Use it for | What stays editable |
 | --- | --- | --- |
-| [Tweet](examples/tweet.blood) | A post with a linked original on a real still clip | Quote, picture, views, Community Note, timing and framing |
-| [Typeset](examples/typeset.blood) | A post and quotation written with native Text+ | Both names, handles, initials and texts. The card fits the wrapped lines |
+| [Twitter](examples/tweet.blood) | A real capture with its quoted original | Reading order, scrolling, pinned author, picture, views, Community Note and placement |
+| [Typeset](examples/typeset.blood) | An authored quotation in native Text+ | Both names, handles, initials and texts. The card fits the wrapped lines |
 | [Forecast](examples/forecast.blood) | A series that narrows to a few observations | Heading, station, date, labels, values, focus time |
 | [Earthrise](examples/earthrise.blood) | A detail in a real photograph | Headline, move time, zoom, media. The locator follows the photograph |
 | [Passage](examples/passage.blood) | Reading from an actual still clip | Reading range, first hold, travel time, size, position, background opacity and underline |
@@ -57,11 +57,9 @@ The installer copies the selected package into the user's Resolve Fusion/Templat
 
 ### Tweets and quotes
 
-[![Fictional weather data displayed by the Typeset title](docs/media/typeset.png)](docs/tweets.md)
+Use **BF Twitter** for a real post. It displays the original browser pixels, including the avatar, type, icons, quote border and nested preview. The full quoted original can be a second Media Pool still. You can scroll from one reading position to another without retyping the post.
 
-For a native text layout, drag **BF Typeset** from Titles, open the Inspector and change the text in either post. Try **Show → Tweet only**. Fusion measures the text and closes the gap.
-
-For a real capture, [attach BF Tweet](docs/tweets.md#use-a-real-post) to the still. The agent measures the parts once. The editor can then show the embedded quote first or switch to the full quoted original. The native and GPU effects share those controls.
+At 100% in UHD, windows that fit the available space use one source pixel per output pixel. Larger windows scale down. [Placement, controls and pixel comparison](docs/tweets.md) cover both the stock and GPU implementations. The separate [Typeset](examples/typeset.blood) title is for text you write yourself.
 
 ## How fast?
 

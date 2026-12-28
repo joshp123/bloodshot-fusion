@@ -7,7 +7,7 @@ FuRegisterClass("__TYPE__", CT_SourceTool, {
 })
 local params=[[
     int w,h;
-    float cx,cy,hw,hh,radius,iw,ih,top,stride;
+    float cx,cy,hw,hh,radius,iw,ih,top,stride,skip,pin,feather;
     float end1,end2,end3,end4,end5,end6,end7,end8;
     float dy1,dy2,dy3,dy4,dy5,dy6,dy7,dy8;
     float r,g,b,a;
@@ -24,6 +24,8 @@ __DEVICE__ float4 scan(__TEXTURE2D__ img, float x, float y, float4 t) {
     return _tex2DVec4(img,x-1.0f,y)*t.x + _tex2DVec4(img,x+t.w,y)*t.y + _tex2DVec4(img,x+2.0f,y)*t.z;
 }
 __DEVICE__ float4 sample_type(__TEXTURE2D__ img, float x, float y, float step) {
+    // Bypass reconstruction at the native pixel grid.
+    if (step==1.0f && x==_floorf(x)+0.5f && y==_floorf(y)+0.5f) return _tex2DVec4(img,x,y);
     if (step > 1.33f) {
         // Integrate over the screen pixel when a whole post is fitted.
         int n=(step>3.5f)?4:((step>2.25f)?3:2);
@@ -52,15 +54,19 @@ __KERNEL__ void __TYPE__Kernel(__CONSTANTREF__ __TYPE__Params *p, __TEXTURE2D__ 
         float delta=line<p->end1?p->dy1:line<p->end2?p->dy2:line<p->end3?p->dy3:
                     line<p->end4?p->dy4:line<p->end5?p->dy5:line<p->end6?p->dy6:
                     line<p->end7?p->dy7:p->dy8;
-        float sy=line+delta;
+        float sy=(line-p->skip<p->pin)?line-p->skip:line+delta;
         float4 paper=sample_type(img,p->iw*0.5f+dx*p->stride,p->ih-sy,p->stride);
-        if (line>=p->end8) paper=_tex2DVec4(img,1.5f,1.5f);
+        if (p->feather>0.0f) {
+            float v=sat((p->hh-_fabs(dy))/p->feather);
+            float mix=v*v*(3.0f-2.0f*v);
+            paper=paper*mix+_tex2DVec4(img,1.5f,1.5f)*(1.0f-mix);
+        }
         bg=bg*(1.0f-coverage)+paper*coverage;
     }
     _tex2DVec4Write(result,x,y,bg);
 }
 ]]
-local min,max=math.min,math.max
+local min,max,floor=math.min,math.max,math.floor
 local function iif(c,a,b) if c then return a end return b end
 local function linear(v)
     if v<0.0812428583 then return v/4.5 end
@@ -91,7 +97,7 @@ function Process(req)
     local w,h=math.floor(Width/Scale+0.5),math.floor(Height/Scale+0.5)
     local attrs={IMG_Document=self.Comp,IMG_Width=w,IMG_Height=h,IMG_XScale=XAspect,IMG_YScale=YAspect,
         IMAT_OriginalWidth=Width,IMAT_OriginalHeight=Height,IMG_Quality=not req:IsQuick(),
-        IMG_MotionBlurQuality=not req:IsNoMotionBlur(),IMG_Depth=7,IMG_NoData=req:IsPreCalc()}
+        IMG_MotionBlurQuality=not req:IsNoMotionBlur(),IMG_Depth=8,IMG_NoData=req:IsPreCalc()}
     if not req:IsStampOnly() then attrs.IMG_ProxyScale=1 end
     if req:IsPreCalc() then Output:Set(req,Image(attrs)) return end
     local Fields,Beats={},{}
@@ -116,7 +122,7 @@ __ROWS__
     -- first affected frame. Progress advancing off screen need not redraw.
     local key={tostring(self.Comp),tostring(self),w,h,Width,Height,Scale,XAspect,YAspect,
         req:IsQuick() and 1 or 0,req:IsNoMotionBlur() and 1 or 0,Fields.FBackground}
-    for _,v in ipairs({Beats.KX,Beats.KW,Beats.KH,Beats.KTop,Beats.KScale}) do
+    for _,v in ipairs({Beats.KX,Beats.KW,Beats.KH,Beats.KTop,Beats.KScale,Beats.KEdge,Beats.KPin,Beats.KSkip,Beats.KFeather,Beats.KLinked}) do
         key[#key+1]=string.format("%.17g",v)
     end
     for i=1,#rows do key[#key+1]=string.format("%.17g,%.17g",rows[i],offsets[i]) end
@@ -130,11 +136,12 @@ __ROWS__
     local node=assert(DVIPComputeNode(req,"__TYPE__Kernel",shader,"__TYPE__Params",params))
     local p=node:GetParamBlock(params)
     p.w=w; p.h=h; p.iw=src.Width; p.ih=src.Height
-    p.cx=Beats.KX*w/960; p.cy=h*(1-__HEIGHT__/540)
+    p.cx=Beats.KX*w/960; p.cy=h-(Beats.KEdge+Beats.KH*0.5)*h/540
     p.hw=Beats.KW*w/1920; p.hh=Beats.KH*h/1080
     p.radius=__RADIUS__*min(p.hw,p.hh)
+    p.pin=Beats.KPin*factor; p.skip=Beats.KSkip*factor; p.feather=Beats.KFeather*h
     p.stride=960*factor/(w*Beats.KScale); p.top=Beats.KTop*h/540
-    p.r=paper[1]; p.g=paper[2]; p.b=paper[3]; p.a=Fields.FBackground
+    p.r=paper[1]; p.g=paper[2]; p.b=paper[3]; p.a=__BACKDROP__
     for i=1,8 do
         p["end"..i]=rows[i] or rows[#rows]
         p["dy"..i]=offsets[i] or 0

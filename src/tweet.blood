@@ -9,13 +9,14 @@ pub struct Tweet {
     height: f64 = 350.0
     center_y: f64 = 205.0
     margin: f64 = 38.0
-    radius: f64 = 0.058
+    radius: f64 = 0.0
+    backdrop: str = "Blue"
     text: Option<Exchange> = .None
 }
 
 pub fn Scene.menu(mut s: Scene,id: str,label: str,items: Vec<str>,default_index:f64) {
     let _ = s.slider(id, label:label.clone(),initial:default_index,low:0.0,high:(items.len()-1).to_f64(),
-        choices:items.clone(), whole:true)
+        choices:items.clone(), whole:true, buttons:s.post.is_some())
 }
 priv fn Scene.switcher(mut s: Scene,id: str,label: str) {
     let _ = s.slider(id,label:label.clone(),initial:1.0,low:0.0,high:1.0,toggle:true)
@@ -36,56 +37,70 @@ pub fn Scene.tweet(mut s: Scene, style: Tweet) {
         return
     }
     s.post = .Some(style.clone())
-    s.menu("Show","Show",["Tweet with quote","Tweet only","Quote first","Quote only"],0.0)
-    s.menu("View","Reading",["Fit","Scroll","Excerpt"],0.0)
-    s.menu("Place","Placement",["Centre","Left","Right"],0.0)
-    s.menu("Background","Background",["Over camera","Solid"],0.0)
-    s.slider("Size",label:"Size (%)",initial:100.0,low:20.0,high:100.0)
-    let hold = s.slider("Hold",label:"First hold (s)",initial:1.5,low:0.0,high:60.0)
-    let travel = s.slider("Travel",label:"Move (s)",initial:1.2,low:0.04,high:30.0)
+    s.menu("Show", "Show", [
+        "Fit tweet with quote", "Tweet only", "Quote first, then tweet",
+        "Scroll quoted original", "Fit quoted original", "Tweet first, then quote",
+        "Scroll tweet", "Scroll to picture"
+    ],0.0)
+    let hold = s.slider("Hold",label:"First hold (s)",initial:3.0,low:0.0,high:60.0)
+    let travel = s.slider("Travel",label:"Scroll time (s)",initial:1.4,low:0.04,high:30.0)
     s.switcher("Picture","Picture")
-    s.switcher("Note","Community note")
-    s.switcher("Views","Views")
+    s.switcher("Note","Community Note")
+    s.slider("Pin",label:"Pin author",initial:0.0,low:0.0,high:1.0,toggle:true)
+    s.switcher("Views","Views and stats")
+    s.menu("Place","Placement",["Centre","Left","Right"],0.0)
+    s.menu("Background","Background",["Over camera",style.backdrop.clone()],0.0)
+    s.slider("Size",label:"Size (%)",initial:100.0,low:20.0,high:100.0)
     for id in ["SourceWidth","HeaderEnd","BodyEnd","PictureEnd","QuoteEnd","NoteEnd","SourceHeight",
-               "ExcerptTop","ExcerptEnd","QuoteCut","QuoteTail","LinkedWidth","LinkedHeight","LinkedFooter"] {
+               "First","Landing","Stop","Preview","LinkedWidth","LinkedHeight","LinkedFooter",
+               "QuoteFirst","QuoteLanding","QuoteStop"] {
         s.slider(id,label:id.clone(),initial:0.0,low:0.0,high:100000.0,public_input:false)
     }
     s.transition("Move",hold,travel,0.0,.Smoothstep)
 
-    // The full linked original and the compact preview inside this post
-    // are different sources. The linked original wins in Quote only.
-    s.measure("Quoted","iif(Fields.FQuoteEnd>Fields.FPictureEnd,1,0)")
-    s.measure("Alone","iif(Fields.FShow==3,Beats.KQuoted,0)")
-    s.measure("Linked","iif(Fields.FLinkedWidth>0,Beats.KAlone,0)")
-    s.measure("Excerpt","iif(Fields.FView==2,1-Beats.KAlone,0)")
-    s.measure("Start","iif(Beats.KExcerpt==1,Fields.FExcerptTop,Fields.FHeaderEnd)")
-    s.measure("End","iif(Beats.KExcerpt==1,Fields.FExcerptEnd,Fields.FBodyEnd)")
-    s.measure("Head","Fields.FHeaderEnd*(1-Beats.KAlone)")
-    s.measure("Text","(Beats.KEnd-Beats.KStart)*(1-Beats.KAlone)")
-    s.measure("Picture","(Fields.FPictureEnd-Fields.FBodyEnd)*Fields.FPicture*(1-Beats.KAlone)")
-    s.measure("Include","iif(Fields.FShow==1,0,1-Beats.KLinked)")
-    s.measure("Cut","iif(Beats.KExcerpt==1,Fields.FQuoteCut,Fields.FQuoteEnd)")
-    s.measure("Lead","(Beats.KCut-Fields.FPictureEnd)*Beats.KInclude")
-    s.measure("Tail","(Fields.FQuoteEnd-Fields.FQuoteTail)*Beats.KExcerpt*Beats.KInclude")
-    s.measure("Quote","Beats.KLead+Beats.KTail")
-    s.measure("Note","(Fields.FNoteEnd-Fields.FQuoteEnd)*Fields.FNote*(1-Beats.KAlone)")
-    s.measure("Footer","(Fields.FSourceHeight-Fields.FNoteEnd)*Fields.FViews*(1-Beats.KAlone)")
-    s.measure("Original","iif(Fields.FViews==1,Fields.FLinkedHeight,Fields.FLinkedFooter)*Beats.KLinked")
-    s.measure("Before","Beats.KHead+Beats.KText+Beats.KPicture")
+    // One contiguous source for the ordinary case. A removed part moves
+    // subsequent parts up. It never changes type, spacing or the nested post.
+    s.measure("Linked","iif((Fields.FShow==3 or Fields.FShow==4) and Fields.FLinkedWidth>0,1,0)")
     s.measure("Width","max(1,iif(Beats.KLinked==1,Fields.FLinkedWidth,Fields.FSourceWidth))")
-    s.measure("Pad","iif(Beats.KFooter+Beats.KOriginal>0,0,Beats.KWidth*0.018)")
-    s.measure("Total","max(1,Beats.KBefore+Beats.KQuote+Beats.KNote+Beats.KFooter+Beats.KOriginal+Beats.KPad)")
+    s.measure("Text","Fields.FBodyEnd*(1-Beats.KLinked)")
+    s.measure("Picture","(Fields.FPictureEnd-Fields.FBodyEnd)*Fields.FPicture*(1-Beats.KLinked)")
+    s.measure("Quote","(Fields.FQuoteEnd-Fields.FPictureEnd)*iif(Fields.FShow==1,0,1-Beats.KLinked)")
+    s.measure("Note","(Fields.FNoteEnd-Fields.FQuoteEnd)*Fields.FNote*(1-Beats.KLinked)")
+    s.measure("Footer","(Fields.FSourceHeight-Fields.FNoteEnd)*Fields.FViews*(1-Beats.KLinked)")
+    s.measure("Original","iif(Fields.FViews==1,Fields.FLinkedHeight,Fields.FLinkedFooter)*Beats.KLinked")
+    s.measure("Before","Beats.KText+Beats.KPicture")
+    s.measure("Total","max(1,Beats.KBefore+Beats.KQuote+Beats.KNote+Beats.KFooter+Beats.KOriginal)")
+
+    // Stops are whitespace boundaries in the original PNG. Rebase a
+    // boundary into the visible stack if an earlier section is switched off.
+    s.measure("Photo","iif(Fields.FShow==7 and Beats.KPicture>0,1,0)")
+    s.measure("Reveal","iif((Fields.FShow==2 or Fields.FShow==5) and Beats.KQuote>0,1,0)")
+    s.measure("Moving","iif(Fields.FShow==3 and Beats.KLinked==1,1,iif(Fields.FShow==6,1,Beats.KPhoto+Beats.KReveal))")
+    s.measure("Pin","iif(Fields.FShow>=6,Fields.FHeaderEnd*Fields.FPin,0)")
+    s.measure("First","min(Beats.KTotal,iif(Beats.KLinked==1,Fields.FQuoteFirst,min(Fields.FFirst,iif(Beats.KPhoto==1,Beats.KText,Beats.KBefore))))")
+    s.measure("Target","iif(Beats.KPhoto==1,Beats.KText,iif(Fields.FShow==6,Fields.FLanding,Fields.FPreview))")
+    s.measure("Rebased","Beats.KTarget-(1-Fields.FPicture)*min(max(0,Beats.KTarget-Fields.FBodyEnd),Fields.FPictureEnd-Fields.FBodyEnd)")
+    s.measure("Landing","iif(Beats.KLinked==1,Fields.FQuoteLanding,iif(Beats.KRebased>=Beats.KTotal,0,Beats.KRebased))")
+    s.measure("Bottom","min(Beats.KTotal,iif(Beats.KLinked==1,Fields.FQuoteStop,iif(Beats.KPhoto==1,Beats.KBefore,iif(Fields.FShow==6,Fields.FStop,Beats.KTotal))))")
+    s.measure("Offset","max(0,Beats.KLanding-Beats.KPin)*Beats.KMoving")
+    s.measure("Rows","iif(Beats.KMoving==0,Beats.KTotal,Beats.KFirst)")
+    s.measure("Last","iif(Beats.KMoving==0,Beats.KTotal,max(1,Beats.KBottom-Beats.KOffset))")
+    s.measure("Progress","Beats.KMoving*iif(Fields.FShow==2,1-Beats.KMove,Beats.KMove)")
+    s.measure("Skip","Beats.KOffset*Beats.KProgress")
+
+    // The full-size UHD path is exactly one source texel per output pixel.
+    // Quantise only the two resting positions, never the interpolated move.
     s.measure("Limit","iif(Fields.FPlace==0,${style.width},${style.side_width})")
-    s.measure("Fit","min(Beats.KLimit/Beats.KWidth,${style.height}/Beats.KTotal)")
-    s.measure("Scale","Fields.FSize*0.01*iif(Fields.FView==1,Beats.KLimit/Beats.KWidth,Beats.KFit)")
-    s.measure("Frame","min(Beats.KTotal,${style.height}*Fields.FSize*0.01/max(0.000001,Beats.KScale))")
-    s.measure("First","iif(Fields.FShow==2,Beats.KQuoted*(1-Beats.KMove),0)")
-    s.measure("Visible","Beats.KFrame-Beats.KFirst*max(0,Beats.KFrame-Beats.KQuote)")
-    s.measure("Scroll","iif(Fields.FShow==2,Beats.KFirst*Beats.KBefore,Beats.KMove*(Beats.KTotal-Beats.KFrame))")
+    s.measure("Scale","Fields.FSize*0.01*min(0.25,Beats.KLimit/Beats.KWidth,${style.height}/max(1,Beats.KRows,Beats.KLast))")
     s.measure("W","Beats.KWidth*Beats.KScale")
-    s.measure("H","Beats.KVisible*Beats.KScale")
-    s.measure("X","480+(480-${style.margin}-${style.side_width}/2)*iif(Fields.FPlace==0,0,iif(Fields.FPlace==1,-1,1))")
-    s.measure("Top","${style.center_y}-Beats.KH/2-Beats.KScroll*Beats.KScale")
+    s.measure("H","(Beats.KRows+(Beats.KLast-Beats.KRows)*Beats.KProgress)*Beats.KScale")
+    s.measure("Left","iif(Fields.FPlace==0,480-Beats.KW/2,iif(Fields.FPlace==1,${style.margin},960-${style.margin}-Beats.KW))")
+    s.measure("X","floor(Beats.KLeft*4+0.5)/4+Beats.KW/2")
+    s.measure("A","floor(${style.center_y*4.0}-Beats.KRows*Beats.KScale*2+0.5)/4")
+    s.measure("B","floor(${style.center_y*4.0}-Beats.KLast*Beats.KScale*2+0.5)/4")
+    s.measure("Edge","iif(Beats.KPin>0,min(Beats.KA,Beats.KB),Beats.KA+(Beats.KB-Beats.KA)*Beats.KProgress)")
+    s.measure("Top","Beats.KEdge-Beats.KSkip*Beats.KScale")
+    s.measure("Feather","0.022*Beats.KMoving*min(1,Beats.KMove*8,(1-Beats.KMove)*8)")
 }
 
 pub fn Graph.tweet_input(mut g: Graph,id:str,caption:str,y:i64) {
@@ -97,23 +112,28 @@ pub fn Graph.tweet_input(mut g: Graph,id:str,caption:str,y:i64) {
     g.add("Still$id",kind:"TimeStretcher",x:-220,y:y,inputs:"Input=${image(id)},SourceTime=${expr("comp.RenderStart")}")
 }
 
-/// The same ordered stack drives the native Merge chain and the GPU row table.
+/// One layout for the native graph and the GPU row table.
 pub struct Band { name: str, start: str, y: str }
 pub fn tweet_bands() -> Vec<Band> {
     [
-        Band {name:"Head", start:"0", y:"0"},
-        Band {name:"Text", start:"Beats.KStart", y:"Beats.KHead"},
-        Band {name:"Picture", start:"Fields.FBodyEnd", y:"Beats.KHead+Beats.KText"},
-        Band {name:"Lead", start:"Fields.FPictureEnd", y:"Beats.KBefore"},
-        Band {name:"Tail", start:"Fields.FQuoteTail", y:"Beats.KBefore+Beats.KLead"},
+        Band {name:"Text", start:"0", y:"0"},
+        Band {name:"Picture", start:"Fields.FBodyEnd", y:"Beats.KText"},
+        Band {name:"Quote", start:"Fields.FPictureEnd", y:"Beats.KBefore"},
         Band {name:"Note", start:"Fields.FQuoteEnd", y:"Beats.KBefore+Beats.KQuote"},
         Band {name:"Footer", start:"Fields.FNoteEnd", y:"Beats.KBefore+Beats.KQuote+Beats.KNote"},
         Band {name:"Original", start:"0", y:"0"}
     ]
 }
 
-/// Read exactly one part of a source, translated to the next free row.
-/// A hidden part contributes zero height to every following part.
+/// The full image runs through one transform. This avoids filtering the
+/// two sides of a seam independently. Corrections only fill closed gaps.
+priv fn Graph.whole(mut g:Graph,id:str,under:str,src:str,y:i64,mix:str) {
+    let point = expr("Point(Beats.KX/960,1-(Beats.KTop+self.Foreground.OriginalHeight*Beats.KScale/2)/540)")
+    let size = expr("Beats.KScale*Blank.Width/960")
+    g.add(id,kind:"Merge",x:240,y:y,
+        inputs:"Background=${image(under)},Foreground=${image(src)},Center=$point,Size=$size,Blend=${expr(mix)},FilterMethod=Input{Value=9},PerformDepthMerge=Input{Value=0}")
+}
+
 priv fn Graph.strip(mut g: Graph,under:str,part:str,src:str,y:i64,start:str,at:str) -> str {
     let h = "Beats.K$part"
     let center = expr("Point(Beats.KX/960,1-(Beats.KTop+(($at)+$h/2)*Beats.KScale)/540)")
@@ -122,7 +142,7 @@ priv fn Graph.strip(mut g: Graph,under:str,part:str,src:str,y:i64,start:str,at:s
         inputs:"MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$center,Width=${expr("Beats.KW/960")},Height=$height")
     let place = expr("Point(Beats.KX/960,1-(Beats.KTop+(($at)-($start)+self.Foreground.OriginalHeight/2)*Beats.KScale)/540)")
     let size = expr("Beats.KScale*Blank.Width/960")
-    let alpha = expr("iif($h>0,1,0)")
+    let alpha = expr("iif($h>0 and ($start)~=($at),1,0)")
     g.add("Place$part",kind:"Merge",x:250,y:y,
         inputs:"Background=${image(under)},Foreground=${image(src)},Center=$place,Size=$size,Blend=$alpha,FilterMethod=Input{Value=9},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$part\",Source=\"Mask\"}")
     "Place$part"
@@ -130,22 +150,31 @@ priv fn Graph.strip(mut g: Graph,under:str,part:str,src:str,y:i64,start:str,at:s
 
 pub fn Graph.render_tweet(mut g: Graph,style:Tweet,background:str) -> str {
     g.tweet_input("Original","Tweet",160)
-    g.tweet_input("Quoted","Quoted original",660)
-    g.add("Sheet",kind:"Background",x:250,y:0,
-        inputs:"$FRAME,TopLeftRed=Input{Value=1},TopLeftGreen=Input{Value=1},TopLeftBlue=Input{Value=1}")
-    let surface = "Sheet"
-    let y = 90i64
+    g.tweet_input("Quoted","Quoted original",280)
+    g.add("Sheet",kind:"Background",x:240,y:0,
+        inputs:"$FRAME,Depth=Input{Value=8},TopLeftRed=Input{Value=1},TopLeftGreen=Input{Value=1},TopLeftBlue=Input{Value=1}")
+    g.whole("PostPixels","Sheet","StillOriginal",90,"1-Beats.KLinked")
+    g.whole("QuotePixels","PostPixels","StillQuoted",170,"Beats.KLinked")
+    let surface = "QuotePixels"
+    let y = 250i64
     for part in tweet_bands() {
-        let source = if part.name == "Original" {"StillQuoted"} else {"StillOriginal"}
-        surface = g.strip(surface,part.name,source,y,part.start,part.y)
-        y += 80
+        if part.name=="Quote" || part.name=="Note" || part.name=="Footer" {
+            surface = g.strip(surface,part.name,"StillOriginal",y,part.start,part.y)
+            y += 80
+        }
     }
-    let center = expr("Point(Beats.KX/960,1-${style.center_y}/540)")
+    let final = g.strip(surface,"Pin","StillOriginal",y,"0","Beats.KSkip")
+    let center = expr("Point(Beats.KX/960,1-(Beats.KEdge+Beats.KH/2)/540)")
     let width = expr("Beats.KW/960")
     let height = expr("Beats.KH/540")
-    g.add("CardEdge",kind:"RectangleMask",x:540,y:540,
-        inputs:"MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$center,Width=$width,Height=$height,CornerRadius=Input{Value=${style.radius}}")
-    g.add("Card",kind:"Merge",x:540,y:650,
-        inputs:"Background=${image(background)},Foreground=${image(surface)},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"CardEdge\",Source=\"Mask\"}")
+    let mask = "MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$center"
+    g.add("ReadEdge",kind:"RectangleMask",x:480,y:380,
+        inputs:"$mask,Width=Input{Value=1.6},Height=${expr("max(0,Beats.KH/540-1.6*Beats.KFeather)")},SoftEdge=${expr("Beats.KFeather")}")
+    g.add("Reading",kind:"Merge",x:480,y:490,
+        inputs:"Background=${image("Sheet")},Foreground=${image(final)},EffectMask=Input{SourceOp=\"ReadEdge\",Source=\"Mask\"},PerformDepthMerge=Input{Value=0}")
+    g.add("CardEdge",kind:"RectangleMask",x:700,y:380,
+        inputs:"$mask,Width=$width,Height=$height,CornerRadius=Input{Value=${style.radius}}")
+    g.add("Card",kind:"Merge",x:700,y:490,
+        inputs:"Background=${image(background)},Foreground=${image("Reading")},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"CardEdge\",Source=\"Mask\"}")
     "Card"
 }

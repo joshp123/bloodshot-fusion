@@ -1,8 +1,9 @@
-/// One effect, different posts. Frame the evidence below the header and above subtitles.
+/// Use the actual capture and the linked original, including their fonts and icons.
 namespace bloodshot.fusion
 
 priv fn design() -> Scene {
-    let s = Scene { id: "Tweet" }
-    s.tweet(paper: rgb(0x2240DC), width: 728.0, side_width: 564.0, height: 356.0, center_y: 203.0)
+    let s = Scene { id: "Twitter" }
+    s.tweet(paper: rgb(0x2240DC), width: 540.0, side_width: 540.0,
+        height: 364.0, center_y: 192.25, margin: 32.5)
     move s
 }

@@ -15,8 +15,14 @@ def instance(clip):
         raise ValueError("Expected one Bloodshot Fusion group on the clip")
     comp, group = choices[0]
     original = comp.FindTool("Original")
-    if original and original.GetInput("MediaID") != clip.GetMediaPoolItem().GetMediaId():
-        raise ValueError("Clip changed. Rebind the full resolution original in Source.")
+    if original:
+        source_ids = {original.GetInput("MediaID")}
+        quoted = comp.FindTool("Quoted")
+        if quoted:
+            source_ids.add(quoted.GetInput("MediaID"))
+        media = clip.GetMediaPoolItem()
+        if not media or not media.GetMediaId() or media.GetMediaId() not in source_ids:
+            raise ValueError("Clip changed. Check the bound capture in Source.")
     return comp, group
 
 

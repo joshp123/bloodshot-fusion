@@ -75,8 +75,9 @@ priv fn gpu(s: Scene, template: str, metrics: str) -> (str, str) {
         }
         fuse = std.text.replace(fuse, "__ROWS__",rows)
         fuse = std.text.replace(fuse, "__PAPER__",card.paper.gpu())
-        fuse = std.text.replace(fuse, "__HEIGHT__","${card.center_y}")
+        fuse = std.text.replace(fuse, "__BACKDROP__",if s.plates.len() == 0 {"Fields.FBackground"} else {"0"})
         fuse = std.text.replace(fuse, "__RADIUS__","${card.radius}")
+        if s.plates.len() > 0 { return (g.composite(s, "Canvas", true), move fuse) }
         return (g.group("BF${s.id}Fast","Canvas"),move fuse)
     }
     fuse = std.text.replace(fuse, "__DRAW__", draw)

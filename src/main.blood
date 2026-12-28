@@ -8,7 +8,7 @@ priv fn compile(scene: Scene) needs { std.sys.Fs, bloodshot.Host, bloodshot.Text
         fail bloodshot.err(.Cli, "The native Text+ design needs a standalone title")
     }
     let card = scene.post.is_some()
-    let fast = !scene.stock_only && !scene.input.is_some() && (!card || (scene.plates.len() == 0 && scene.draws.len() == 0))
+    let fast = !scene.stock_only && !scene.input.is_some() && (!card || scene.draws.len() == 0)
     if fast && !card { scene.validate_type()? }
     try {
         std.sys.Fs.write_atomic("name",scene.id)?

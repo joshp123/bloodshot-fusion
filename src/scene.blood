@@ -30,6 +30,7 @@ pub struct Slider {
     page: str = "Controls", whole: bool = false
     choices: Vec<str> = []
     toggle: bool = false
+    buttons: bool = false
     public_input: bool = true
 }
 pub struct Lettering { label: str, initial: str, page: str = "Copy", lines: u64 = 1 }

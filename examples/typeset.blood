@@ -11,7 +11,7 @@ priv fn design() -> Scene {
         author: "Field Station", handle: "@station.example", initial: "F", accent: rgb(0xE96732)
         text: "Rain probability for Sunday\n14:00   72%      16:00   86%      20:00   38%"
     }
-    s.tweet(paper: rgb(0x102A3A), width: 712.0, height: 394.0, center_y: 244.0,
+    s.tweet(paper: rgb(0x102A3A), width: 712.0, radius: 0.058, height: 394.0, center_y: 244.0,
         text: .Some(Exchange { tweet: report, quote: forecast }))
     move s
 }

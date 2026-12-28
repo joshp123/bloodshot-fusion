@@ -79,13 +79,18 @@ pub fn Graph.composite(mut g: Graph, s: Scene, drawing: str, accelerated: bool) 
     let name = if accelerated { "BF${s.id}Fast" } else { "BF${s.id}" }
     if s.plates.len() == 0 && !s.effect() {return g.group(name, drawing)}
     let owner = if accelerated {"Canvas"} else {"Fields"}
-    if accelerated {g.timing(s, owner)}
+    if accelerated && !s.post.is_some() {g.timing(s, owner)}
     let blank = if s.input is .Some(view) {
         "TopLeftRed=Input{Value=${view.paper.r}},TopLeftGreen=Input{Value=${view.paper.g}},TopLeftBlue=Input{Value=${view.paper.b}},TopLeftAlpha=${expr(view.opacity.code)}"
+    } else if s.post.is_some() && s.plates.len()>0 {
+        "TopLeftAlpha=Input{Value=0}"
     } else if s.post is .Some(card) {
         "TopLeftRed=Input{Value=${card.paper.r}},TopLeftGreen=Input{Value=${card.paper.g}},TopLeftBlue=Input{Value=${card.paper.b}},TopLeftAlpha=${expr("Fields.FBackground")}"
     } else {"TopLeftAlpha=Input{Value=0}"}
-    g.add("Blank",kind:"Background", x:0, y:960, inputs:"$FRAME,$blank")
+    // Avoid a 16-bit integer intermediate in managed projects. It rounds
+    // antialiased glyph edges before the display transform can restore them.
+    let depth = if s.post.is_some() {"Depth=Input{Value=8},"} else {""}
+    g.add("Blank",kind:"Background", x:0, y:960, inputs:"$FRAME,${depth}$blank")
     let lower = "Blank"
     for i in 0..s.plates.len() {
         let layer = s.plates[i]
@@ -108,8 +113,9 @@ pub fn Graph.composite(mut g: Graph, s: Scene, drawing: str, accelerated: bool) 
         let y = plate_expr(p.y(p.height_px.to_f64()/2.0),owner)
         let centre = expr("Point(($x)/960,1-($y)/540)")
         let scale = expr("(${plate_expr(p.scale, owner)})*self.Background.OriginalWidth/960")
+        let blend = if s.post.is_some() {"Blend=${expr("$owner.FBackground")},"} else {""}
         g.add("View$id",kind:"Merge",x:180,y:row,
-            inputs:"Background=${image(lower)},Foreground=${image("Still$id")},Center=$centre,Size=$scale,FilterMethod=Input{Value=8},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$id\",Source=\"Mask\"}")
+            inputs:"Background=${image(lower)},Foreground=${image("Still$id")},Center=$centre,Size=$scale,${blend}FilterMethod=Input{Value=8},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$id\",Source=\"Mask\"}")
         lower = "View$id"
     }
     if s.input is .Some(view) {
@@ -117,7 +123,7 @@ pub fn Graph.composite(mut g: Graph, s: Scene, drawing: str, accelerated: bool) 
         lower = "ShowSource"
     }
     g.convert("MediaColour",lower)
-    let media = if s.post is .Some(card) { g.render_tweet(card,"MediaColour") } else {"MediaColour"}
+    let media = if accelerated {"MediaColour"} else if s.post is .Some(card) { g.render_tweet(card,"MediaColour") } else {"MediaColour"}
     if drawing == "" {return g.group(name,media)}
     g.add("Composite",kind:"Merge",x:1220,y:420,
         inputs:"Background=${image(media)},Foreground=${image(drawing)},PerformDepthMerge=Input{Value=0}")
