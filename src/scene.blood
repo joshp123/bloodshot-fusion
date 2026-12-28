@@ -1,0 +1,133 @@
+/// One layout shared by editable Shapes and the tiled GPU operator.
+/// Design coordinates use the top left of a 960 by 540 picture. Type sits on a baseline.
+namespace bloodshot.fusion
+
+@derive(Copy)
+pub struct Ink { r: f64, g: f64, b: f64 }
+
+priv fn rgb(hex: u32) -> Ink {
+    Ink {
+        r: ((hex >> 16) & 255).to_f64() / 255.0
+        g: ((hex >> 8) & 255).to_f64() / 255.0
+        b: (hex & 255).to_f64() / 255.0
+    }
+}
+
+/// A numeric expression in the small arithmetic subset common to Fusion and Lua.
+/// Only the generator writes expressions. User strings are always values.
+pub struct Scalar { code: str }
+priv fn n(v: f64) -> Scalar { Scalar { code: "$v" } }
+pub fn Scalar.plus(a: Scalar, b: Scalar) -> Scalar { Scalar { code: "(${a.code}+${b.code})" } }
+pub fn Scalar.minus(a: Scalar, b: Scalar) -> Scalar { Scalar { code: "(${a.code}-(${b.code}))" } }
+pub fn Scalar.times(a: Scalar, b: Scalar) -> Scalar { Scalar { code: "((${a.code})*(${b.code}))" } }
+pub fn Scalar.between(t: Scalar, start: f64, end: f64) -> Scalar {
+    if start == end { return n(start) }
+    n(start).plus(t.times(n(end - start)))
+}
+
+pub struct Slider {
+    label: str, initial: f64, low: f64, high: f64
+    page: str = "Controls", whole: bool = false
+}
+pub struct Lettering { label: str, initial: str, page: str = "Copy" }
+pub enum Field { Number { slider: Slider }, Words { edit: Lettering } }
+pub struct Control { id: str, field: Field }
+pub enum Copy {
+    Fixed { value: str }
+    Live { id: str }
+    Percent { value: Scalar }
+}
+priv fn fixed(value: str) -> Copy { .Fixed { value: value.clone() } }
+pub struct Block {
+    x: Scalar, y: Scalar, w: Scalar, h: Scalar, ink: Ink
+    opacity: Scalar = Scalar { code: "1" }
+}
+pub struct TypeLine {
+    x: Scalar, y: Scalar, size: Scalar, text: Copy, ink: Ink
+    max_width: f64 = 0.0, max_size: f64 = 0.0
+    opacity: Scalar = Scalar { code: "1" }
+}
+pub enum Mark { Box { shape: Block }, Label { line: TypeLine } }
+pub struct Draw { id: str, mark: Mark }
+pub struct Channel { id: str, value: Scalar }
+pub struct Scene {
+    id: str
+    fps: u64 = 25
+    stock_only: bool = false
+    font: str = "League Spartan", style: str = "ExtraBold"
+    input: Option<Projection> = .None
+    controls: Vec<Control> = []
+    channels: Vec<Channel> = []
+    draws: Vec<Draw> = []
+    plates: Vec<Layer> = []
+}
+
+priv fn check_id(id: str) {
+    assert id.len() > 0
+    let first = true
+    for cp in id.chars() {
+        if first {
+            assert cp >= 65
+            first = false
+        }
+        assert (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57)
+    }
+}
+
+pub fn Scene.control(mut s: Scene, id: str, move field: Field) {
+    check_id(id)
+    for c in s.controls { assert c.id != id }
+    s.controls.push(Control { id: id.clone(), field: move field })
+}
+pub fn Scene.slider(mut s: Scene, id: str, opts: Slider) -> Scalar {
+    assert opts.low <= opts.initial && opts.initial <= opts.high
+    s.control(id, .Number { slider: opts.clone() })
+    Scalar { code: "Fields.F$id" }
+}
+pub fn Scene.words(mut s: Scene, id: str, opts: Lettering) -> Copy {
+    s.control(id, .Words { edit: opts.clone() })
+    .Live { id: id.clone() }
+}
+pub fn Scene.channel(mut s: Scene, id: str, value: Scalar) -> Scalar {
+    check_id(id)
+    for c in s.channels { assert c.id != id }
+    s.channels.push(Channel { id: id.clone(), value: value.clone() })
+    Scalar { code: "Beats.K$id" }
+}
+pub struct Cue {
+    at: Scalar
+    duration: f64
+    delay: f64 = 0.0
+    ease: bloodshot.Ease = .Smoothstep
+}
+
+/// A cue is a function of clip time, so moving a cut cannot freeze unrelated keys.
+pub fn Scene.cue(mut s: Scene, id: str, cue: Cue) -> Scalar {
+    assert cue.duration > 0.0
+    s.transition(id, cue.at, n(cue.duration), cue.delay, cue.ease)
+}
+pub fn Scene.transition(mut s: Scene, id: str, at: Scalar, duration: Scalar, delay: f64, ease: bloodshot.Ease) -> Scalar {
+    let a = bloodshot.ease_eval(ease, 0.0).1.to_f64()
+    let b = bloodshot.ease_eval(ease, 1.0).1.to_f64()
+    let c = 3.0 - 2.0*a - b
+    let d = a + b - 2.0
+    // Only export a cubic if it represents the requested Bloodshot ease.
+    for i in 0..101 {
+        let t = i.to_f64() / 100.0
+        let target = bloodshot.ease_at(ease, t.to_f32()).to_f64()
+        assert (target - t*(a + t*(c + t*d))).abs() < 0.000002
+    }
+    let clock = "min(1,max(0,((ClipSeconds-(${at.code}))-($delay))/${duration.code}))"
+    s.channel(id, Scalar { code: "(($clock)*($a+($clock)*($c+($clock)*($d))))" })
+}
+pub fn Scene.draw(mut s: Scene, id: str, move mark: Mark) {
+    check_id(id)
+    for d in s.draws { assert d.id != id }
+    s.draws.push(Draw { id: id.clone(), mark: move mark })
+}
+pub fn Scene.box(mut s: Scene, id: str, opts: Block) {
+    s.draw(id, .Box { shape: opts.clone() })
+}
+pub fn Scene.label(mut s: Scene, id: str, opts: TypeLine) {
+    s.draw(id, .Label { line: opts.clone() })
+}

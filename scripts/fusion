@@ -1,0 +1,66 @@
+#!/bin/bash
+# Works with the macOS system bash. A kit is independent of the compiler.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+cache=${BF_CACHE:-"$root/.build"}
+engine="$cache/bloodshot"
+pin=a08a238ef37841e9a03dfda31c40f7a56df5bb70
+usage() {
+    echo 'Usage: scripts/fusion setup | build DESIGN.blood [ART_DIR] | install KIT [--gpu]' >&2
+    exit 2
+}
+setup() {
+    mkdir -p "$cache"
+    if [[ ! -e "$engine" ]]; then
+        git clone -q --filter=blob:none --no-checkout https://github.com/anomalyco/bloodshot.git "$engine"
+        git -C "$engine" checkout -q --detach "$pin"
+    fi
+    [[ $(git -C "$engine" rev-parse HEAD) == "$pin" ]] || {
+        echo "Expected the dedicated Bloodshot checkout at $pin" >&2; exit 1;
+    }
+    (cd "$engine" && ./scripts/bloodshot setup)
+}
+
+build() {
+    [[ $# -ge 1 && $# -le 2 && -f "$1" && "$1" == *.blood ]] || usage
+    local art=${2:-"$root/assets"}
+    [[ -d "$art" && -x "$engine/scripts/bloodshot" ]] || {
+        echo "Check ART_DIR and run scripts/fusion setup first." >&2; exit 1;
+    }
+    [[ $(git -C "$engine" rev-parse HEAD) == "$pin" ]] || {
+        echo 'Bloodshot version changed. Run setup in a new BF_CACHE.' >&2; exit 1;
+    }
+    python3 "$root/scripts/build.py" "$cache" "$1" "$art"
+}
+
+install_kit() {
+    [[ $# -ge 1 && $# -le 2 && -d "$1" ]] || usage
+    local kit="${1%/}" name dir
+    name=$(basename "$kit")
+    dir=${BF_SUPPORT:-"$HOME/Library/Application Support/Blackmagic Design/DaVinci Resolve/Fusion"}
+    case "${2:-}" in
+      --gpu) install_one "$kit/BF${name}Canvas.fuse" "$dir/Fuses"
+             install_one "$kit/BF $name GPU.drfx" "$dir/Templates" ;;
+      "") install_one "$kit/BF $name.drfx" "$dir/Templates" ;;
+      *) usage ;;
+    esac
+}
+install_one() {
+    [[ -f "$1" ]] || { echo "Missing file: $1" >&2; exit 1; }
+    local dest="$2/$(basename "$1")"
+    mkdir -p "$2"
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        cmp -s "$1" "$dest" && return 0
+        echo "Different version exists: $dest. Give the new scene a distinct ID." >&2
+        exit 1
+    fi
+    cp -n "$1" "$dest"
+    echo "Installed $dest"
+}
+
+case "${1:-}" in
+    setup) setup ;;
+    build) shift; build "$@" ;;
+    install) shift; install_kit "$@" ;;
+    *) usage ;;
+esac

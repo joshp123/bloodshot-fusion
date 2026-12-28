@@ -1,0 +1,218 @@
+[
+  {
+    "name": "Forecast",
+    "field": "Sample2",
+    "ms": 535.807,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Sample2",
+    "ms": 531.665,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Sample2",
+    "ms": 526.797,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Sample2",
+    "ms": 496.148,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Sample2",
+    "ms": 565.001,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Sample2",
+    "ms": 348.199,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Sample2",
+    "ms": 207.737,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Sample2",
+    "ms": 342.075,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Sample2",
+    "ms": 351.984,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Sample2",
+    "ms": 313.267,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Sample2",
+    "ms": 275.757,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Sample2",
+    "ms": 174.554,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Focus",
+    "ms": 578.3,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Focus",
+    "ms": 674.101,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Focus",
+    "ms": 615.742,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Focus",
+    "ms": 809.73,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Focus",
+    "ms": 741.704,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Focus",
+    "ms": 695.152,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Focus",
+    "ms": 291.789,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Focus",
+    "ms": 273.054,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Focus",
+    "ms": 378.744,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Focus",
+    "ms": 346.072,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Focus",
+    "ms": 251.435,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Focus",
+    "ms": 305.606,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Title",
+    "ms": 624.242,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Title",
+    "ms": 602.066,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Title",
+    "ms": 577.461,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Title",
+    "ms": 647.526,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Title",
+    "ms": 644.683,
+    "retries": 0
+  },
+  {
+    "name": "Forecast",
+    "field": "Title",
+    "ms": 630.096,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Title",
+    "ms": 265.211,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Title",
+    "ms": 328.173,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Title",
+    "ms": 262.883,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Title",
+    "ms": 363.041,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Title",
+    "ms": 316.178,
+    "retries": 0
+  },
+  {
+    "name": "Forecast_GPU",
+    "field": "Title",
+    "ms": 184.503,
+    "retries": 0
+  }
+]

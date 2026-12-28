@@ -1,0 +1,124 @@
+/// Standard Fusion tools. Every mark is independently selectable.
+namespace bloodshot.fusion
+
+priv const DRIVER_FRAME: str = "Width=Input{Value=16},Height=Input{Value=16},UseFrameFormatSettings=Input{Value=0}"
+priv const FRAME: str = "Width=Input{Value=3840},Height=Input{Value=2160},UseFrameFormatSettings=Input{Value=1}"
+priv fn face(s: Scene) -> str {
+    "Font=${literal(s.font)},Style=${literal(s.style)},HorizontalJustificationNew=Input{Value=3},VerticalJustificationNew=Input{Value=3}"
+}
+priv fn literal(value: str) -> str { "Input{Value=${std.json.encode(value)}}" }
+priv fn expr(code: str) -> str {
+    "Input{Expression=${std.json.encode(code)}}"
+}
+priv fn image(id: str) -> str { "Input{SourceOp=\"$id\",Source=\"Output\"}" }
+pub fn Ink.stock(c: Ink, suffix: str) -> str {
+    "Red$suffix=Input{Value=${c.r}},Green$suffix=Input{Value=${c.g}},Blue$suffix=Input{Value=${c.b}}"
+}
+pub fn Copy.stock(t: Copy) -> str {
+    match t {
+        .Fixed { value } => literal(value)
+        .Live { id } => expr("Fields.F$id")
+        .Percent { value } => expr("Text(string.format(\"%d%%\",floor((${value.code})+0.5)))")
+    }
+}
+
+pub struct Graph { tools: str = "", ports: str = "" }
+pub struct Node { kind: str, x: i64, y: i64, inputs: str, meta: str = "" }
+pub struct Port { tool: str, input: str, label: str, page: str = "Controls" }
+
+pub fn Graph.add(mut g: Graph, id: str, node: Node) {
+    g.tools.push("    $id=${node.kind}{Inputs={${node.inputs}},${node.meta} ViewInfo=OperatorInfo{Pos={${node.x},${node.y}}}},\n")
+}
+pub fn Graph.publish(mut g: Graph, id: str, port: Port) {
+    g.ports.push("    $id=InstanceInput{SourceOp=\"${port.tool}\",Source=\"${port.input}\",Name=${std.json.encode(port.label)},Page=${std.json.encode(port.page)}},\n")
+}
+pub fn Graph.group(g: Graph, id: str, output: str) -> str {
+    "{Tools=ordered(){\n  $id=GroupOperator{\n   Inputs=ordered(){\n${g.ports}   },\n   Outputs={MainOutput1=InstanceOutput{SourceOp=\"$output\",Source=\"Output\"}},\n   ViewInfo=GroupInfo{Pos={0,0}},\n   Tools=ordered(){\n${g.tools}   }\n  }\n },ActiveTool=\"$id\"}\n"
+}
+pub fn Graph.convert(mut g: Graph, id: str, source: str) {
+    g.add(id, kind:"ColorSpaceTransform", x:1050, y:160, meta:"Version=1,",
+        inputs:"Input=${image(source)},InputGamma=Input{Value=FuID{\"REC709_GAMMA\"}},OutputColorSpace=Input{Value=FuID{\"DWG_COLORSPACE\"}},ToneMappingMethod=Input{Value=FuID{\"TM_NONE\"}},GamutMappingMethod=Input{Value=FuID{\"GM_NONE\"}},UseHDRStandardConversions=Input{Value=1},IsRec2390ScalingEnabled=Input{Value=1}")
+
+}
+
+priv fn widget(label: str, v: Slider) -> str {
+    let integer = if v.whole { "true" } else { "false" }
+    "LINKS_Name=$label,LINKID_DataType=\"Number\",INPID_InputControl=\"SliderControl\",INP_Default=${v.initial},INP_MinScale=${v.low},INP_MaxScale=${v.high},INP_MinAllowed=${v.low},INP_MaxAllowed=${v.high},INP_Integer=$integer,IC_DisplayedPrecision=2"
+}
+pub fn Control.port(c: Control, mut g: Graph, tool: str) {
+    match c.field {
+        .Number { slider } => g.publish(c.id, tool:tool.clone(), input:"F${c.id}", label:slider.label.clone(), page:slider.page.clone())
+        .Words { edit } => g.publish(c.id, tool:tool.clone(), input:"F${c.id}", label:edit.label.clone(), page:edit.page.clone())
+    }
+}
+pub fn Graph.drivers(mut g: Graph, s: Scene) {
+    let ui = ""
+    let inputs = ""
+    for c in s.controls {
+        c.port(mut g, "Fields")
+        let name = "F${c.id}"
+        match c.field {
+            .Number { slider } => {
+                let w = widget(std.json.encode(slider.label), slider)
+                ui.push("$name={$w},")
+                inputs.push("$name=Input{Value=${slider.initial}},")
+            }
+            .Words { edit } => {
+                ui.push("$name={LINKS_Name=${std.json.encode(edit.label)},LINKID_DataType=\"Text\",INPID_InputControl=\"TextEditControl\",TEC_Lines=1,TEC_Wrap=false},")
+                inputs.push("$name=${literal(edit.initial)},")
+            }
+        }
+    }
+    if s.controls.len() > 0 {
+        g.add("Fields", kind:"Background", x:0, y:0, inputs:"$DRIVER_FRAME,$inputs", meta:"UserControls=ordered(){$ui},")
+    }
+    g.timing(s, "Fields")
+}
+
+pub fn Graph.timing(mut g: Graph, s: Scene, owner: str) {
+    let drivers = ""
+    let keys = ""
+    for c in s.channels {
+        let signal = std.text.replace(c.value.code, "ClipSeconds", "((time-comp.RenderStart)/${s.fps})")
+        drivers.push("K${c.id}=${expr(std.text.replace(signal, "Fields.", "$owner."))},")
+        keys.push("K${c.id}={LINKID_DataType=\"Number\",INPID_InputControl=\"SliderControl\",LINKS_Name=\"${c.id}\"},")
+    }
+    if s.channels.len() > 0 {
+        g.add("Beats", kind:"Background", x:0, y:70, inputs:"$DRIVER_FRAME,$drivers", meta:"UserControls=ordered(){$keys},")
+    }
+}
+
+priv fn stock(s: Scene) -> str {
+    let g = Graph {}
+    if s.input.is_some() {g.host_input()}
+    g.drivers(s)
+    if s.draws.len() == 0 {return g.composite(s, "", false)}
+    let stack = ""
+    for i in 0..s.draws.len() {
+        let d = s.draws[i]
+        let x = 170 + (i/14).to_i64()*155
+        let y = (i%14).to_i64()*48
+        let name = "Draw${d.id}"
+        match d.mark {
+            .Box { shape } => {
+                let cx = expr("((${shape.x.code})-480)/960")
+                let cy = expr("(270-(${shape.y.code}))/960")
+                let w = expr("max(0,(${shape.w.code})/960)")
+                let h = expr("max(0,(${shape.h.code})/960)")
+                g.add(name, kind:"sRectangle", x:x, y:y,
+                    inputs:"[\"Translate.X\"]=$cx,[\"Translate.Y\"]=$cy,Width=$w,Height=$h,${shape.ink.stock("")},Opacity=${expr(shape.opacity.code)}")
+            }
+            .Label { line } => {
+                let at = expr("Point(((${line.x.code})-480)/960,(270-(${line.y.code}))/960)")
+                let size = expr("(${line.size.code})*1.151/960")
+                g.add(name, kind:"sText", x:x, y:y,
+                    inputs:"${face(s)},StyledText=${line.text.stock()},Center=$at,Size=$size,${line.ink.stock("1")},Opacity1=${expr(line.opacity.code)}")
+            }
+        }
+        stack.push("Input${i+1}=${image(name)},")
+    }
+    g.add("Order", kind:"sMerge", x:740, y:160, inputs:stack)
+    g.add("Picture", kind:"sRender", x:900, y:160, inputs:"Input=${image("Order")},$FRAME")
+    g.convert("ToTimeline", "Picture")
+    g.composite(s, "ToTimeline", false)
+}

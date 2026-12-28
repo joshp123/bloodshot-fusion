@@ -1,0 +1,118 @@
+/// A viewport is stationary in the picture. A point on a plate is in source pixels.
+namespace bloodshot.fusion
+
+@derive(Copy)
+pub struct Rect { left: f64, top: f64, width: f64, height: f64 }
+
+pub struct Plate {
+    file: str
+    width_px: u64, height_px: u64
+    scale: Scalar
+    left: Scalar, top: Scalar
+    // A nonempty crop moves with the source. Clip remains fixed on the canvas.
+    crop_px: Rect = Rect { left: 0.0, top: 0.0, width: 0.0, height: 0.0 }
+    clip: Rect = Rect { left: 0.0, top: 0.0, width: 960.0, height: 540.0 }
+}
+pub struct Layer { id: str, plate: Plate }
+
+pub fn Plate.x(p: Plate, px: f64) -> Scalar { p.left.plus(p.scale.times(n(px))) }
+pub fn Plate.y(p: Plate, px: f64) -> Scalar { p.top.plus(p.scale.times(n(px))) }
+pub fn Scene.image(mut s: Scene, id: str, plate: Plate) {
+    check_id(id)
+    for layer in s.plates {assert layer.id != id}
+    s.plates.push(Layer { id: id.clone(), plate: plate.clone() })
+}
+
+pub fn Scene.validate_media(s: Scene) needs { bloodshot.Host } fails { bloodshot.Error } {
+    for layer in s.plates {
+        let p = layer.plate
+        let r = p.clip
+        if r.width <= 0.0 || r.height <= 0.0 || r.left < 0.0 || r.top < 0.0 ||
+           r.left+r.width > 960.0 || r.top+r.height > 540.0 {
+            fail bloodshot.err(.Cli, "${layer.id}: viewport outside picture")
+        }
+        let cut = p.crop_px
+        if cut.width != 0.0 || cut.height != 0.0 || cut.left != 0.0 || cut.top != 0.0 {
+            if cut.width <= 0.0 || cut.height <= 0.0 || cut.left < 0.0 || cut.top < 0.0 ||
+               cut.left+cut.width > p.width_px.to_f64() || cut.top+cut.height > p.height_px.to_f64() {
+                fail bloodshot.err(.Cli, "${layer.id}: crop outside source")
+            }
+        }
+        if p.file.contains("/") || p.file.contains("\\") || p.file.contains("\n") ||
+           !(p.file.ends_with(".jpg") || p.file.ends_with(".png")) {
+            fail bloodshot.err(.Cli, "use a PNG or JPG basename in art/")
+        }
+        let img = bloodshot.decode_image_rgba("art/${p.file}")?
+        if img.width.to_u64()!=p.width_px || img.height.to_u64()!=p.height_px {
+            fail bloodshot.err(.Cli, "${p.file}: source changed. Check framing and anchors")
+        }
+    }
+}
+
+priv fn plate_expr(value: Scalar, source: str) -> str {
+    std.text.replace(value.code, "Fields.", "$source.")
+}
+
+/// Intersect the projected source crop with a stationary design-space viewport.
+/// This prevents changing a quote's size from exposing the adjacent paragraphs.
+priv fn mask_bounds(p: Plate, owner: str) -> str {
+    let r = p.clip
+    let crop = p.crop_px
+    if crop.width == 0.0 {
+        let cx = (r.left + r.width/2.0)/960.0
+        let cy = 1.0-(r.top + r.height/2.0)/540.0
+        return "Center=Input{Value={$cx,$cy}},Width=Input{Value=${r.width/960.0}},Height=Input{Value=${r.height/540.0}}"
+    }
+    let l = "max(${r.left},${plate_expr(p.x(crop.left),owner)})"
+    let t = "max(${r.top},${plate_expr(p.y(crop.top),owner)})"
+    let x = "min(${r.left+r.width},${plate_expr(p.x(crop.left+crop.width),owner)})"
+    let y = "min(${r.top+r.height},${plate_expr(p.y(crop.top+crop.height),owner)})"
+    let center = expr("Point(($l+$x)/1920,1-($t+$y)/1080)")
+    let width = expr("max(0,$x-$l)/960")
+    let height = expr("max(0,$y-$t)/540")
+    "Center=$center,Width=$width,Height=$height"
+}
+
+/// Keep the original in a Loader in both versions. Native masks and transforms
+/// use the same coordinates as the annotations above them.
+pub fn Graph.composite(mut g: Graph, s: Scene, drawing: str, accelerated: bool) -> str {
+    let name = if accelerated { "BF${s.id}Fast" } else { "BF${s.id}" }
+    if s.plates.len() == 0 && !s.input.is_some() {return g.group(name, drawing)}
+    let owner = if accelerated {"Canvas"} else {"Fields"}
+    if accelerated {g.timing(s, owner)}
+    let blank = if s.input is .Some(view) {
+        "TopLeftRed=Input{Value=${view.paper.r}},TopLeftGreen=Input{Value=${view.paper.g}},TopLeftBlue=Input{Value=${view.paper.b}},TopLeftAlpha=${expr(view.opacity.code)}"
+    } else {"TopLeftAlpha=Input{Value=0}"}
+    g.add("Blank",kind:"Background", x:0, y:960, inputs:"$FRAME,$blank")
+    let lower = "Blank"
+    for i in 0..s.plates.len() {
+        let layer = s.plates[i]
+        let p = layer.plate
+        let row = 780 + 120*i.to_i64()
+        let id = layer.id
+        let file = std.json.encode("Setting:/art/${p.file}")
+        let format = if p.file.ends_with(".png") {"PNGFormat"} else {"JpegFormat"}
+        let clip = "ID=\"Clip1\",Filename=$file,FormatID=\"$format\",StartFrame=-1,LengthSetManually=true,TrimIn=0,TrimOut=0,ExtendFirst=0,ExtendLast=100000,Loop=0,AspectMode=0,Depth=5,TimeCode=0,GlobalStart=0,GlobalEnd=100000"
+        g.add("Source$id",kind:"Loader",x:0,y:row,inputs:"Depth=Input{Value=5}",meta:"Clips={Clip{$clip}},")
+        g.publish("Image$id",tool:"Source$id",input:"Clip",label:id.clone(),page:"Media")
+        let bounds = mask_bounds(p,owner)
+        g.add("Mask$id",kind:"RectangleMask",x:180,y:row-54,
+            inputs:"MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},$bounds")
+        let x = plate_expr(p.x(p.width_px.to_f64()/2.0),owner)
+        let y = plate_expr(p.y(p.height_px.to_f64()/2.0),owner)
+        let centre = expr("Point(($x)/960,1-($y)/540)")
+        let scale = expr("(${plate_expr(p.scale, owner)})*self.Background.OriginalWidth/960")
+        g.add("View$id",kind:"Merge",x:180,y:row,
+            inputs:"Background=${image(lower)},Foreground=${image("Source$id")},Center=$centre,Size=$scale,FilterMethod=Input{Value=8},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$id\",Source=\"Mask\"}")
+        lower = "View$id"
+    }
+    if s.input is .Some(view) {
+        g.clip_view(view,lower)
+        lower = "ShowSource"
+    }
+    g.convert("MediaColour",lower)
+    if drawing == "" {return g.group(name,"MediaColour")}
+    g.add("Composite",kind:"Merge",x:1220,y:420,
+        inputs:"Background=${image("MediaColour")},Foreground=${image(drawing)},PerformDepthMerge=Input{Value=0}")
+    g.group(name,"Composite")
+}

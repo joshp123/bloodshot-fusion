@@ -1,0 +1,71 @@
+/// Emit declarations and draw calls. There are no chart, timing or layout rules in the shader.
+namespace bloodshot.fusion
+
+pub fn Ink.gpu(c: Ink) -> str { "color(${c.r},${c.g},${c.b})" }
+
+pub fn Copy.gpu(t: Copy) -> str {
+    match t {
+        .Fixed { value } => std.json.encode(value)
+        .Live { id } => "Fields.F$id"
+        .Percent { value } => "tostring(floor((${value.code})+0.5))..\"%\""
+    }
+}
+
+priv fn gpu(s: Scene, template: str, metrics: str) -> (str, str) {
+    let g = Graph {}
+    let declarations = ""
+    let inputs = "$FRAME,Atlas=${image("Typeface")},"
+    for c in s.controls {
+        c.port(mut g, "Canvas")
+        let name = "F${c.id}"
+        match c.field {
+            .Number { slider } => {
+                let key = std.json.encode(slider.label)
+                declarations.push("    {\"$name\",$key,{${widget(key, slider)}}},\n")
+                inputs.push("$name=Input{Value=${slider.initial}},")
+            }
+            .Words { edit } => {
+                let key = std.json.encode(edit.label)
+                declarations.push("    {\"$name\",$key,{LINKID_DataType=\"Text\",INPID_InputControl=\"TextEditControl\",TEC_Lines=1,TEC_Wrap=false,INPS_DefaultText=${std.json.encode(edit.initial)}}},\n")
+                inputs.push("$name=${literal(edit.initial)},")
+            }
+        }
+    }
+    let beats = ""
+    for c in s.channels {
+        beats.push("    Beats.K${c.id}=${c.value.code}\n    record(Beats.K${c.id})\n")
+    }
+    let draw = ""
+    let colors = ""
+    for i in 0..s.draws.len() {
+        let d = s.draws[i]
+        let index = i+1
+        match d.mark {
+            .Box { shape } => {
+                colors.push("    ${shape.ink.gpu()},\n")
+                draw.push("    box(${shape.x.code},${shape.y.code},${shape.w.code},${shape.h.code},palette[$index],${shape.opacity.code})\n")
+            }
+            .Label { line } => {
+                colors.push("    ${line.ink.gpu()},\n")
+                draw.push("    label(${line.text.gpu()},${line.x.code},${line.y.code},${line.size.code},palette[$index],${line.opacity.code})\n")
+            }
+        }
+    }
+    let id = "BF${s.id}Canvas"
+    let fuse = std.text.replace(template, "__TYPE__", id)
+    fuse = std.text.replace(fuse, "__FPS__", "${s.fps}")
+    fuse = std.text.replace(fuse, "__FONT__", metrics)
+    fuse = std.text.replace(fuse, "__PALETTE__", colors)
+    fuse = std.text.replace(fuse, "__BEATS__", beats)
+    fuse = std.text.replace(fuse, "__CONTROLS__", declarations)
+    fuse = std.text.replace(fuse, "__DRAW__", draw)
+    g.add("Typeface", kind:"Loader", x:0, y:0, inputs:"[\"Clip1.PNGFormat.PostMultiply\"]=Input{Value=0},Depth=Input{Value=5}",
+        meta:"Clips={Clip{ID=\"Clip1\",Filename=\"Setting:/art/spartan.png\",FormatID=\"PNGFormat\",StartFrame=-1,LengthSetManually=true,TrimIn=0,TrimOut=0,ExtendFirst=0,ExtendLast=100000,Loop=0,AspectMode=0,Depth=5,TimeCode=0,GlobalStart=0,GlobalEnd=100000}},")
+    g.add("Canvas", kind:"Fuse.$id", x:180, y:0, inputs:inputs)
+    // A transform on only the ink would detach a locator from its image.
+    if s.plates.len() == 0 {
+        g.publish("Placement", tool:"Canvas", input:"Placement", label:"Position", page:"Frame")
+        g.publish("ScalePicture", tool:"Canvas", input:"ScalePicture", label:"Scale", page:"Frame")
+    }
+    (g.composite(s, "Canvas", true), move fuse)
+}
