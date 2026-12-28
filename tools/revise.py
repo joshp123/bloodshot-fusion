@@ -53,6 +53,10 @@ def attach(resolve, clip, *, first, rows, last=None, hold=2, travel=1.4, underli
 
 def bind(resolve, clip, name, **fields):
     """Bind the full-resolution original in any generated source effect."""
+    return _bind(resolve, clip, name, fields)
+
+
+def _bind(resolve, clip, name, fields, prepare=None):
     if not clip or not clip.GetMediaPoolItem() or clip.GetEffects("fusion"):
         raise ValueError("Expected a fresh Media Pool still without a Fusion effect")
     matches = [e for e in resolve.GetEffectsList("video")
@@ -70,6 +74,10 @@ def bind(resolve, clip, name, **fields):
             if not (src.SetInput("MediaSource", "MediaPool") and
                     src.SetInput("MediaID", clip.GetMediaPoolItem().GetMediaId())):
                 raise RuntimeError("Could not bind the full size source")
+            if prepare:
+                prepare(comp)
+            elif comp.FindTool("Quoted"):
+                raise ValueError("Use attach_tweet with measured section boundaries")
             _, group = instance(clip)
             published = {p.ID for p in group.GetInputList().values()}
             for field, value in fields.items():
@@ -100,8 +108,10 @@ def revise(clip, field, value):
         raise ValueError(f"{field} already has animation, a connection or an expression")
     previous = group.GetInput(field)
     if isinstance(previous, str):
-        if not isinstance(value, str) or not value or not value.isprintable():
-            raise ValueError("Expected a single line of text")
+        multiline = field in ("PostBody", "QuoteBody")
+        if not isinstance(value, str) or not value.strip() or not (
+                value.replace("\n", " ") if multiline else value).isprintable():
+            raise ValueError(f"Expected printable text for {field}")
         if owner.Name == "Canvas" and any(c not in "–—‘’“”•…€£°×" and not 32 <= ord(c) <= 126 for c in value):
             raise ValueError("Text contains a character outside the title font atlas")
     elif type(value) not in (int, float) or not math.isfinite(value):

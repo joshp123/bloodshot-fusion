@@ -4,7 +4,7 @@
 
 **Write a graphic in [Blood](https://github.com/anomalyco/blood). Edit each copy in DaVinci Resolve.**
 
-[Install](#install) · [Examples](#examples) · [Write a design](docs/authoring.md) · [Benchmarks](bench/README.md)
+[Install](#install) · [Examples](#examples) · [Tweets and quotes](docs/tweets.md) · [Write a design](docs/authoring.md) · [Benchmarks](bench/README.md)
 
 [![Earthrise, a Resolve title with a locator attached to the photograph](docs/media/earthrise.png)](docs/media/earthrise.mp4)
 
@@ -20,7 +20,7 @@ This is an experimental graphics library built with [Bloodshot](https://github.c
 
 The [ready-made kits](kits) target **Resolve Studio 21.2.1 on Apple silicon, UHD 25p, DaVinci Wide Gamut / Intermediate** with Rec.709 Gamma 2.4 output. Other project settings can change timing or colour.
 
-1. For stock titles, install [League Spartan ExtraBold](assets/LeagueSpartan-ExtraBold.ttf) with Font Book. The GPU versions include the glyphs they need.
+1. The stock Forecast and Earthrise titles use [League Spartan ExtraBold](assets/LeagueSpartan-ExtraBold.ttf). Install it with Font Book. Their GPU versions include the glyphs they need. The Typeset title uses Helvetica Neue.
 2. With Resolve closed, run the following from the repository root. No compiler is needed.
 
 ```sh
@@ -28,6 +28,9 @@ The [ready-made kits](kits) target **Resolve Studio 21.2.1 on Apple silicon, UHD
 ./scripts/fusion install kits/Forecast
 ./scripts/fusion install kits/Forecast --gpu
 ./scripts/fusion install kits/Passage
+./scripts/fusion install kits/Typeset
+./scripts/fusion install kits/Tweet
+./scripts/fusion install kits/Tweet --gpu
 ```
 
 3. Open Resolve. In **Edit → Effects → Titles**, search for **BF Forecast**. Drag it above footage, extend it to 13 seconds, then change **08:00 (%)** under Values. The number and bar move together. Move **Focus at (s)** earlier to bring the three selected columns forward. For a five-second title, move it to 2 seconds.
@@ -39,6 +42,8 @@ The installer copies the selected package into the user's Resolve Fusion/Templat
 
 | Design | Use it for | What stays editable |
 | --- | --- | --- |
+| [Tweet](examples/tweet.blood) | A post with a linked original on a real still clip | Quote, picture, views, Community Note, timing and framing |
+| [Typeset](examples/typeset.blood) | A post and quotation written with native Text+ | Both names, handles, initials and texts. The card fits the wrapped lines |
 | [Forecast](examples/forecast.blood) | A series that narrows to a few observations | Heading, station, date, labels, values, focus time |
 | [Earthrise](examples/earthrise.blood) | A detail in a real photograph | Headline, move time, zoom, media. The locator follows the photograph |
 | [Passage](examples/passage.blood) | Reading from an actual still clip | Reading range, first hold, travel time, size, position, background opacity and underline |
@@ -49,6 +54,14 @@ The installer copies the selected package into the user's Resolve Fusion/Templat
 [Stock video](docs/media/forecast-stock.mp4) · [GPU video](docs/media/forecast-gpu.mp4)
 
 **Passage is an effect.** Put a screenshot on the timeline and attach BF Passage to that clip. Select the same full-resolution Media Pool item in Source, or use the [one-time binding helper](docs/authoring.md#use-a-real-clip). This preserves the screenshot thumbnail, including on tall documents that Resolve would otherwise crop before Fusion receives them. A new passage uses the same installed effect.
+
+### Tweets and quotes
+
+[![Fictional weather data displayed by the Typeset title](docs/media/typeset.png)](docs/tweets.md)
+
+For a native text layout, drag **BF Typeset** from Titles, open the Inspector and change the text in either post. Try **Show → Tweet only**. Fusion measures the text and closes the gap.
+
+For a real capture, [attach BF Tweet](docs/tweets.md#use-a-real-post) to the still. The agent measures the parts once. The editor can then show the embedded quote first or switch to the full quoted original. The native and GPU effects share those controls.
 
 ## How fast?
 

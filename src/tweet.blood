@@ -1,0 +1,151 @@
+/// A post is a stack of bands in an authentic capture. Layout takes place
+/// inside Fusion. Only the appearance of the card belongs to the design.
+namespace bloodshot.fusion
+
+pub struct Tweet {
+    paper: Ink
+    width: f64 = 720.0
+    side_width: f64 = 552.0
+    height: f64 = 350.0
+    center_y: f64 = 205.0
+    margin: f64 = 38.0
+    radius: f64 = 0.058
+    text: Option<Exchange> = .None
+}
+
+pub fn Scene.menu(mut s: Scene,id: str,label: str,items: Vec<str>,default_index:f64) {
+    let _ = s.slider(id, label:label.clone(),initial:default_index,low:0.0,high:(items.len()-1).to_f64(),
+        choices:items.clone(), whole:true)
+}
+priv fn Scene.switcher(mut s: Scene,id: str,label: str) {
+    let _ = s.slider(id,label:label.clone(),initial:1.0,low:0.0,high:1.0,toggle:true)
+}
+pub fn Scene.measure(mut s: Scene,id: str,formula: str) {
+    let _ = s.channel(id,Scalar {code:formula.clone()})
+}
+
+/// Source geometry stays inside Fields. Only editorial decisions are published.
+pub fn Scene.tweet(mut s: Scene, style: Tweet) {
+    assert !s.effect() && !s.lettering.is_some() && style.width > 0.0 && style.side_width > 0.0 && style.height > 0.0
+    assert style.center_y >= style.height/2.0 && style.center_y+style.height/2.0 <= 540.0
+    assert style.width <= 960.0 && style.side_width+style.margin <= 960.0
+    if style.text is .Some(copy) {
+        s.lettering = .Some(style.clone())
+        s.stock_only = true
+        s.text_fields(copy, style)
+        return
+    }
+    s.post = .Some(style.clone())
+    s.menu("Show","Show",["Tweet with quote","Tweet only","Quote first","Quote only"],0.0)
+    s.menu("View","Reading",["Fit","Scroll","Excerpt"],0.0)
+    s.menu("Place","Placement",["Centre","Left","Right"],0.0)
+    s.menu("Background","Background",["Over camera","Solid"],0.0)
+    s.slider("Size",label:"Size (%)",initial:100.0,low:20.0,high:100.0)
+    let hold = s.slider("Hold",label:"First hold (s)",initial:1.5,low:0.0,high:60.0)
+    let travel = s.slider("Travel",label:"Move (s)",initial:1.2,low:0.04,high:30.0)
+    s.switcher("Picture","Picture")
+    s.switcher("Note","Community note")
+    s.switcher("Views","Views")
+    for id in ["SourceWidth","HeaderEnd","BodyEnd","PictureEnd","QuoteEnd","NoteEnd","SourceHeight",
+               "ExcerptTop","ExcerptEnd","QuoteCut","QuoteTail","LinkedWidth","LinkedHeight","LinkedFooter"] {
+        s.slider(id,label:id.clone(),initial:0.0,low:0.0,high:100000.0,public_input:false)
+    }
+    s.transition("Move",hold,travel,0.0,.Smoothstep)
+
+    // The full linked original and the compact preview inside this post
+    // are different sources. The linked original wins in Quote only.
+    s.measure("Quoted","iif(Fields.FQuoteEnd>Fields.FPictureEnd,1,0)")
+    s.measure("Alone","iif(Fields.FShow==3,Beats.KQuoted,0)")
+    s.measure("Linked","iif(Fields.FLinkedWidth>0,Beats.KAlone,0)")
+    s.measure("Excerpt","iif(Fields.FView==2,1-Beats.KAlone,0)")
+    s.measure("Start","iif(Beats.KExcerpt==1,Fields.FExcerptTop,Fields.FHeaderEnd)")
+    s.measure("End","iif(Beats.KExcerpt==1,Fields.FExcerptEnd,Fields.FBodyEnd)")
+    s.measure("Head","Fields.FHeaderEnd*(1-Beats.KAlone)")
+    s.measure("Text","(Beats.KEnd-Beats.KStart)*(1-Beats.KAlone)")
+    s.measure("Picture","(Fields.FPictureEnd-Fields.FBodyEnd)*Fields.FPicture*(1-Beats.KAlone)")
+    s.measure("Include","iif(Fields.FShow==1,0,1-Beats.KLinked)")
+    s.measure("Cut","iif(Beats.KExcerpt==1,Fields.FQuoteCut,Fields.FQuoteEnd)")
+    s.measure("Lead","(Beats.KCut-Fields.FPictureEnd)*Beats.KInclude")
+    s.measure("Tail","(Fields.FQuoteEnd-Fields.FQuoteTail)*Beats.KExcerpt*Beats.KInclude")
+    s.measure("Quote","Beats.KLead+Beats.KTail")
+    s.measure("Note","(Fields.FNoteEnd-Fields.FQuoteEnd)*Fields.FNote*(1-Beats.KAlone)")
+    s.measure("Footer","(Fields.FSourceHeight-Fields.FNoteEnd)*Fields.FViews*(1-Beats.KAlone)")
+    s.measure("Original","iif(Fields.FViews==1,Fields.FLinkedHeight,Fields.FLinkedFooter)*Beats.KLinked")
+    s.measure("Before","Beats.KHead+Beats.KText+Beats.KPicture")
+    s.measure("Width","max(1,iif(Beats.KLinked==1,Fields.FLinkedWidth,Fields.FSourceWidth))")
+    s.measure("Pad","iif(Beats.KFooter+Beats.KOriginal>0,0,Beats.KWidth*0.018)")
+    s.measure("Total","max(1,Beats.KBefore+Beats.KQuote+Beats.KNote+Beats.KFooter+Beats.KOriginal+Beats.KPad)")
+    s.measure("Limit","iif(Fields.FPlace==0,${style.width},${style.side_width})")
+    s.measure("Fit","min(Beats.KLimit/Beats.KWidth,${style.height}/Beats.KTotal)")
+    s.measure("Scale","Fields.FSize*0.01*iif(Fields.FView==1,Beats.KLimit/Beats.KWidth,Beats.KFit)")
+    s.measure("Frame","min(Beats.KTotal,${style.height}*Fields.FSize*0.01/max(0.000001,Beats.KScale))")
+    s.measure("First","iif(Fields.FShow==2,Beats.KQuoted*(1-Beats.KMove),0)")
+    s.measure("Visible","Beats.KFrame-Beats.KFirst*max(0,Beats.KFrame-Beats.KQuote)")
+    s.measure("Scroll","iif(Fields.FShow==2,Beats.KFirst*Beats.KBefore,Beats.KMove*(Beats.KTotal-Beats.KFrame))")
+    s.measure("W","Beats.KWidth*Beats.KScale")
+    s.measure("H","Beats.KVisible*Beats.KScale")
+    s.measure("X","480+(480-${style.margin}-${style.side_width}/2)*iif(Fields.FPlace==0,0,iif(Fields.FPlace==1,-1,1))")
+    s.measure("Top","${style.center_y}-Beats.KH/2-Beats.KScroll*Beats.KScale")
+}
+
+pub fn Graph.tweet_input(mut g: Graph,id:str,caption:str,y:i64) {
+    g.add(id,kind:"MediaIn",x:-380,y:y,
+        inputs:"MediaSource=Input{Value=FuID{\"MediaPool\"}},Loop=Input{Value=1},GlobalOut=Input{Value=100000}")
+    g.publish("${id}Image",tool:id.clone(),input:"ClipName",label:caption.clone(),page:"Source")
+    // A head trim moves MediaIn.GlobalIn. The original must be sampled
+    // inside its current range, including when a roll extends it earlier.
+    g.add("Still$id",kind:"TimeStretcher",x:-220,y:y,inputs:"Input=${image(id)},SourceTime=${expr("comp.RenderStart")}")
+}
+
+/// The same ordered stack drives the native Merge chain and the GPU row table.
+pub struct Band { name: str, start: str, y: str }
+pub fn tweet_bands() -> Vec<Band> {
+    [
+        Band {name:"Head", start:"0", y:"0"},
+        Band {name:"Text", start:"Beats.KStart", y:"Beats.KHead"},
+        Band {name:"Picture", start:"Fields.FBodyEnd", y:"Beats.KHead+Beats.KText"},
+        Band {name:"Lead", start:"Fields.FPictureEnd", y:"Beats.KBefore"},
+        Band {name:"Tail", start:"Fields.FQuoteTail", y:"Beats.KBefore+Beats.KLead"},
+        Band {name:"Note", start:"Fields.FQuoteEnd", y:"Beats.KBefore+Beats.KQuote"},
+        Band {name:"Footer", start:"Fields.FNoteEnd", y:"Beats.KBefore+Beats.KQuote+Beats.KNote"},
+        Band {name:"Original", start:"0", y:"0"}
+    ]
+}
+
+/// Read exactly one part of a source, translated to the next free row.
+/// A hidden part contributes zero height to every following part.
+priv fn Graph.strip(mut g: Graph,under:str,part:str,src:str,y:i64,start:str,at:str) -> str {
+    let h = "Beats.K$part"
+    let center = expr("Point(Beats.KX/960,1-(Beats.KTop+(($at)+$h/2)*Beats.KScale)/540)")
+    let height = expr("max(0,$h*Beats.KScale/540)")
+    g.add("Mask$part",kind:"RectangleMask",x:40,y:y,
+        inputs:"MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$center,Width=${expr("Beats.KW/960")},Height=$height")
+    let place = expr("Point(Beats.KX/960,1-(Beats.KTop+(($at)-($start)+self.Foreground.OriginalHeight/2)*Beats.KScale)/540)")
+    let size = expr("Beats.KScale*Blank.Width/960")
+    let alpha = expr("iif($h>0,1,0)")
+    g.add("Place$part",kind:"Merge",x:250,y:y,
+        inputs:"Background=${image(under)},Foreground=${image(src)},Center=$place,Size=$size,Blend=$alpha,FilterMethod=Input{Value=9},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$part\",Source=\"Mask\"}")
+    "Place$part"
+}
+
+pub fn Graph.render_tweet(mut g: Graph,style:Tweet,background:str) -> str {
+    g.tweet_input("Original","Tweet",160)
+    g.tweet_input("Quoted","Quoted original",660)
+    g.add("Sheet",kind:"Background",x:250,y:0,
+        inputs:"$FRAME,TopLeftRed=Input{Value=1},TopLeftGreen=Input{Value=1},TopLeftBlue=Input{Value=1}")
+    let surface = "Sheet"
+    let y = 90i64
+    for part in tweet_bands() {
+        let source = if part.name == "Original" {"StillQuoted"} else {"StillOriginal"}
+        surface = g.strip(surface,part.name,source,y,part.start,part.y)
+        y += 80
+    }
+    let center = expr("Point(Beats.KX/960,1-${style.center_y}/540)")
+    let width = expr("Beats.KW/960")
+    let height = expr("Beats.KH/540")
+    g.add("CardEdge",kind:"RectangleMask",x:540,y:540,
+        inputs:"MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$center,Width=$width,Height=$height,CornerRadius=Input{Value=${style.radius}}")
+    g.add("Card",kind:"Merge",x:540,y:650,
+        inputs:"Background=${image(background)},Foreground=${image(surface)},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"CardEdge\",Source=\"Mask\"}")
+    "Card"
+}

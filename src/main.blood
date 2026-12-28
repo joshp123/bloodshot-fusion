@@ -4,22 +4,26 @@ priv fn compile(scene: Scene) needs { std.sys.Fs, bloodshot.Host, bloodshot.Text
     check_id(scene.id)
     scene.validate_media()?
     if scene.fps < 1 || scene.fps > 240 { fail bloodshot.err(.Cli,"Choose an integer frame rate from 1 to 240") }
-    let fast = !scene.stock_only && !scene.input.is_some()
-    if fast { scene.validate_type()? }
+    if scene.lettering.is_some() && (scene.draws.len() != 0 || scene.plates.len() != 0) {
+        fail bloodshot.err(.Cli, "The native Text+ design needs a standalone title")
+    }
+    let card = scene.post.is_some()
+    let fast = !scene.stock_only && !scene.input.is_some() && (!card || (scene.plates.len() == 0 && scene.draws.len() == 0))
+    if fast && !card { scene.validate_type()? }
     try {
         std.sys.Fs.write_atomic("name",scene.id)?
         let media = ""
         for layer in scene.plates {media.push("${layer.plate.file}\n")}
         std.sys.Fs.write_atomic("media", media)?
-        std.sys.Fs.write_atomic("kind", if scene.input.is_some() {"Effects"} else {"Titles"})?
+        std.sys.Fs.write_atomic("kind", if scene.effect() {"Effects"} else {"Titles"})?
         std.sys.Fs.write_atomic("${scene.id}.setting", stock(scene))?
         if !fast {return}
-        let template = std.sys.Fs.read_text("Canvas.fuse.in")?
-        let metrics = std.sys.Fs.read_text("spartan.lua")?
+        let template = std.sys.Fs.read_text(if card {"Bands.fuse.in"} else {"Canvas.fuse.in"})?
+        let metrics = if card {""} else {std.sys.Fs.read_text("spartan.lua")?}
         let (setting, kernel) = gpu(scene, template, metrics)
         std.sys.Fs.write_atomic("${scene.id} GPU.setting", setting)?
         std.sys.Fs.write_atomic("BF${scene.id}Canvas.fuse", kernel)?
-    } catch { _ => fail bloodshot.err(.Io, "could not compile ${scene.id} from Canvas.fuse.in and spartan.lua") }
+    } catch { _ => fail bloodshot.err(.Io, "could not compile ${scene.id} from the supplied inputs") }
 }
 
 pub fn main() -> u8 {

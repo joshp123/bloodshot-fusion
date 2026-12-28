@@ -77,11 +77,13 @@ priv fn mask_bounds(p: Plate, owner: str) -> str {
 /// use the same coordinates as the annotations above them.
 pub fn Graph.composite(mut g: Graph, s: Scene, drawing: str, accelerated: bool) -> str {
     let name = if accelerated { "BF${s.id}Fast" } else { "BF${s.id}" }
-    if s.plates.len() == 0 && !s.input.is_some() {return g.group(name, drawing)}
+    if s.plates.len() == 0 && !s.effect() {return g.group(name, drawing)}
     let owner = if accelerated {"Canvas"} else {"Fields"}
     if accelerated {g.timing(s, owner)}
     let blank = if s.input is .Some(view) {
         "TopLeftRed=Input{Value=${view.paper.r}},TopLeftGreen=Input{Value=${view.paper.g}},TopLeftBlue=Input{Value=${view.paper.b}},TopLeftAlpha=${expr(view.opacity.code)}"
+    } else if s.post is .Some(card) {
+        "TopLeftRed=Input{Value=${card.paper.r}},TopLeftGreen=Input{Value=${card.paper.g}},TopLeftBlue=Input{Value=${card.paper.b}},TopLeftAlpha=${expr("Fields.FBackground")}"
     } else {"TopLeftAlpha=Input{Value=0}"}
     g.add("Blank",kind:"Background", x:0, y:960, inputs:"$FRAME,$blank")
     let lower = "Blank"
@@ -115,8 +117,9 @@ pub fn Graph.composite(mut g: Graph, s: Scene, drawing: str, accelerated: bool) 
         lower = "ShowSource"
     }
     g.convert("MediaColour",lower)
-    if drawing == "" {return g.group(name,"MediaColour")}
+    let media = if s.post is .Some(card) { g.render_tweet(card,"MediaColour") } else {"MediaColour"}
+    if drawing == "" {return g.group(name,media)}
     g.add("Composite",kind:"Merge",x:1220,y:420,
-        inputs:"Background=${image("MediaColour")},Foreground=${image(drawing)},PerformDepthMerge=Input{Value=0}")
+        inputs:"Background=${image(media)},Foreground=${image(drawing)},PerformDepthMerge=Input{Value=0}")
     g.group(name,"Composite")
 }

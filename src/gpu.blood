@@ -14,7 +14,13 @@ pub fn Copy.gpu(t: Copy) -> str {
 priv fn gpu(s: Scene, template: str, metrics: str) -> (str, str) {
     let g = Graph {}
     let declarations = ""
-    let inputs = "$FRAME,Atlas=${image("Typeface")},"
+    let inputs = "$FRAME,"
+    if s.post.is_some() {
+        g.host_input()
+        inputs.push("Main=${image("StillOriginal")},Link=${image("StillQuoted")},")
+    } else {
+        inputs.push("Atlas=${image("Typeface")},")
+    }
     for c in s.controls {
         c.port(mut g, "Canvas")
         let name = "F${c.id}"
@@ -33,7 +39,8 @@ priv fn gpu(s: Scene, template: str, metrics: str) -> (str, str) {
     }
     let beats = ""
     for c in s.channels {
-        beats.push("    Beats.K${c.id}=${c.value.code}\n    record(Beats.K${c.id})\n")
+        beats.push("    Beats.K${c.id}=${c.value.code}\n")
+        if !s.post.is_some() {beats.push("    record(Beats.K${c.id})\n")}
     }
     let draw = ""
     let colors = ""
@@ -58,6 +65,20 @@ priv fn gpu(s: Scene, template: str, metrics: str) -> (str, str) {
     fuse = std.text.replace(fuse, "__PALETTE__", colors)
     fuse = std.text.replace(fuse, "__BEATS__", beats)
     fuse = std.text.replace(fuse, "__CONTROLS__", declarations)
+    if s.post is .Some(card) {
+        g.tweet_input("Original","Tweet",160)
+        g.tweet_input("Quoted","Quoted original",360)
+        g.add("Canvas",kind:"Fuse.$id",x:60,y:260,inputs:inputs)
+        let rows = ""
+        for band in tweet_bands() {
+            rows.push("    stripe(${band.start},${band.y},Beats.K${band.name})\n")
+        }
+        fuse = std.text.replace(fuse, "__ROWS__",rows)
+        fuse = std.text.replace(fuse, "__PAPER__",card.paper.gpu())
+        fuse = std.text.replace(fuse, "__HEIGHT__","${card.center_y}")
+        fuse = std.text.replace(fuse, "__RADIUS__","${card.radius}")
+        return (g.group("BF${s.id}Fast","Canvas"),move fuse)
+    }
     fuse = std.text.replace(fuse, "__DRAW__", draw)
     g.add("Typeface", kind:"Loader", x:0, y:0, inputs:"[\"Clip1.PNGFormat.PostMultiply\"]=Input{Value=0},Depth=Input{Value=5}",
         meta:"Clips={Clip{ID=\"Clip1\",Filename=\"Setting:/art/spartan.png\",FormatID=\"PNGFormat\",StartFrame=-1,LengthSetManually=true,TrimIn=0,TrimOut=0,ExtendFirst=0,ExtendLast=100000,Loop=0,AspectMode=0,Depth=5,TimeCode=0,GlobalStart=0,GlobalEnd=100000}},")

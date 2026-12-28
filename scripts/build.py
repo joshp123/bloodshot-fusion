@@ -36,7 +36,8 @@ def build(cache, design, art):
             shutil.copyfile(design, src / "design.blood")
             subprocess.run(["./scripts/bloodshot", "build", "fusion"], cwd=engine, check=True)
             shutil.copy(engine / "target/fusion", job / "fusion")
-        for path in [ROOT / "gpu/Canvas.fuse.in", ASSETS / "spartan.lua",
+        for path in [ROOT / "gpu/Canvas.fuse.in", ROOT / "gpu/Bands.fuse.in",
+                     ASSETS / "spartan.lua",
                      ASSETS / "LeagueSpartan-ExtraBold.ttf"]:
             shutil.copyfile(path, job / path.name)
         (job / "art").symlink_to(art)
@@ -54,7 +55,8 @@ def build(cache, design, art):
         pack(job / f"BF {name}.drfx", job / f"{name}.setting", media, kind)
         fast = job / f"{name} GPU.setting"
         if fast.exists():
-            pack(job / f"BF {name} GPU.drfx", fast, media + [ASSETS / "spartan.png", ASSETS / "OFL.txt"], kind)
+            extras = [ASSETS / "spartan.png", ASSETS / "OFL.txt"] if kind == "Titles" else []
+            pack(job / f"BF {name} GPU.drfx", fast, media + extras, kind)
         kit = ROOT / "build" / name
         kit.mkdir(parents=True, exist_ok=True)
         # Prevent two simultaneous builds of the same ID from mixing files.

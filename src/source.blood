@@ -22,7 +22,7 @@ priv fn source_w() -> Scalar { Scalar {code:"ShowSource.Foreground.OriginalWidth
 priv fn source_h() -> Scalar { Scalar {code:"ShowSource.Foreground.OriginalHeight"} }
 
 pub fn Scene.source(mut s: Scene, v: Window) -> Projection {
-    assert !s.input.is_some() && v.width > 0.0 && v.height > 0.0
+    assert !s.effect() && !s.lettering.is_some() && v.width > 0.0 && v.height > 0.0
     let rows = v.rows.limit(n(1.0), source_h())
     let top = v.top_px.limit(n(0.0), source_h().minus(rows))
     let scale = smaller(n(v.width).over(source_w()),n(v.height).over(rows)).times(v.size)

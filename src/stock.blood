@@ -42,12 +42,20 @@ pub fn Graph.convert(mut g: Graph, id: str, source: str) {
 }
 
 priv fn widget(label: str, v: Slider) -> str {
+    if v.toggle {
+        return "LINKS_Name=$label,LINKID_DataType=\"Number\",INPID_InputControl=\"CheckboxControl\",INP_Default=${v.initial},CBC_TriState=false"
+    }
+    if v.choices.len() > 0 {
+        let options = ""
+        for word in v.choices { options.push("{CCS_AddString=${std.json.encode(word)}},") }
+        return "LINKS_Name=$label,LINKID_DataType=\"Number\",INPID_InputControl=\"ComboControl\",INP_Default=${v.initial},INP_Integer=true,INP_MinAllowed=0,INP_MaxAllowed=${v.choices.len()-1},$options"
+    }
     let integer = if v.whole { "true" } else { "false" }
     "LINKS_Name=$label,LINKID_DataType=\"Number\",INPID_InputControl=\"SliderControl\",INP_Default=${v.initial},INP_MinScale=${v.low},INP_MaxScale=${v.high},INP_MinAllowed=${v.low},INP_MaxAllowed=${v.high},INP_Integer=$integer,IC_DisplayedPrecision=2"
 }
 pub fn Control.port(c: Control, mut g: Graph, tool: str) {
     match c.field {
-        .Number { slider } => g.publish(c.id, tool:tool.clone(), input:"F${c.id}", label:slider.label.clone(), page:slider.page.clone())
+        .Number { slider } => if slider.public_input { g.publish(c.id, tool:tool.clone(), input:"F${c.id}", label:slider.label.clone(), page:slider.page.clone()) }
         .Words { edit } => g.publish(c.id, tool:tool.clone(), input:"F${c.id}", label:edit.label.clone(), page:edit.page.clone())
     }
 }
@@ -64,7 +72,7 @@ pub fn Graph.drivers(mut g: Graph, s: Scene) {
                 inputs.push("$name=Input{Value=${slider.initial}},")
             }
             .Words { edit } => {
-                ui.push("$name={LINKS_Name=${std.json.encode(edit.label)},LINKID_DataType=\"Text\",INPID_InputControl=\"TextEditControl\",TEC_Lines=1,TEC_Wrap=false},")
+                ui.push("$name={LINKS_Name=${std.json.encode(edit.label)},LINKID_DataType=\"Text\",INPID_InputControl=\"TextEditControl\",TEC_Lines=${edit.lines},TEC_Wrap=${if edit.lines > 1 {"true"} else {"false"}}},")
                 inputs.push("$name=${literal(edit.initial)},")
             }
         }
@@ -90,8 +98,11 @@ pub fn Graph.timing(mut g: Graph, s: Scene, owner: str) {
 
 priv fn stock(s: Scene) -> str {
     let g = Graph {}
-    if s.input.is_some() {g.host_input()}
+    if s.effect() {g.host_input()}
     g.drivers(s)
+    if s.lettering is .Some(style) {
+        return g.text_post(s,style)
+    }
     if s.draws.len() == 0 {return g.composite(s, "", false)}
     let stack = ""
     for i in 0..s.draws.len() {

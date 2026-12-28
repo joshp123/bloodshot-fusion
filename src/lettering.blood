@@ -1,0 +1,98 @@
+/// Native Text+ variant for material the editor is writing. No source pixels.
+namespace bloodshot.fusion
+
+pub struct Post { author: str, handle: str, text: str, initial: str, accent: Ink }
+pub struct Exchange { tweet: Post, quote: Post }
+
+priv fn Scene.post_fields(mut s: Scene, prefix:str, tab:str, p:Post) {
+    let _ = s.words("${prefix}Author",label:"Name",initial:p.author.clone(),page:tab.clone())
+    let _ = s.words("${prefix}Handle",label:"Handle",initial:p.handle.clone(),page:tab.clone())
+    let _ = s.words("${prefix}Body",label:"Text",initial:p.text.clone(),page:tab.clone(),lines:4)
+    let _ = s.words("${prefix}Initial",label:"Initial",initial:p.initial.clone(),page:tab.clone())
+}
+pub fn Scene.text_fields(mut s:Scene, copy:Exchange, style:Tweet) {
+    s.menu("Show","Show",["Tweet with quote","Tweet only","Quote only"],0.0)
+    s.menu("Place","Placement",["Centre","Left","Right"],0.0)
+    s.menu("Background","Background",["Over camera","Solid"],1.0)
+    let _ = s.slider("Size",label:"Size (%)",initial:100.0,low:20.0,high:100.0)
+    s.post_fields("Post","Tweet",copy.tweet)
+    s.post_fields("Quote","Quote",copy.quote)
+    // Each line stack measures the actual wrapped Text+ result, including
+    // kerning, descenders and line breaks. There is no character-count guess.
+    s.measure("PostH","(InkPostBody.Output.DataWindow[4]-InkPostBody.Output.DataWindow[2])*960/InkPostBody.Output.OriginalWidth")
+    s.measure("QuoteH","(InkQuoteBody.Output.DataWindow[4]-InkQuoteBody.Output.DataWindow[2])*960/InkQuoteBody.Output.OriginalWidth")
+    s.measure("Both","iif(Fields.FShow==0,1,0)")
+    s.measure("Upper","iif(Fields.FShow==2,0,1)")
+    s.measure("Lower","iif(Fields.FShow==1,0,1)")
+    s.measure("QY","(102+Beats.KPostH)*Beats.KBoth")
+    s.measure("Box","75+Beats.KQuoteH")
+    s.measure("Height","(105+Beats.KPostH)*Beats.KUpper+(92+Beats.KQuoteH)*Beats.KLower+Beats.KBoth*3")
+    s.measure("Scale","Fields.FSize*0.01*min(${style.height}/Beats.KHeight,iif(Fields.FPlace==0,1,${style.side_width/style.width}))")
+    s.measure("Center","480+(480-${style.margin}-${style.side_width}/2)*iif(Fields.FPlace==0,0,iif(Fields.FPlace==1,-1,1))")
+    s.measure("Left","Beats.KCenter-${style.width}/2*Beats.KScale")
+    s.measure("Top","${style.center_y}-Beats.KHeight/2*Beats.KScale")
+}
+
+priv struct Tile {
+    x:str,y:str,w:str,h:str,ink:Ink
+    border:f64=0.0, radius:f64=0.0
+    circle:bool=false
+    alpha:str="1"
+}
+priv fn Graph.tile(mut g:Graph,id:str,under:str,row:i64,t:Tile) -> str {
+    let mask = if t.circle {"EllipseMask"} else {"RectangleMask"}
+    let fill = if t.border>0.0 {"Solid=Input{Value=0},BorderWidth=Input{Value=${t.border/960.0}},"} else {""}
+    let shape = if t.circle {""} else {"CornerRadius=Input{Value=${t.radius}},"}
+    let center = expr("Point((Beats.KLeft+(${t.x})*Beats.KScale)/960,1-(Beats.KTop+(${t.y})*Beats.KScale)/540)")
+    let width = expr("(${t.w})*Beats.KScale/960")
+    // EllipseMask measures both axes in frame widths.
+    let height = expr(if t.circle {"(${t.h})*Beats.KScale/960"} else {"(${t.h})*Beats.KScale/540"})
+    g.add("Edge$id",kind:mask,x:120,y:row,inputs:"$fill${shape}MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$center,Width=$width,Height=$height")
+    g.add("Fill$id",kind:"Background",x:300,y:row,inputs:"$FRAME,TopLeftRed=Input{Value=${t.ink.r}},TopLeftGreen=Input{Value=${t.ink.g}},TopLeftBlue=Input{Value=${t.ink.b}},EffectMask=Input{SourceOp=\"Edge$id\",Source=\"Mask\"}")
+    g.add(id,kind:"Merge",x:600,y:row,inputs:"Background=${image(under)},Foreground=${image("Fill$id")},Blend=${expr(t.alpha)}")
+    id.clone()
+}
+
+priv struct Line {
+    x:str,y:str,size:f64,width:f64,ink:Ink
+    bold:bool=false,center:bool=false
+}
+priv fn Graph.line(mut g:Graph,id:str,under:str,row:i64,alpha:str,opts:Line) -> str {
+    let weight = if opts.bold {"Bold"} else {"Regular"}
+    let center = if opts.center {"0"} else {"-1"}
+    g.add("Ink$id",kind:"TextPlus",x:300,y:row,
+        inputs:"$FRAME,StyledText=${expr("Fields.F$id")},Font=${literal("Helvetica Neue")},Style=${literal(weight)},Size=Input{Value=${opts.size/960.0}},LayoutType=Input{Value=1},Wrap=Input{Value=1},LayoutWidth=Input{Value=${opts.width/960.0}},LayoutHeight=Input{Value=0.94},HorizontalLeftCenterRight=Input{Value=$center},VerticalTopCenterBottom=Input{Value=-1},${opts.ink.stock("1")}")
+    let lx = if opts.center {"0.5-(Ink$id.Output.DataWindow[1]+Ink$id.Output.DataWindow[3])/(2*Ink$id.Output.OriginalWidth)"} else {"0.5-Ink$id.Output.DataWindow[1]/Ink$id.Output.OriginalWidth"}
+    let ly = if opts.center {"0.5-(Ink$id.Output.DataWindow[2]+Ink$id.Output.DataWindow[4])/(2*Ink$id.Output.OriginalHeight)"} else {"0.5-Ink$id.Output.DataWindow[4]/Ink$id.Output.OriginalHeight"}
+    let point = expr("Point((Beats.KLeft+(${opts.x})*Beats.KScale)/960+($lx)*Beats.KScale,1-(Beats.KTop+(${opts.y})*Beats.KScale)/540+($ly)*Beats.KScale)")
+    g.add("Set$id",kind:"Merge",x:600,y:row,
+        inputs:"Background=${image(under)},Foreground=${image("Ink$id")},Blend=${expr(alpha)},Center=$point,Size=${expr("Beats.KScale")},FilterMethod=Input{Value=8}")
+    "Set$id"
+}
+
+pub fn Graph.text_post(mut g:Graph,s:Scene,t:Tweet) -> str {
+    let ink = rgb(0x101419)
+    let muted = rgb(0x566571)
+    let white = rgb(0xFFFFFF)
+    let middle = "${t.width/2.0}"
+    g.add("Ground",kind:"Background",x:600,y:0,
+        inputs:"$FRAME,TopLeftRed=Input{Value=${t.paper.r}},TopLeftGreen=Input{Value=${t.paper.g}},TopLeftBlue=Input{Value=${t.paper.b}},TopLeftAlpha=${expr("Fields.FBackground")}")
+    let sheet = g.tile("Sheet","Ground",80,x:middle.clone(),y:"Beats.KHeight/2",w:"${t.width}",h:"Beats.KHeight",ink:white,radius:t.radius)
+    if t.text is .Some(copy) {
+        let main = "Beats.KUpper"
+        let sub = "Beats.KLower"
+        let a = g.tile("PostPhoto",sheet,160,x:"48",y:"43",w:"50",h:"50",ink:copy.tweet.accent,circle:true,alpha:main.clone())
+        let b = g.line("PostInitial",a,240,main,x:"48",y:"43",width:80.0,size:36.0,ink:white,center:true,bold:true)
+        let c = g.line("PostAuthor",b,320,main,x:"88",y:"22",width:360.0,size:31.0,ink:ink,bold:true)
+        let d = g.line("PostHandle",c,400,main,x:"88",y:"48",width:360.0,size:25.0,ink:muted)
+        let e = g.line("PostBody",d,480,main,x:"25",y:"84",width:t.width-50.0,size:37.0,ink:ink)
+        let f = g.tile("Inset",e,560,x:middle.clone(),y:"Beats.KQY+Beats.KBox/2",w:"${t.width-48.0}",h:"Beats.KBox",ink:rgb(0xCAD4DB),alpha:"Beats.KBoth",border:1.35,radius:0.19)
+        let h = g.tile("QuotePhoto",f,640,x:"56",y:"Beats.KQY+31",w:"32",h:"32",ink:copy.quote.accent,circle:true,alpha:sub.clone())
+        let i = g.line("QuoteInitial",h,720,sub,x:"56",y:"Beats.KQY+31",width:70.0,size:23.0,ink:white,center:true,bold:true)
+        let j = g.line("QuoteAuthor",i,800,sub,x:"82",y:"Beats.KQY+22",width:300.0,size:26.0,ink:ink,bold:true)
+        let k = g.line("QuoteHandle",j,880,sub,x:"92+(InkQuoteAuthor.Output.DataWindow[3]-InkQuoteAuthor.Output.DataWindow[1])*960/InkQuoteAuthor.Output.OriginalWidth",y:"Beats.KQY+24",width:280.0,size:23.0,ink:muted)
+        let result = g.line("QuoteBody",k,960,sub,x:"41",y:"Beats.KQY+57",width:t.width-82.0,size:31.0,ink:ink)
+        g.convert("ToTimeline",result)
+    }
+    g.group("BF${s.id}","ToTimeline")
+}

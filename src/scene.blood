@@ -28,8 +28,11 @@ pub fn Scalar.between(t: Scalar, start: f64, end: f64) -> Scalar {
 pub struct Slider {
     label: str, initial: f64, low: f64, high: f64
     page: str = "Controls", whole: bool = false
+    choices: Vec<str> = []
+    toggle: bool = false
+    public_input: bool = true
 }
-pub struct Lettering { label: str, initial: str, page: str = "Copy" }
+pub struct Lettering { label: str, initial: str, page: str = "Copy", lines: u64 = 1 }
 pub enum Field { Number { slider: Slider }, Words { edit: Lettering } }
 pub struct Control { id: str, field: Field }
 pub enum Copy {
@@ -56,11 +59,15 @@ pub struct Scene {
     stock_only: bool = false
     font: str = "League Spartan", style: str = "ExtraBold"
     input: Option<Projection> = .None
+    post: Option<Tweet> = .None
+    lettering: Option<Tweet> = .None
     controls: Vec<Control> = []
     channels: Vec<Channel> = []
     draws: Vec<Draw> = []
     plates: Vec<Layer> = []
 }
+
+pub fn Scene.effect(s: Scene) -> bool { s.input.is_some() || s.post.is_some() }
 
 priv fn check_id(id: str) {
     assert id.len() > 0
