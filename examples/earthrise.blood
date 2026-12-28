@@ -1,19 +1,21 @@
 /// A plate and its locator share one transform. Moving the end scale in
 /// the Inspector cannot leave the locator behind at its original position.
-namespace bloodshot.fusion
+namespace bloodshot_fusion
 
-priv fn design() -> Scene {
+pub fn design() -> Scene {
     let s = Scene { id: "Earthrise" }
-    let at = s.slider("Start", label: "Move at (s)", initial: 1.4, low: 0.0, high: 8.0)
-    let zoom = s.slider("Zoom", label: "Push in (%)", initial: 24.0, low: 0.0, high: 50.0)
-    let caption = s.words("Title", label: "Headline", initial: "Earthrise")
-    let push = s.cue("Push", at: at, duration: 4.0)
-    let indicate = s.cue("Locate", at: n(0.35), duration: 0.55)
+    let at = s.slider("Start", Slider { label: "Move at (s)", initial: 1.4, low: 0.0, high: 8.0 })
+    let zoom = s.slider("Zoom", Slider { label: "Push in (%)", initial: 24.0, low: 0.0, high: 50.0 })
+    let caption = s.words("Title", Lettering { label: "Headline", initial: "Earthrise" })
+    let push = s.cue("Push", Cue { at: at, duration: 4.0, ease: motion.Ease.whip() })
+    let indicate = s.cue("Locate", Cue { at: n(0.35), duration: 0.55, ease: motion.Ease.snap() })
     let scale = n(0.38).plus(push.times(zoom).times(n(0.0038)))
     let px = 1702.0
     let py = 1548.0
     let photo = Plate {
-        file: "earthrise.jpg", width_px: 3000, height_px: 3000
+        file: "earthrise.jpg"
+        width_px: 3000
+        height_px: 3000
         left: push.between(638.0, 715.0).minus(scale.times(n(px)))
         top: push.between(181.0, 161.0).minus(scale.times(n(py)))
         scale
@@ -21,12 +23,15 @@ priv fn design() -> Scene {
     s.image("Photograph", photo)
     let light = rgb(0xF9F6EB)
     let amber = rgb(0xFF9A46)
-    s.label("Mission", x: n(123.0), y: n(124.0), size: n(27.0), text: fixed("APOLLO 8"), ink: amber)
-    s.label("Title", x: n(265.0), y: n(228.0), size: n(100.0), max_width: 463.0, max_size: 100.0, text: caption, ink: light)
-    s.rule("Keyline", left: 61.0, right: 468.0, y: 257.0, weight: 1.5, ink: light, progress: indicate.clone())
-    s.label("Date", x: n(135.0), y: n(296.0), size: n(27.0), text: fixed("24 DEC 1968"), ink: light)
-    s.label("Credit", x: n(147.0), y: n(338.0), size: n(18.0), text: fixed("NASA / BILL ANDERS"), ink: light)
-    s.brackets("Earth", photo, target: Rect {left: 1422.0, top: 1329.0, width: 560.0, height: 438.0},
-        color: amber, opacity: indicate)
+    s.label("Mission", TypeLine { x: n(123.0), y: n(124.0), size: n(27.0), text: fixed("APOLLO 8"), ink: amber })
+    s.label("Title", TypeLine { x: n(265.0), y: n(228.0), size: n(100.0), max_width: 463.0, max_size: 100.0, text: caption, ink: light })
+    s.rule("Keyline", Rule { left: 61.0, right: 468.0, y: 257.0, weight: 1.5, ink: light, progress: indicate.clone() })
+    s.label("Date", TypeLine { x: n(135.0), y: n(296.0), size: n(27.0), text: fixed("24 DEC 1968"), ink: light })
+    s.label("Credit", TypeLine { x: n(147.0), y: n(338.0), size: n(18.0), text: fixed("NASA / BILL ANDERS"), ink: light })
+    s.brackets("Earth", photo, Brackets {
+        target: Rect { left: 1422.0, top: 1329.0, width: 560.0, height: 438.0 }
+        color: amber
+        opacity: indicate
+    })
     move s
 }

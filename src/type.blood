@@ -1,44 +1,139 @@
-/// Fail at the source file, before the smaller GPU character set can silently
-/// substitute a glyph. The native version can also use system fonts after import.
-namespace bloodshot.fusion
+/// Pure-Blood MTSDF font metrics loader, Lua emitter, and shift-left glyph/width validator.
+namespace bloodshot_fusion
 
-priv fn check_type(field: str, copy: str) fails {bloodshot.Error} {
-    if copy.contains("__DRAW__") {
-        fail bloodshot.err(.Cli, "$field: reserved build token")
+@derive(std.Json)
+pub struct AtlasGlyph {
+    pub cp: u64
+    pub cell: u64
+    pub adv: f64
+    pub ink: u64
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub ix0: f64
+    pub iy0: f64
+    pub ix1: f64
+    pub iy1: f64
+}
+
+@derive(std.Json)
+pub struct AtlasMetrics {
+    @std.Json(rename: "atlasW")
+    pub atlas_w: u64
+    @std.Json(rename: "atlasH")
+    pub atlas_h: u64
+    pub cols: u64
+    pub rows: u64
+    @std.Json(rename: "cellW")
+    pub cell_w: u64
+    @std.Json(rename: "cellH")
+    pub cell_h: u64
+    @std.Json(rename: "pxRange")
+    pub px_range: f64
+    @std.Json(rename: "texelsPerEm")
+    pub texels_per_em: f64
+    @std.Json(rename: "emRange")
+    pub em_range: f64
+    pub ascent: f64
+    pub descent: f64
+    @std.Json(rename: "capHeight")
+    pub cap_height: f64
+    @std.Json(rename: "xHeight")
+    pub x_height: f64
+    pub glyphs: Vec<AtlasGlyph>
+    pub kern: Map<str, f64>
+}
+
+pub fn load_atlas_metrics(path: str) -> AtlasMetrics needs { std.sys.Fs } fails { Problem } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        _ => fail problem("could not read font atlas metrics '$path'"),
     }
-    for cp in copy.chars() {
-        if (cp >= 32 && cp <= 126) || (cp >= 8211 && cp <= 8212) || (cp >= 8216 && cp <= 8217) ||
-            cp == 8220 || cp == 8221 || cp == 8226 || cp == 8230 ||
-            cp == 8364 || cp == 163 || cp == 176 || cp == 215 { continue }
-        fail bloodshot.err(.Cli, "$field: glyph ${cp.to_u64()} is missing from this font atlas")
+    std.json.decode<AtlasMetrics>(raw) catch {
+        _ => fail problem("invalid JSON in font atlas metrics '$path'"),
     }
 }
 
-pub fn Scene.validate_type(s: Scene) needs {bloodshot.TextHost} fails {bloodshot.Error} {
-    if s.font != "League Spartan" || s.style != "ExtraBold" {
-        fail bloodshot.err(.Cli,"Use stock_only: true for a different font")
+pub fn AtlasMetrics.to_lua(m: AtlasMetrics) -> str {
+    let out = "-- Metrics for the bundled League Spartan ExtraBold MTSDF atlas. See OFL.txt.\n"
+    let cell_em = m.cell_w.to_f64() / m.texels_per_em
+    out.push("local PX_RANGE = ${m.px_range}\n")
+    out.push("local TEXELS_PER_EM = ${m.texels_per_em}\n")
+    out.push("local CELL_EM = $cell_em\n")
+    out.push("local EM_CAL = 1.005\n")
+    out.push("local GLYPHS = {\n")
+    for g in m.glyphs {
+        out.push("  [${g.cp}]={${g.cell},${g.adv},${g.ink},${g.x0},${g.y1}},\n")
     }
-    if !bloodshot.register_font_file("LeagueSpartan-ExtraBold.ttf",18u8) {
-        fail bloodshot.err(.Io,"missing League Spartan ExtraBold")
+    out.push("}\nlocal KERN = {\n")
+    m.kern.for_each({ k, v =>
+        out.push("  [${std.json.encode(k)}]=$v,\n")
+    })
+    out.push("}\n")
+    out
+}
+
+pub fn AtlasMetrics.measure_width(m: AtlasMetrics, copy: str, pt: f64) -> f64 {
+    let em_pt = pt * 1.005
+    let total = 0.0
+    let prev: Option<u64> = .None
+    for cp in copy.chars() {
+        let code = cp.to_u64()
+        let adv = 0.491
+        for g in m.glyphs {
+            if g.cp == code {
+                adv = g.adv
+                break
+            }
+        }
+        if prev is .Some(p) {
+            if m.kern.lookup("$p,$code") is .Some(kv) {
+                total += kv
+            }
+        }
+        total += adv
+        prev = .Some(code)
+    }
+    total * em_pt
+}
+
+priv fn check_atlas_glyphs(field: str, copy: str, m: AtlasMetrics) fails { Problem } {
+    if copy.contains("__DRAW__") {
+        fail problem("$field: reserved build token")
+    }
+    for cp in copy.chars() {
+        let code = cp.to_u64()
+        let ok = for g in m.glyphs {
+            if g.cp == code { break true }
+        } else { false }
+        if !ok {
+            fail problem("$field: glyph $code is missing from the bundled GPU font atlas")
+        }
+    }
+}
+
+pub fn Scene.validate_type(s: Scene, metrics: AtlasMetrics) fails { Problem } {
+    if s.font != "League Spartan" || s.style != "ExtraBold" {
+        fail problem("use stock_only: true for a font other than League Spartan ExtraBold")
     }
     for c in s.controls {
-        if c.field is .Number(slider) { check_type(c.id, slider.label)? }
-        if c.field is .Words(edit) {
-            check_type(c.id, edit.initial)?
-            check_type(c.id, edit.label)?
-            if edit.initial.len() == 0 { fail bloodshot.err(.Cli, "${c.id}: empty initial label") }
+        if c.field is .Number { slider } { check_atlas_glyphs(c.id, slider.label, metrics)? }
+        if c.field is .Words { edit } {
+            check_atlas_glyphs(c.id, edit.initial, metrics)?
+            check_atlas_glyphs(c.id, edit.label, metrics)?
+            if edit.initial.is_empty() { fail problem("${c.id}: empty initial label") }
         }
     }
     for d in s.draws {
-        if d.mark is .Label(line) {
-            if line.text is .Fixed(value) { check_type(d.id, value)? }
-            if line.text is .Live(id) {
+        if d.mark is .Label { line } {
+            if line.text is .Fixed { value } { check_atlas_glyphs(d.id, value, metrics)? }
+            if line.text is .Live { id } {
                 for c in s.controls {
-                    if c.id == id && c.field is .Words(edit) {
+                    if c.id == id && c.field is .Words { edit } {
                         if line.max_width > 0.0 {
-                            let ink = bloodshot.exact_ink(edit.initial,line.max_size.to_f32(),18u8)
-                            if ink.w.to_f64() > line.max_width {
-                                fail bloodshot.err(.Cli,"$id exceeds its ${line.max_width} pt slot at the specified size")
+                            let w = metrics.measure_width(edit.initial, line.max_size)
+                            if w > line.max_width {
+                                fail problem("$id exceeds its ${line.max_width} pt slot (${w} pt measured)")
                             }
                         }
                     }

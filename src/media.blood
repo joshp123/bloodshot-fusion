@@ -1,50 +1,69 @@
+/// Packaged image plates and pre-linearised DWG compositing.
 /// A viewport is stationary in the picture. A point on a plate is in source pixels.
-namespace bloodshot.fusion
+namespace bloodshot_fusion
 
 @derive(Copy)
-pub struct Rect { left: f64, top: f64, width: f64, height: f64 }
+pub struct Rect {
+    pub left: f64
+    pub top: f64
+    pub width: f64
+    pub height: f64
+}
 
 pub struct Plate {
-    file: str
-    width_px: u64, height_px: u64
-    scale: Scalar
-    left: Scalar, top: Scalar
-    // A nonempty crop moves with the source. Clip remains fixed on the canvas.
-    crop_px: Rect = Rect { left: 0.0, top: 0.0, width: 0.0, height: 0.0 }
-    clip: Rect = Rect { left: 0.0, top: 0.0, width: 960.0, height: 540.0 }
+    pub file: str
+    pub width_px: u64
+    pub height_px: u64
+    pub scale: Scalar
+    pub left: Scalar
+    pub top: Scalar
+    pub crop_px: Rect = Rect { left: 0.0, top: 0.0, width: 0.0, height: 0.0 }
+    pub clip: Rect = Rect { left: 0.0, top: 0.0, width: 960.0, height: 540.0 }
 }
-pub struct Layer { id: str, plate: Plate }
+
+pub struct Layer {
+    pub id: str
+    pub plate: Plate
+}
 
 pub fn Plate.x(p: Plate, px: f64) -> Scalar { p.left.plus(p.scale.times(n(px))) }
 pub fn Plate.y(p: Plate, px: f64) -> Scalar { p.top.plus(p.scale.times(n(px))) }
+
 pub fn Scene.image(mut s: Scene, id: str, plate: Plate) {
-    check_id(id)
-    for layer in s.plates {assert layer.id != id}
+    assert !id.is_empty()
+    for layer in s.plates { assert layer.id != id }
     s.plates.push(Layer { id: id.clone(), plate: plate.clone() })
 }
 
-pub fn Scene.validate_media(s: Scene) needs { bloodshot.Host } fails { bloodshot.Error } {
+/// Pure-Blood image header validation via `pkg/image` (no Python, no external Bloodshot host).
+pub fn Scene.validate_media(s: Scene, art_dir: str) needs { std.sys.Fs } fails { Problem } {
     for layer in s.plates {
         let p = layer.plate
         let r = p.clip
         if r.width <= 0.0 || r.height <= 0.0 || r.left < 0.0 || r.top < 0.0 ||
-           r.left+r.width > 960.0 || r.top+r.height > 540.0 {
-            fail bloodshot.err(.Cli, "${layer.id}: viewport outside picture")
+           r.left + r.width > 960.0 || r.top + r.height > 540.0 {
+            fail problem("${layer.id}: viewport outside 960x540 picture")
         }
         let cut = p.crop_px
         if cut.width != 0.0 || cut.height != 0.0 || cut.left != 0.0 || cut.top != 0.0 {
             if cut.width <= 0.0 || cut.height <= 0.0 || cut.left < 0.0 || cut.top < 0.0 ||
-               cut.left+cut.width > p.width_px.to_f64() || cut.top+cut.height > p.height_px.to_f64() {
-                fail bloodshot.err(.Cli, "${layer.id}: crop outside source")
+               cut.left + cut.width > p.width_px.to_f64() || cut.top + cut.height > p.height_px.to_f64() {
+                fail problem("${layer.id}: crop outside source image")
             }
         }
         if p.file.contains("/") || p.file.contains("\\") || p.file.contains("\n") ||
            !(p.file.ends_with(".jpg") || p.file.ends_with(".png")) {
-            fail bloodshot.err(.Cli, "use a PNG or JPG basename in art/")
+            fail problem("use a PNG or JPG basename in art directory: '${p.file}'")
         }
-        let img = bloodshot.decode_image_rgba("art/${p.file}")?
-        if img.width.to_u64()!=p.width_px || img.height.to_u64()!=p.height_px {
-            fail bloodshot.err(.Cli, "${p.file}: source changed. Check framing and anchors")
+        let full_path = std.path.join(art_dir, p.file)
+        let bytes = std.sys.Fs.read(full_path) catch {
+            _ => fail problem("missing art asset '$full_path'"),
+        }
+        let info = image.inspect(bytes.view_of(), image.Caps.default()) catch {
+            _ => fail problem("could not decode image header for '$full_path'"),
+        }
+        if info.w.to_u64() != p.width_px || info.h.to_u64() != p.height_px {
+            fail problem("${p.file}: expected ${p.width_px}x${p.height_px}, found ${info.w}x${info.h}")
         }
     }
 }
@@ -54,78 +73,98 @@ priv fn plate_expr(value: Scalar, source: str) -> str {
 }
 
 /// Intersect the projected source crop with a stationary design-space viewport.
-/// This prevents changing a quote's size from exposing the adjacent paragraphs.
-priv fn mask_bounds(p: Plate, owner: str) -> str {
+priv fn mask_bounds(s: Scene, p: Plate, owner: str) -> str {
     let r = p.clip
     let crop = p.crop_px
     if crop.width == 0.0 {
-        let cx = (r.left + r.width/2.0)/960.0
-        let cy = 1.0-(r.top + r.height/2.0)/540.0
-        return "Center=Input{Value={$cx,$cy}},Width=Input{Value=${r.width/960.0}},Height=Input{Value=${r.height/540.0}}"
+        let cx = (r.left + r.width / 2.0) / 960.0
+        let cy = 1.0 - (r.top + r.height / 2.0) / 540.0
+        return "Center=Input{Value={$cx,$cy}},Width=Input{Value=${r.width / 960.0}},Height=Input{Value=${r.height / 540.0}}"
     }
-    let l = "max(${r.left},${plate_expr(p.x(crop.left),owner)})"
-    let t = "max(${r.top},${plate_expr(p.y(crop.top),owner)})"
-    let x = "min(${r.left+r.width},${plate_expr(p.x(crop.left+crop.width),owner)})"
-    let y = "min(${r.top+r.height},${plate_expr(p.y(crop.top+crop.height),owner)})"
-    let center = expr("Point(($l+$x)/1920,1-($t+$y)/1080)")
-    let width = expr("max(0,$x-$l)/960")
-    let height = expr("max(0,$y-$t)/540")
+    let l = "max(${r.left},${plate_expr(p.x(crop.left), owner)})"
+    let t = "max(${r.top},${plate_expr(p.y(crop.top), owner)})"
+    let x = "min(${r.left + r.width},${plate_expr(p.x(crop.left + crop.width), owner)})"
+    let y = "min(${r.top + r.height},${plate_expr(p.y(crop.top + crop.height), owner)})"
+    let center = inlined_expr(s, "Point(($l+$x)/1920,1-($t+$y)/1080)", owner)
+    let width = inlined_expr(s, "max(0,$x-$l)/960", owner)
+    let height = inlined_expr(s, "max(0,$y-$t)/540", owner)
     "Center=$center,Width=$width,Height=$height"
 }
 
-/// Keep the original in a Loader in both versions. Native masks and transforms
-/// use the same coordinates as the annotations above them.
+/// Composite packaged plates, live clip sources, and drawing layers into linear DWG.
+/// Solid paper colours are pre-linearised to DWG at compile time to eliminate per-frame
+/// full-frame ColorSpaceTransform passes when no Rec.709 Loader plates are present.
 pub fn Graph.composite(mut g: Graph, s: Scene, drawing: str, accelerated: bool) -> str {
     let name = if accelerated { "BF${s.id}Fast" } else { "BF${s.id}" }
-    if s.plates.len() == 0 && !s.effect() {return g.group(name, drawing)}
-    let owner = if accelerated {"Canvas"} else {"Fields"}
-    if accelerated && !s.post.is_some() {g.timing(s, owner)}
+    if s.plates.len() == 0 && !s.effect() { return g.group(name, drawing) }
+    let owner = if accelerated { "Canvas" } else { "Fields" }
+
+    // Determine whether we have Rec.709 packaged plates needing a CST.
+    let needs_cst = s.plates.len() > 0 || s.input.is_some()
     let blank = if s.input is .Some(view) {
-        "TopLeftRed=Input{Value=${view.paper.r}},TopLeftGreen=Input{Value=${view.paper.g}},TopLeftBlue=Input{Value=${view.paper.b}},TopLeftAlpha=${expr(view.opacity.code)}"
-    } else if s.post.is_some() && s.plates.len()>0 {
+        let c = if needs_cst { view.paper } else { view.paper.to_linear_dwg() }
+        "TopLeftRed=Input{Value=${c.r}},TopLeftGreen=Input{Value=${c.g}},TopLeftBlue=Input{Value=${c.b}},TopLeftAlpha=${inlined_expr(s, view.opacity.code, owner)}"
+    } else if s.post.is_some() && s.plates.len() > 0 {
         "TopLeftAlpha=Input{Value=0}"
     } else if s.post is .Some(card) {
-        "TopLeftRed=Input{Value=${card.paper.r}},TopLeftGreen=Input{Value=${card.paper.g}},TopLeftBlue=Input{Value=${card.paper.b}},TopLeftAlpha=${expr("Fields.FBackground")}"
-    } else {"TopLeftAlpha=Input{Value=0}"}
-    // Avoid a 16-bit integer intermediate in managed projects. It rounds
-    // antialiased glyph edges before the display transform can restore them.
-    let depth = if s.post.is_some() {"Depth=Input{Value=8},"} else {""}
-    g.add("Blank",kind:"Background", x:0, y:960, inputs:"$FRAME,${depth}$blank")
+        // Pre-linearised directly to linear DWG: zero ColorSpaceTransform cost per frame!
+        let c = card.paper.to_linear_dwg()
+        "TopLeftRed=Input{Value=${c.r}},TopLeftGreen=Input{Value=${c.g}},TopLeftBlue=Input{Value=${c.b}},TopLeftAlpha=${inlined_expr(s, "Fields.FBackground", owner)}"
+    } else {
+        "TopLeftAlpha=Input{Value=0}"
+    }
+    let depth = if s.post.is_some() { "Depth=Input{Value=8}," } else { "" }
+    g.add("Blank", Node { kind: "Background", x: 0, y: 960, inputs: "$FRAME,${depth}$blank" })
     let lower = "Blank"
     for i in 0..s.plates.len() {
         let layer = s.plates[i]
         let p = layer.plate
-        let row = 780 + 120*i.to_i64()
+        let row = 780 + 120 * i.to_i64()
         let id = layer.id
         let file = std.json.encode("Setting:/art/${p.file}")
-        let format = if p.file.ends_with(".png") {"PNGFormat"} else {"JpegFormat"}
+        let format = if p.file.ends_with(".png") { "PNGFormat" } else { "JpegFormat" }
         let clip = "ID=\"Clip1\",Filename=$file,FormatID=\"$format\",StartFrame=-1,LengthSetManually=true,TrimIn=0,TrimOut=0,ExtendFirst=0,ExtendLast=100000,Loop=0,AspectMode=0,Depth=5,TimeCode=0,GlobalStart=0,GlobalEnd=100000"
-        g.add("Source$id",kind:"Loader",x:-180,y:row,inputs:"Depth=Input{Value=5}",meta:"Clips={Clip{$clip}},")
-        // A roll can make local time negative. Even a looping Loader
-        // has a Global In. Sample static art at zero on both sides of the cut.
-        g.add("Still$id",kind:"TimeStretcher",x:0,y:row,
-            inputs:"Input=${image("Source$id")},SourceTime=Input{Value=0}")
-        g.publish("Image$id",tool:"Source$id",input:"Clip",label:id.clone(),page:"Media")
-        let bounds = mask_bounds(p,owner)
-        g.add("Mask$id",kind:"RectangleMask",x:180,y:row-54,
-            inputs:"MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},$bounds")
-        let x = plate_expr(p.x(p.width_px.to_f64()/2.0),owner)
-        let y = plate_expr(p.y(p.height_px.to_f64()/2.0),owner)
-        let centre = expr("Point(($x)/960,1-($y)/540)")
-        let scale = expr("(${plate_expr(p.scale, owner)})*self.Background.OriginalWidth/960")
-        let blend = if s.post.is_some() {"Blend=${expr("$owner.FBackground")},"} else {""}
-        g.add("View$id",kind:"Merge",x:180,y:row,
-            inputs:"Background=${image(lower)},Foreground=${image("Still$id")},Center=$centre,Size=$scale,${blend}FilterMethod=Input{Value=8},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$id\",Source=\"Mask\"}")
+        g.add("Source$id", Node { kind: "Loader", x: -180, y: row, inputs: "Depth=Input{Value=5}", meta: "Clips={Clip{$clip}}," })
+        g.add("Still$id", Node { kind: "TimeStretcher", x: 0, y: row, inputs: "Input=${image("Source$id")},SourceTime=Input{Value=0}" })
+        g.publish("Image$id", Port { tool: "Source$id", input: "Clip", label: id.clone(), page: "Media" })
+        let bounds = mask_bounds(s, p, owner)
+        g.add("Mask$id", Node { kind: "RectangleMask", x: 180, y: row - 54, inputs: "MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},$bounds" })
+        let x = plate_expr(p.x(p.width_px.to_f64() / 2.0), owner)
+        let y = plate_expr(p.y(p.height_px.to_f64() / 2.0), owner)
+        let centre = inlined_expr(s, "Point(($x)/960,1-($y)/540)", owner)
+        let scale = inlined_expr(s, "(${plate_expr(p.scale, owner)})*self.Background.OriginalWidth/960", owner)
+        let blend = if s.post.is_some() { "Blend=${inlined_expr(s, "$owner.FBackground", owner)}," } else { "" }
+        g.add("View$id", Node {
+            kind: "Merge"
+            x: 180
+            y: row
+            inputs: "Background=${image(lower)},Foreground=${image("Still$id")},Center=$centre,Size=$scale,${blend}FilterMethod=Input{Value=8},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$id\",Source=\"Mask\"}"
+        })
         lower = "View$id"
     }
     if s.input is .Some(view) {
-        g.clip_view(view,lower)
+        g.clip_view(s, view, lower)
         lower = "ShowSource"
     }
-    g.convert("MediaColour",lower)
-    let media = if accelerated {"MediaColour"} else if s.post is .Some(card) { g.render_tweet(card,"MediaColour") } else {"MediaColour"}
-    if drawing == "" {return g.group(name,media)}
-    g.add("Composite",kind:"Merge",x:1220,y:420,
-        inputs:"Background=${image(media)},Foreground=${image(drawing)},PerformDepthMerge=Input{Value=0}")
-    g.group(name,"Composite")
+    let bg_ready = if needs_cst {
+        g.convert("MediaColour", lower)
+        "MediaColour"
+    } else {
+        lower
+    }
+    let media = if accelerated {
+        bg_ready
+    } else if s.post is .Some(card) {
+        g.render_tweet(s, card, bg_ready)
+    } else {
+        bg_ready
+    }
+    if drawing.is_empty() { return g.group(name, media) }
+    g.add("Composite", Node {
+        kind: "Merge"
+        x: 1220
+        y: 420
+        inputs: "Background=${image(media)},Foreground=${image(drawing)},PerformDepthMerge=Input{Value=0}"
+    })
+    g.group(name, "Composite")
 }

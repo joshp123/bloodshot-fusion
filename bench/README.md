@@ -1,58 +1,51 @@
-# How fast is Forecast inside Fusion?
+# Benchmarks
 
-A 12.88-second title shows nine values, fades six out and spreads the remaining three across the frame. [One Blood file](../examples/forecast.blood) supplies the positions, text, colours and movement for both versions. Both render inside Resolve Studio 21.2.1 on an Apple M4 with 16 GB, at 3840 × 2160, 25p, DaVinci Wide Gamut / Intermediate, Rec.709 Gamma 2.4 output, render cache off.
+All measurements were taken inside **DaVinci Resolve Studio 21.2.1 on Apple M4 (16 GB)** at **3840 x 2160, 25p, DaVinci WG / DaVinci Intermediate -> Rec.709 Gamma 2.4**, with **Render Cache OFF**.
 
-## Results
+Every run compares our **DAG-inlined Stock compiler** against our **DoD + `IMG_DeferAlloc` GPU Fuses**, generated from the same Blood design, using a DoD-preserving downstream Fusion probe (`bench/BFRead.fuse.in`, `REG_SupportsDoD = true`, `INP_AcceptsDoD = true`) that evaluates all 125 frames inside Fusion and verifies non-zero pixels strictly inside each frame's `DataWindow`. Controls are mutated between runs and run order alternates (GPU-first / Stock-first).
 
-The control is an editable Shapes graph from the same compiler, using sText, sRectangle, sMerge and one sRender. It is a useful stock implementation. An expert could hand-optimise a different graph. This test says nothing about a particular third-party title, standalone Bloodshot, or the speed of the Edit page viewer.
+## Summary (125 UHD frames, alternating paired runs)
 
-| Installed titles | Stock | GPU | Speedup |
-| --- | ---: | ---: | ---: |
-| 322 frames, including holds | 31.05 s | 1.63 s | **17.81×** |
-| 26 moving frames, 136–161 inclusive | 2.70 s | 0.49 s | **5.51×** |
-| Edit to a matching UHD PNG | 609 ms | 299 ms | **2.04×** |
+| Workload | Stock median | GPU median | Median paired speedup | Moving-frame speedup | GPU DoD |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **BF Tweet** side-by-side over camera (Quote -> Tweet scroll, 3x `1782 px`) | 47.28 s | 1.99 s | **24.38x** | **15.59x** | `1790x842..1148` |
+| **BF Tweet** centred Blue + Pin author + 4 keyframed stops (4x `2376x5864`) | 69.76 s | 16.75 s | **5.08x** | **3.65x** | `3840x2160` (opaque Blue) |
+| **BF Forecast** 9-to-3 bar chart (League Spartan vs 16-bit MTSDF) | 6.76 s | 1.13 s | **5.98x** | **2.16x** | `3669x1997` |
 
-Render times are the medians of four runs per path. Speedup is the median of the four **paired ratios**, so dividing the two median times gives a different number. Edit times are the medians of 18 edits each, and the edit speedup divides those medians. Startup, template installation, compilation, timeline creation and transfer to a physical display are outside the clock.
+Note that the Stock baseline here is already **~22x faster** than uninlined Fusion `Beats.*` expression graphs (inlining 174 `Beats.*` cross-references into flat local Lua reduced a 579-frame stock tweet export from 1,471.4 s to 66.2 s with 0/255 pixel difference).
 
-| Run | First | Stock | GPU | Ratio |
-| --- | --- | ---: | ---: | ---: |
-| 1 | GPU | 32.182 s | 2.126 s | 15.14× |
-| 2 | Stock | 28.109 s | 1.655 s | 16.99× |
-| 3 | Stock | 29.909 s | 1.605 s | 18.63× |
-| 4 | GPU | 64.675 s | 1.532 s | 42.22× |
+## Raw paired runs
 
-The machine was shared and the last stock run was slow. The [first session](imported) imported the same graphs directly. It measured **16.84×** over 322 frames, **3.36×** during motion and **1.78×** for edits. That session also ran a single graphics-only H.264 export per path, GPU first, 65,000 Kb/s, no audio. Deliver took **7.439 s GPU and 23.455 s stock (3.15×)** from start to completion, polling every 100 ms. That export timing has one observation per path.
+### 1. BF Tweet — side-by-side over camera (4 alternating runs, 125 frames, motion frames 48..77)
 
-## Why the times differ
+| Run | First | Stock total | GPU total | Total speedup | Stock motion | GPU motion | Motion speedup | GPU hold median |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | GPU | 31.71 s | 1.05 s | 30.18x | 8.11 s | 0.39 s | 21.03x | 6.68 ms |
+| 2 | Stock | 50.95 s | 5.22 s | 9.76x | 8.82 s | 1.78 s | 4.94x | 15.49 ms |
+| 3 | GPU | 43.62 s | 2.19 s | 19.91x | 12.07 s | 0.64 s | 18.84x | 11.67 ms |
+| 4 | Stock | 51.80 s | 1.79 s | 28.86x | 7.72 s | 0.63 s | 12.35x | 6.36 ms |
 
-The stock version evaluates each mark using native nodes. The generated Fuse lays out boxes and letter runs once per changed state. It bins them into 30 × 30 design-unit tiles and evaluates the marks touching each tile in a GPU kernel. A precomputed multi-channel distance field supplies glyph edges. When all control values, evaluated cues, placement, atlas and render settings match, the operator can reuse its last image. Moving the playhead through a hold still asks the operator for every frame.
+### 2. BF Tweet — centred Blue + Pin author + 4 stops on 4x tall post (2 runs, 125 frames, motion frames 0..100)
 
-Only 26 of the 322 frames advance the fade or reframe. Reuse matters here. An animation with changing values on every frame is a different workload. Export also pays for Resolve's output pipeline and encoding.
+| Run | Stock total | GPU total | Total speedup | Stock motion | GPU motion | Motion speedup | GPU hold median |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 75.66 s | 10.21 s | 7.41x | 49.15 s | 9.81 s | 5.01x | 14.43 ms |
+| 2 | 63.85 s | 23.29 s | 2.74x | 52.26 s | 22.79 s | 2.29x | 12.39 ms |
 
-## Reproduce
+*Memory caveat:* On 16 GB Apple silicon, running the 28-node 32-bit float Stock graph across 125 frames of a `2376x5864` 4x capture caused Resolve's Fusion RAM cache to balloon into swap (>18 GB swap), degrading Run 2 on the shared machine. The GPU Fuse allocates a single output image and reuses it zero-copy on holds.
 
-On macOS, install the [font](../assets/LeagueSpartan-ExtraBold.ttf), clone this repository and run these commands from its root before starting Resolve.
+### 3. BF Forecast — 9-to-3 bar chart (3 uncached runs, 125 frames, motion frames 50..70)
 
-```sh
-./scripts/fusion install kits/Forecast
-./scripts/fusion install kits/Forecast --gpu
-python3 bench/compare.py install
-```
+| Run | Stock total | GPU total | Total speedup | Stock motion | GPU motion | Motion speedup | GPU hold median |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.68 s | 1.16 s | 5.76x | 0.83 s | 0.40 s | 2.08x | 6.19 ms |
+| 2 | 8.45 s | 0.74 s | 11.40x | 1.37 s | 0.22 s | 6.27x | 4.42 ms |
+| 3 | 6.76 s | 1.13 s | 5.98x | 0.83 s | 0.39 s | 2.16x | 6.30 ms |
 
-Open a fresh Resolve Studio session in a local library with local scripting enabled and render cache off. Keep the session free for the run. The script creates and removes a uniquely named scratch project. It leaves timing files in the printed directory under the user's Library/Caches/BloodshotFusionBench.
+## Pixel parity
 
-```sh
-python3 bench/compare.py run
-```
+On stationary 1:1 frames exported as lossless UHD PNGs from Resolve and verified with `bloodshot-fusion verify-pixels`:
 
-The optional BFRead probe is only for timing. To remove it after quitting Resolve, remove BFRead.fuse from the user Fusion/Fuses folder. To recalculate the committed results without Resolve or the probe, run `python3 bench/compare.py report`.
-
-### What the probe measures
-
-The [downstream Fuse](BFRead.fuse.in) requests each complete UHD input frame, checks alpha inside and outside the graphic, and reads a grid of pixels on the CPU. The output log records frame number, image request time in ms, request plus inspection time in ms and a pixel sum. Its last line records wall seconds for the entire loop. The motion number sums the third column over the transition. The probe does not copy every pixel into Python. The 08:00 input changes from 19 to 23, 31, 53 and back to 19 across the four runs.
-
-The [edit test](compare.py) times a published field write through the first correct PNG from Resolve. It first captures stable images for both alternatives, checks they differ and then alternates them three times each. It changes the 08:00 value at frame 207, the transition time at 146 and the headline at 88. This includes PNG encoding and the scripting interface. All 36 [recorded edits](measurements/edits.json) returned the expected frame on their first read.
-
-### Look at the output
-
-Compare the [stock render](../docs/media/forecast-stock.mp4) with the [GPU render](../docs/media/forecast-gpu.mp4). With a recent OpenCV Python build including FFmpeg, `python3 bench/pictures.py` compares every decoded frame. The mean absolute RGB channel difference was 0.606 on a 0–255 scale. The largest frame mean was 1.255 at frame 137. Text edges, spacing and compression differ. A whole-frame average can hide those differences and cannot establish aesthetic quality.
+- **3x desktop (`1782 px`, 1,407,780 pixels):** Stock `0/255` max delta, GPU `0/255` max delta.
+- **4x desktop (`2376 px`, 2,242,944 pixels):** Stock `0/255` max delta, GPU `0/255` max delta.
+- **Pre-linearised DWG solid backdrop (`0x2240DC`):** rendered `[34, 64, 220]` (`0/255` delta) with zero `ColorSpaceTransform` node.

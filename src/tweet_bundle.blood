@@ -1,0 +1,397 @@
+/// Strongly-typed URL-first Tweet bundle manifest (`tweet.json`), whole-tweet-first reading
+/// stop planner, and shift-left preflight validator (runs before opening Resolve).
+namespace bloodshot_fusion
+
+@derive(std.Json)
+pub struct CaptureRender {
+    /// PNG filename beside `tweet.json` (e.g. `desktop-3x.png` or `desktop-4x.png`).
+    pub file: str
+    /// CSS viewport column width used for layout (desktop canonical = 594 CSS px).
+    pub css_width: u64
+    /// Integer device pixel ratio used during browser capture (3 or 4).
+    pub dpr: u64
+    pub width: u64
+    pub height: u64
+    /// Exclusive bottom rows (from top of PNG) for each section present.
+    pub header: u64
+    pub body: u64
+    pub picture: Option<u64> = .None
+    pub quote: Option<u64> = .None
+    pub note: Option<u64> = .None
+    /// Increasing row boundaries in whitespace after each body line, ending at `body`.
+    pub lines: Vec<u64> = []
+    /// Verbatim text per line for passage-anchored reflow mapping.
+    pub line_text: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct TweetBundle {
+    pub schema_version: u64 = 1
+    pub url: str
+    pub status_id: str
+    pub author: str = ""
+    pub handle: str = ""
+    pub captured_at: str = ""
+    pub theme: str = "light"
+    pub browser: str = ""
+    pub word_count: u64 = 0
+    pub quote_url: Option<str> = .None
+    /// Self-contained frozen HTML snapshot (DOM + CSS + inlined Chirp woff2 + images, no scripts).
+    pub snapshot_file: str = "snapshot.html"
+    /// Zero-diff offline verification result of `snapshot.html` vs live capture at intake.
+    pub snapshot_verified: bool = false
+    pub snapshot_max_delta: u64 = 0
+    /// Canonical desktop 3x capture (1782 px wide — 1:1 native UHD beside speaker).
+    pub desktop_3x: CaptureRender
+    /// Canonical desktop 4x capture (2376 px wide — 1:1 native UHD centred hero).
+    pub desktop_4x: Option<CaptureRender> = .None
+    /// Optional additional offline reflows generated from `snapshot.html`.
+    pub reflows: Vec<CaptureRender> = []
+    /// Relative path to linked quoted original bundle directory (e.g. `quoted/tweet.json`).
+    pub quoted_manifest: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct StopRange {
+    pub top: u64
+    pub bottom: u64
+    pub label: str
+}
+
+@derive(std.Json)
+pub struct PreflightIssue {
+    pub severity: str
+    pub code: str
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct TweetPreflightReport {
+    pub passed: bool
+    pub url: str
+    pub recommended_show: str
+    pub fits_whole_centred_4x: bool
+    pub fits_whole_side_3x: bool
+    pub word_count: u64
+    pub clip_seconds: f64
+    pub effective_wpm: f64
+    pub recommended_min_seconds: f64
+    pub stops: Vec<StopRange>
+    pub issues: Vec<PreflightIssue>
+    /// Exact hidden + visible Fusion control inputs ready for Resolve MCP placement.
+    pub fusion_inputs: Map<str, f64>
+    pub media_files: Map<str, str>
+}
+
+pub fn load_tweet_bundle(path: str) -> TweetBundle needs { std.sys.Fs } fails { Problem } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        _ => fail problem("could not read tweet bundle '$path'"),
+    }
+    std.json.decode<TweetBundle>(raw) catch {
+        _ => fail problem("invalid tweet.json format in '$path'"),
+    }
+}
+
+/// Plan whole-tweet-first reading stops in 3x desktop reference rows.
+/// Normal tweets that fit inside `safe_height_px` return a SINGLE whole-tweet stop (never chopped).
+/// Genuinely long posts split cleanly on measured line boundaries so every paragraph gets a full hold.
+pub fn plan_reading_stops(render: CaptureRender, safe_height_px: u64, show_views: bool) -> Vec<StopRange> {
+    let bottom_limit = if show_views {
+        render.height
+    } else {
+        render.note ?? (render.quote ?? (render.picture ?? render.body))
+    }
+    if bottom_limit <= safe_height_px {
+        return [StopRange { top: 0, bottom: bottom_limit, label: "Whole tweet" }]
+    }
+    // Genuinely tall post: build whole-line windows up to `safe_height_px` without cutting lines.
+    let stops: Vec<StopRange> = []
+    let boundaries: Vec<u64> = []
+    for l in render.lines {
+        if l > render.header && l <= bottom_limit { boundaries.push(l) }
+    }
+    if render.picture is .Some(p) && p <= bottom_limit && !boundaries.contains(p) { boundaries.push(p) }
+    if render.quote is .Some(q) && q <= bottom_limit && !boundaries.contains(q) { boundaries.push(q) }
+    if render.note is .Some(nt) && nt <= bottom_limit && !boundaries.contains(nt) { boundaries.push(nt) }
+    if !boundaries.contains(bottom_limit) { boundaries.push(bottom_limit) }
+
+    let cur_top: u64 = 0
+    let idx: u64 = 1
+    while cur_top < bottom_limit && stops.len() < 8 {
+        let target = cur_top + safe_height_px
+        if target >= bottom_limit {
+            let start = if bottom_limit > safe_height_px { bottom_limit - safe_height_px } else { 0 }
+            // Snap start upward to a clean line boundary above `start` if available so top line isn't clipped.
+            let snapped = start
+            for b in boundaries {
+                if b >= start && b < bottom_limit && b - start <= safe_height_px / 4 {
+                    snapped = b
+                    break
+                }
+            }
+            if snapped > cur_top {
+                stops.push(StopRange { top: snapped, bottom: bottom_limit, label: "Stop $idx (end)" })
+            } else {
+                stops.push(StopRange { top: cur_top, bottom: bottom_limit, label: "Stop $idx (end)" })
+            }
+            break
+        }
+        // Choose the deepest clean boundary <= target.
+        let chosen = target
+        let found = false
+        for b in boundaries {
+            if b > cur_top && b <= target {
+                chosen = b
+                found = true
+            }
+        }
+        if !found || chosen <= cur_top { chosen = target }
+        stops.push(StopRange { top: cur_top, bottom: chosen, label: "Stop $idx" })
+        cur_top = chosen
+        idx += 1
+    }
+    stops
+}
+
+priv fn check_png_matches(dir: str, r: CaptureRender, label: str, mut issues: Vec<PreflightIssue>) needs { std.sys.Fs } {
+    let full = std.path.join(dir, r.file)
+    let bytes = std.sys.Fs.read(full) catch {
+        std.sys.IoError { .. } => {
+            issues.push(PreflightIssue { severity: "error", code: "missing_png", detail: "$label PNG missing: $full" })
+            return
+        },
+    }
+    let info = image.inspect(bytes.view_of(), image.Caps.default()) catch {
+        _e => {
+            issues.push(PreflightIssue { severity: "error", code: "corrupt_png", detail: "$label PNG unreadable: $full ($_e)" })
+            return
+        },
+    }
+    if info.w.to_u64() != r.width || info.h.to_u64() != r.height {
+        issues.push(PreflightIssue {
+            severity: "error"
+            code: "dimension_mismatch"
+            detail: "$label PNG is ${info.w}x${info.h}, manifest says ${r.width}x${r.height}"
+        })
+    }
+    if r.css_width < 512 {
+        issues.push(PreflightIssue {
+            severity: "error"
+            code: "mobile_width_capture"
+            detail: "$label captured at ${r.css_width} CSS px (mobile narrow width); re-capture at desktop 594-600 CSS px"
+        })
+    }
+}
+
+/// Shift-left preflight for a Tweet bundle before placing it into DaVinci Resolve.
+/// Validates image integrity, desktop capture width, linked quote consistency, caption-zone fit,
+/// reading dwell WPM (160-180 wpm while speaking), and reading-stop landing tail holds.
+pub fn preflight_tweet_bundle(
+    manifest_path: str,
+    duration_frames: u64,
+    fps: u64,
+    placement: str,
+    show_views: bool,
+    caption_reserve_frac: f64,
+    min_tail_frames: u64,
+) -> TweetPreflightReport needs { std.sys.Fs } fails { Problem } {
+    let bundle = load_tweet_bundle(manifest_path)?
+    let dir = std.path.parent(manifest_path) catch { std.NotFound {} => "." }
+    let issues: Vec<PreflightIssue> = []
+    if fps == 0 || duration_frames == 0 {
+        fail problem("duration_frames and fps must be positive")
+    }
+    check_png_matches(dir, bundle.desktop_3x, "desktop_3x", mut issues)
+    if bundle.desktop_4x is .Some(r4) {
+        check_png_matches(dir, r4, "desktop_4x", mut issues)
+    }
+    if !bundle.snapshot_verified {
+        issues.push(PreflightIssue {
+            severity: "warning"
+            code: "snapshot_unverified"
+            detail: "frozen DOM snapshot has not passed 0-diff offline verification (max_delta=${bundle.snapshot_max_delta})"
+        })
+    }
+
+    let safe_uhd_h = (2160.0 * (1.0 - caption_reserve_frac) - 24.0).to_u64()
+    let r3 = bundle.desktop_3x
+    let fits_3x = r3.height <= safe_uhd_h
+    let fits_4x = match bundle.desktop_4x {
+        .Some(r4) => r4.height <= safe_uhd_h,
+        .None => false,
+    }
+    let place_idx = match placement {
+        "left" | "Left" => 1.0,
+        "right" | "Right" => 2.0,
+        _ => 0.0,
+    }
+    // When Centred with a 4x capture, 1:1 native pixels map 3x reference rows by 4/3 into UHD,
+    // so cap each stop to 3/4 of safe_uhd_h (~1100 3x-rows) to hold crisp 1:1 2376px text.
+    let stop_budget_3x = if place_idx == 0.0 && bundle.desktop_4x.is_some() {
+        (safe_uhd_h.to_f64() * 0.75).to_u64()
+    } else {
+        safe_uhd_h
+    }
+
+    // Whole tweets first! Normal tweets (including embedded quotes/notes up to ~1.45x safe height)
+    // display whole cleanly; only genuinely long posts default to multi-stop Reading stops.
+    let stops = plan_reading_stops(r3, stop_budget_3x, show_views)
+    let whole_limit = (safe_uhd_h.to_f64() * 1.45).to_u64()
+    let recommended_show = if r3.height <= whole_limit || stops.len() <= 1 {
+        "Whole tweet"
+    } else if stops.len() == 2 && r3.quote.is_some() {
+        "Quote first, then tweet"
+    } else {
+        "Reading stops"
+    }
+
+    // Reading speed check (BBC/broadcast 160-180 wpm while speaking + 0.8s settle, min 3.0s).
+    let clip_secs = duration_frames.to_f64() / fps.to_f64()
+    let words = bundle.word_count
+    let min_secs = if words == 0 { 3.0 } else {
+        let calc = words.to_f64() * 0.333 + 0.8
+        if calc < 3.0 { 3.0 } else { calc }
+    }
+    let eff_wpm = if clip_secs > 0.0 { words.to_f64() * 60.0 / clip_secs } else { 0.0 }
+    if words > 0 && eff_wpm > 220.0 {
+        issues.push(PreflightIssue {
+            severity: "warning"
+            code: "fast_reading_pace"
+            detail: "$words words in ${clip_secs}s (${eff_wpm.round()} wpm > 220 wpm cap); consider >= ${min_secs.round()}s or splitting stops"
+        })
+    }
+
+    // Check tail hold budget for multi-stop scrolls.
+    if stops.len() > 1 {
+        let travel_frames = (0.9 * fps.to_f64()).to_u64()
+        let moves = stops.len() - 1
+        let min_needed = moves * (travel_frames + fps) + min_tail_frames
+        if duration_frames < min_needed {
+            issues.push(PreflightIssue {
+                severity: "error"
+                code: "insufficient_scroll_time"
+                detail: "${stops.len()} reading stops require at least $min_needed frames including ${min_tail_frames}f tail hold, clip has $duration_frames"
+            })
+        }
+    }
+
+    // Populate exact Fusion hidden layout inputs (all in 3x reference rows).
+    let inputs: Map<str, f64> = Map.new()
+    let media: Map<str, str> = Map.new()
+    media.insert("Original", std.path.join(dir, r3.file))
+    if bundle.desktop_4x is .Some(r4) {
+        media.insert("OriginalWide", std.path.join(dir, r4.file))
+        inputs.insert("FWideWidth", r4.width.to_f64())
+    } else {
+        inputs.insert("FWideWidth", 0.0)
+    }
+
+    let pic_end = r3.picture ?? r3.body
+    let qt_end = r3.quote ?? pic_end
+    let nt_end = r3.note ?? qt_end
+    inputs.insert("FSourceWidth", r3.width.to_f64())
+    inputs.insert("FHeaderEnd", r3.header.to_f64())
+    inputs.insert("FBodyEnd", r3.body.to_f64())
+    inputs.insert("FPictureEnd", pic_end.to_f64())
+    inputs.insert("FQuoteEnd", qt_end.to_f64())
+    inputs.insert("FNoteEnd", nt_end.to_f64())
+    inputs.insert("FSourceHeight", r3.height.to_f64())
+    inputs.insert("FFirst", stops[0].bottom.to_f64())
+    let last_stop = stops[stops.len() - 1]
+    inputs.insert("FLanding", last_stop.top.to_f64())
+    inputs.insert("FStopEnd", last_stop.bottom.to_f64())
+    let preview_top = if r3.quote.is_some() { pic_end } else { 0 }
+    inputs.insert("FPreview", preview_top.to_f64())
+    inputs.insert("FStopCount", stops.len().to_f64())
+    for i in 0..8 {
+        let idx = i + 1
+        if i < stops.len() {
+            inputs.insert("FStopTop$idx", stops[i].top.to_f64())
+            inputs.insert("FStopBot$idx", stops[i].bottom.to_f64())
+        } else {
+            inputs.insert("FStopTop$idx", last_stop.top.to_f64())
+            inputs.insert("FStopBot$idx", last_stop.bottom.to_f64())
+        }
+    }
+
+    // Verify linked quoted original if present.
+    if bundle.quoted_manifest is .Some(qrel) {
+        let qpath = std.path.join(dir, qrel)
+        let qres = try load_tweet_bundle(qpath)
+        match qres {
+            .Ok(qb) => {
+                if bundle.quote_url is .Some(expected_url) && qb.url != expected_url {
+                    issues.push(PreflightIssue {
+                        severity: "error"
+                        code: "quote_url_mismatch"
+                        detail: "parent quote_url '$expected_url' does not match linked manifest url '${qb.url}'"
+                    })
+                }
+                let qdir = std.path.parent(qpath) catch { std.NotFound {} => dir.clone() }
+                check_png_matches(qdir, qb.desktop_3x, "quoted.desktop_3x", mut issues)
+                media.insert("Quoted", std.path.join(qdir, qb.desktop_3x.file))
+                inputs.insert("FLinkedWidth", qb.desktop_3x.width.to_f64())
+                inputs.insert("FLinkedHeight", qb.desktop_3x.height.to_f64())
+                let qfoot = qb.desktop_3x.note ?? (qb.desktop_3x.quote ?? (qb.desktop_3x.picture ?? qb.desktop_3x.body))
+                inputs.insert("FLinkedFooter", qfoot.to_f64())
+                let qstops = plan_reading_stops(qb.desktop_3x, safe_uhd_h, show_views)
+                inputs.insert("FQuoteFirst", qstops[0].bottom.to_f64())
+                let qlast = qstops[qstops.len() - 1]
+                inputs.insert("FQuoteLanding", qlast.top.to_f64())
+                inputs.insert("FQuoteStop", qlast.bottom.to_f64())
+                if qb.desktop_4x is .Some(qr4) {
+                    check_png_matches(qdir, qr4, "quoted.desktop_4x", mut issues)
+                    media.insert("QuotedWide", std.path.join(qdir, qr4.file))
+                    inputs.insert("FLinkedWideWidth", qr4.width.to_f64())
+                } else {
+                    inputs.insert("FLinkedWideWidth", 0.0)
+                }
+            },
+            .Err(_) => {
+                issues.push(PreflightIssue {
+                    severity: "error"
+                    code: "missing_quoted_manifest"
+                    detail: "linked quoted manifest missing or invalid: $qpath"
+                })
+            },
+        }
+    } else {
+        inputs.insert("FLinkedWidth", 0.0)
+        inputs.insert("FLinkedWideWidth", 0.0)
+        inputs.insert("FLinkedHeight", 0.0)
+        inputs.insert("FLinkedFooter", 0.0)
+        inputs.insert("FQuoteFirst", 0.0)
+        inputs.insert("FQuoteLanding", 0.0)
+        inputs.insert("FQuoteStop", 0.0)
+    }
+
+    let show_idx = match recommended_show {
+        "Quote first, then tweet" => 2.0,
+        "Reading stops" => 8.0,
+        _ => 0.0,
+    }
+    inputs.insert("FShow", show_idx)
+    inputs.insert("FPlace", place_idx)
+    inputs.insert("FViews", if show_views { 1.0 } else { 0.0 })
+
+    let has_error = false
+    for iss in issues {
+        if iss.severity == "error" { has_error = true }
+    }
+
+    TweetPreflightReport {
+        passed: !has_error
+        url: bundle.url
+        recommended_show
+        fits_whole_centred_4x: fits_4x
+        fits_whole_side_3x: fits_3x
+        word_count: words
+        clip_seconds: clip_secs
+        effective_wpm: eff_wpm
+        recommended_min_seconds: min_secs
+        stops
+        issues
+        fusion_inputs: inputs
+        media_files: media
+    }
+}

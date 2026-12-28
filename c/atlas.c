@@ -5,7 +5,7 @@
  * Uses macOS CoreText to extract exact vector outlines, advances, bounding boxes,
  * and kerning pairs from a TTF/OTF font, applies Chlumsky-style sharp-corner
  * RGB edge coloring + pseudo-distance, and writes a 16-bit RGBA PNG (RGB = MSDF,
- * A = opaque) plus a JSON metrics table.
+ * A = true SDF -> MTSDF) plus a JSON metrics table.
  */
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -73,7 +73,7 @@ static void path_applier(void *info, const CGPathElement *el) {
             Vec2 p0 = pc->cur_pt;
             Vec2 p1 = {el->points[0].x, el->points[0].y};
             Vec2 p2 = {el->points[1].x, el->points[1].y};
-            int steps = 10;
+            int steps = 32;
             Vec2 prev = p0;
             for (int i = 1; i <= steps; i++) {
                 double t = (double)i / steps, u = 1.0 - t;
@@ -92,7 +92,7 @@ static void path_applier(void *info, const CGPathElement *el) {
             Vec2 p1 = {el->points[0].x, el->points[0].y};
             Vec2 p2 = {el->points[1].x, el->points[1].y};
             Vec2 p3 = {el->points[2].x, el->points[2].y};
-            int steps = 12;
+            int steps = 48;
             Vec2 prev = p0;
             for (int i = 1; i <= steps; i++) {
                 double t = (double)i / steps, u = 1.0 - t;
@@ -625,8 +625,8 @@ int main(int argc, char **argv) {
                 atlas[idx + 0] = clamp_u16(work_rgb[py][px][0]);
                 atlas[idx + 1] = clamp_u16(work_rgb[py][px][1]);
                 atlas[idx + 2] = clamp_u16(work_rgb[py][px][2]);
-                /* Keep alpha = 1.0 so Resolve Loader PNG PostMultiply can never alter MSDF RGB. */
-                atlas[idx + 3] = 65535;
+                /* Store true SDF in alpha -> true 16-bit MTSDF (Loader sets PNGFormat.PostMultiply=0). */
+                atlas[idx + 3] = clamp_u16(cell_rgb[py][px][3]);
             }
         }
         (void)total_fixed_texels;

@@ -1,180 +1,289 @@
-/// A post is a stack of bands in an authentic capture. Layout takes place
-/// inside Fusion. Only the appearance of the card belongs to the design.
-namespace bloodshot.fusion
+/// Unified, URL-first Tweet primitive.
+/// Desktop twitter.com (600 CSS px column) at 4x DPR (2376 UHD px centred) and 3x DPR
+/// (1782 UHD px beside camera). Whole tweets first, clear quote hierarchy, arbitrary
+/// keyframeable reading stops when genuinely long, and zero dead Inspector controls.
+namespace bloodshot_fusion
 
 pub struct Tweet {
-    paper: Ink
-    width: f64 = 720.0
-    side_width: f64 = 552.0
-    height: f64 = 350.0
-    center_y: f64 = 205.0
-    margin: f64 = 38.0
-    radius: f64 = 0.0
-    backdrop: str = "Blue"
-    text: Option<Exchange> = .None
+    pub paper: Ink
+    /// Centred hero max width in 960x540 design units (594.0 = 2376 UHD px = 4x desktop 1:1).
+    pub width: f64 = 594.0
+    /// Beside-camera max width in design units (445.5 = 1782 UHD px = 3x desktop 1:1).
+    pub side_width: f64 = 445.5
+    /// Safe height above bottom captions in design units (368.0 = 1472 UHD px).
+    pub height: f64 = 368.0
+    pub center_y: f64 = 196.0
+    pub margin: f64 = 34.0
+    pub radius: f64 = 0.025
+    pub backdrop: str = "Blue"
 }
 
-pub fn Scene.menu(mut s: Scene,id: str,label: str,items: Vec<str>,default_index:f64) {
-    let _ = s.slider(id, label:label.clone(),initial:default_index,low:0.0,high:(items.len()-1).to_f64(),
-        choices:items.clone(), whole:true, buttons:s.post.is_some())
-}
-priv fn Scene.switcher(mut s: Scene,id: str,label: str) {
-    let _ = s.slider(id,label:label.clone(),initial:1.0,low:0.0,high:1.0,toggle:true)
-}
-pub fn Scene.measure(mut s: Scene,id: str,formula: str) {
-    let _ = s.channel(id,Scalar {code:formula.clone()})
+pub fn Scene.menu(mut s: Scene, id: str, label: str, items: Vec<str>, default_index: f64) {
+    let _ = s.slider(id, Slider {
+        label: label.clone()
+        initial: default_index
+        low: 0.0
+        high: (items.len() - 1).to_f64()
+        choices: items.clone()
+        whole: true
+        buttons: s.post.is_some()
+    })
 }
 
-/// Source geometry stays inside Fields. Only editorial decisions are published.
+priv fn Scene.switcher(mut s: Scene, id: str, label: str, default_on: f64) {
+    let _ = s.slider(id, Slider {
+        label: label.clone()
+        initial: default_on
+        low: 0.0
+        high: 1.0
+        toggle: true
+    })
+}
+
+pub fn Scene.measure(mut s: Scene, id: str, formula: str) {
+    let _ = s.channel(id, Scalar { code: formula.clone() })
+}
+
+/// Helper: rebase a raw PNG source row through active collapsed bands (Picture / Quote / Note)
+/// so toggling any checkbox works coherently in EVERY mode, including arbitrary Reading stops.
+priv fn rebase_expr(raw: str) -> str {
+    "($raw)-(1-Fields.FPicture)*min(max(0,($raw)-Fields.FBodyEnd),Fields.FPictureEnd-Fields.FBodyEnd)-iif(Fields.FShow==1,1,0)*min(max(0,($raw)-Fields.FPictureEnd),Fields.FQuoteEnd-Fields.FPictureEnd)-(1-Fields.FNote)*min(max(0,($raw)-Fields.FQuoteEnd),Fields.FNoteEnd-Fields.FQuoteEnd)"
+}
+
+/// Source geometry stays in hidden Fields. Only editorial decisions are published in the Inspector.
 pub fn Scene.tweet(mut s: Scene, style: Tweet) {
-    assert !s.effect() && !s.lettering.is_some() && style.width > 0.0 && style.side_width > 0.0 && style.height > 0.0
-    assert style.center_y >= style.height/2.0 && style.center_y+style.height/2.0 <= 540.0
-    assert style.width <= 960.0 && style.side_width+style.margin <= 960.0
-    if style.text is .Some(copy) {
-        s.lettering = .Some(style.clone())
-        s.stock_only = true
-        s.text_fields(copy, style)
-        return
-    }
+    assert !s.effect() && style.width > 0.0 && style.side_width > 0.0 && style.height > 0.0
+    assert style.center_y >= style.height / 2.0 && style.center_y + style.height / 2.0 <= 540.0
+    assert style.width <= 960.0 && style.side_width + style.margin <= 960.0
     s.post = .Some(style.clone())
     s.menu("Show", "Show", [
-        "Fit tweet with quote", "Tweet only", "Quote first, then tweet",
-        "Scroll quoted original", "Fit quoted original", "Tweet first, then quote",
-        "Scroll tweet", "Scroll to picture"
-    ],0.0)
-    let hold = s.slider("Hold",label:"First hold (s)",initial:3.0,low:0.0,high:60.0)
-    let travel = s.slider("Travel",label:"Scroll time (s)",initial:1.4,low:0.04,high:30.0)
-    s.switcher("Picture","Picture")
-    s.switcher("Note","Community Note")
-    s.slider("Pin",label:"Pin author",initial:0.0,low:0.0,high:1.0,toggle:true)
-    s.switcher("Views","Views and stats")
-    s.menu("Place","Placement",["Centre","Left","Right"],0.0)
-    s.menu("Background","Background",["Over camera",style.backdrop.clone()],0.0)
-    s.slider("Size",label:"Size (%)",initial:100.0,low:20.0,high:100.0)
-    for id in ["SourceWidth","HeaderEnd","BodyEnd","PictureEnd","QuoteEnd","NoteEnd","SourceHeight",
-               "First","Landing","Stop","Preview","LinkedWidth","LinkedHeight","LinkedFooter",
-               "QuoteFirst","QuoteLanding","QuoteStop"] {
-        s.slider(id,label:id.clone(),initial:0.0,low:0.0,high:100000.0,public_input:false)
+        "Whole tweet",
+        "Tweet only",
+        "Quote first, then tweet",
+        "Tweet first, then quote",
+        "Quoted original",
+        "Scroll quoted original",
+        "Scroll tweet",
+        "Scroll to picture",
+        "Reading stops",
+    ], 0.0)
+    let _ = s.slider("Stop", Slider { label: "Reading stop", initial: 1.0, low: 1.0, high: 8.0 })
+    let hold = s.slider("Hold", Slider { label: "First hold (s)", initial: 3.0, low: 0.0, high: 60.0 })
+    let travel = s.slider("Travel", Slider { label: "Scroll time (s)", initial: 0.9, low: 0.04, high: 30.0 })
+    s.switcher("Picture", "Picture", 1.0)
+    s.switcher("Note", "Community Note", 1.0)
+    s.switcher("Pin", "Pin author", 0.0)
+    s.switcher("Views", "Views and stats", 1.0)
+    s.menu("Place", "Placement", ["Centre", "Left", "Right"], 0.0)
+    s.menu("Background", "Background", ["Over camera", style.backdrop.clone()], 0.0)
+    let _ = s.slider("Size", Slider { label: "Size (%)", initial: 100.0, low: 20.0, high: 100.0 })
+
+    // Hidden source layout geometry populated from tweet.json (all in 3x desktop reference rows).
+    for id in [
+        "SourceWidth", "WideWidth", "HeaderEnd", "BodyEnd", "PictureEnd", "QuoteEnd", "NoteEnd", "SourceHeight",
+        "First", "Landing", "StopEnd", "Preview",
+        "LinkedWidth", "LinkedWideWidth", "LinkedHeight", "LinkedFooter",
+        "QuoteFirst", "QuoteLanding", "QuoteStop",
+        "StopCount",
+        "StopTop1", "StopBot1", "StopTop2", "StopBot2", "StopTop3", "StopBot3", "StopTop4", "StopBot4",
+        "StopTop5", "StopBot5", "StopTop6", "StopBot6", "StopTop7", "StopBot7", "StopTop8", "StopBot8",
+    ] {
+        let _ = s.slider(id, Slider { label: id.clone(), initial: 0.0, low: 0.0, high: 100000.0, public_input: false })
     }
-    s.transition("Move",hold,travel,0.0,.Smoothstep)
 
-    // One contiguous source for the ordinary case. A removed part moves
-    // subsequent parts up. It never changes type, spacing or the nested post.
-    s.measure("Linked","iif((Fields.FShow==3 or Fields.FShow==4) and Fields.FLinkedWidth>0,1,0)")
-    s.measure("Width","max(1,iif(Beats.KLinked==1,Fields.FLinkedWidth,Fields.FSourceWidth))")
-    s.measure("Text","Fields.FBodyEnd*(1-Beats.KLinked)")
-    s.measure("Picture","(Fields.FPictureEnd-Fields.FBodyEnd)*Fields.FPicture*(1-Beats.KLinked)")
-    s.measure("Quote","(Fields.FQuoteEnd-Fields.FPictureEnd)*iif(Fields.FShow==1,0,1-Beats.KLinked)")
-    s.measure("Note","(Fields.FNoteEnd-Fields.FQuoteEnd)*Fields.FNote*(1-Beats.KLinked)")
-    s.measure("Footer","(Fields.FSourceHeight-Fields.FNoteEnd)*Fields.FViews*(1-Beats.KLinked)")
-    s.measure("Original","iif(Fields.FViews==1,Fields.FLinkedHeight,Fields.FLinkedFooter)*Beats.KLinked")
-    s.measure("Before","Beats.KText+Beats.KPicture")
-    s.measure("Total","max(1,Beats.KBefore+Beats.KQuote+Beats.KNote+Beats.KFooter+Beats.KOriginal)")
+    // Idiomatic Bloodshot motion: whip curve for crisp rest-to-rest reading scrolls.
+    let _ = s.transition("Move", hold, travel, 0.0, motion.Ease.whip())
 
-    // Stops are whitespace boundaries in the original PNG. Rebase a
-    // boundary into the visible stack if an earlier section is switched off.
-    s.measure("Photo","iif(Fields.FShow==7 and Beats.KPicture>0,1,0)")
-    s.measure("Reveal","iif((Fields.FShow==2 or Fields.FShow==5) and Beats.KQuote>0,1,0)")
-    s.measure("Moving","iif(Fields.FShow==3 and Beats.KLinked==1,1,iif(Fields.FShow==6,1,Beats.KPhoto+Beats.KReveal))")
-    s.measure("Pin","iif(Fields.FShow>=6,Fields.FHeaderEnd*Fields.FPin,0)")
-    s.measure("First","min(Beats.KTotal,iif(Beats.KLinked==1,Fields.FQuoteFirst,min(Fields.FFirst,iif(Beats.KPhoto==1,Beats.KText,Beats.KBefore))))")
-    s.measure("Target","iif(Beats.KPhoto==1,Beats.KText,iif(Fields.FShow==6,Fields.FLanding,Fields.FPreview))")
-    s.measure("Rebased","Beats.KTarget-(1-Fields.FPicture)*min(max(0,Beats.KTarget-Fields.FBodyEnd),Fields.FPictureEnd-Fields.FBodyEnd)")
-    s.measure("Landing","iif(Beats.KLinked==1,Fields.FQuoteLanding,iif(Beats.KRebased>=Beats.KTotal,0,Beats.KRebased))")
-    s.measure("Bottom","min(Beats.KTotal,iif(Beats.KLinked==1,Fields.FQuoteStop,iif(Beats.KPhoto==1,Beats.KBefore,iif(Fields.FShow==6,Fields.FStop,Beats.KTotal))))")
-    s.measure("Offset","max(0,Beats.KLanding-Beats.KPin)*Beats.KMoving")
-    s.measure("Rows","iif(Beats.KMoving==0,Beats.KTotal,Beats.KFirst)")
-    s.measure("Last","iif(Beats.KMoving==0,Beats.KTotal,max(1,Beats.KBottom-Beats.KOffset))")
-    s.measure("Progress","Beats.KMoving*iif(Fields.FShow==2,1-Beats.KMove,Beats.KMove)")
-    s.measure("Skip","Beats.KOffset*Beats.KProgress")
+    // Active source & visible bands.
+    s.measure("Linked", "iif((Fields.FShow==4 or Fields.FShow==5) and Fields.FLinkedWidth>0,1,0)")
+    s.measure("UseWide", "iif(Fields.FPlace==0 and ((Beats.KLinked==0 and Fields.FWideWidth>0) or (Beats.KLinked==1 and Fields.FLinkedWideWidth>0)),1,0)")
+    s.measure("Width", "max(1,iif(Beats.KLinked==1,Fields.FLinkedWidth,Fields.FSourceWidth))")
+    s.measure("DisplayWidth", "max(1,iif(Beats.KUseWide==1,iif(Beats.KLinked==1,Fields.FLinkedWideWidth,Fields.FWideWidth),Beats.KWidth))")
+    s.measure("Text", "Fields.FBodyEnd*(1-Beats.KLinked)")
+    s.measure("Picture", "(Fields.FPictureEnd-Fields.FBodyEnd)*Fields.FPicture*(1-Beats.KLinked)")
+    s.measure("Quote", "(Fields.FQuoteEnd-Fields.FPictureEnd)*iif(Fields.FShow==1,0,1-Beats.KLinked)")
+    s.measure("Note", "(Fields.FNoteEnd-Fields.FQuoteEnd)*Fields.FNote*(1-Beats.KLinked)")
+    s.measure("Footer", "(Fields.FSourceHeight-Fields.FNoteEnd)*Fields.FViews*(1-Beats.KLinked)")
+    s.measure("Original", "iif(Fields.FViews==1,Fields.FLinkedHeight,Fields.FLinkedFooter)*Beats.KLinked")
+    s.measure("Before", "Beats.KText+Beats.KPicture")
+    s.measure("Total", "max(1,Beats.KBefore+Beats.KQuote+Beats.KNote+Beats.KFooter+Beats.KOriginal)")
 
-    // The full-size UHD path is exactly one source texel per output pixel.
-    // Quantise only the two resting positions, never the interpolated move.
-    s.measure("Limit","iif(Fields.FPlace==0,${style.width},${style.side_width})")
-    s.measure("Scale","Fields.FSize*0.01*min(0.25,Beats.KLimit/Beats.KWidth,${style.height}/max(1,Beats.KRows,Beats.KLast))")
-    s.measure("W","Beats.KWidth*Beats.KScale")
-    s.measure("H","(Beats.KRows+(Beats.KLast-Beats.KRows)*Beats.KProgress)*Beats.KScale")
-    s.measure("Left","iif(Fields.FPlace==0,480-Beats.KW/2,iif(Fields.FPlace==1,${style.margin},960-${style.margin}-Beats.KW))")
-    s.measure("X","floor(Beats.KLeft*4+0.5)/4+Beats.KW/2")
-    s.measure("A","floor(${style.center_y*4.0}-Beats.KRows*Beats.KScale*2+0.5)/4")
-    s.measure("B","floor(${style.center_y*4.0}-Beats.KLast*Beats.KScale*2+0.5)/4")
-    s.measure("Edge","iif(Beats.KPin>0,min(Beats.KA,Beats.KB),Beats.KA+(Beats.KB-Beats.KA)*Beats.KProgress)")
-    s.measure("Top","Beats.KEdge-Beats.KSkip*Beats.KScale")
-    s.measure("Feather","0.022*Beats.KMoving*min(1,Beats.KMove*8,(1-Beats.KMove)*8)")
+    // Arbitrary reading-stop evaluation (mode 8): interpolate between stop k and k+1 with Ease.whip().
+    s.measure("IsStops", "iif(Fields.FShow==8 and Fields.FStopCount>=1,1,0)")
+    s.measure("StopClamped", "min(max(1,Fields.FStopCount),max(1,Fields.FStop))")
+    s.measure("StopIdx", "floor(Beats.KStopClamped)")
+    s.measure("StopFracRaw", "Beats.KStopClamped-Beats.KStopIdx")
+    s.measure("StopEase", ease_expr("Beats.KStopFracRaw", motion.Ease.whip()))
+    s.measure("RawTopA", "iif(Beats.KStopIdx<=1,Fields.FStopTop1,iif(Beats.KStopIdx==2,Fields.FStopTop2,iif(Beats.KStopIdx==3,Fields.FStopTop3,iif(Beats.KStopIdx==4,Fields.FStopTop4,iif(Beats.KStopIdx==5,Fields.FStopTop5,iif(Beats.KStopIdx==6,Fields.FStopTop6,iif(Beats.KStopIdx==7,Fields.FStopTop7,Fields.FStopTop8)))))))")
+    s.measure("RawBotA", "iif(Beats.KStopIdx<=1,Fields.FStopBot1,iif(Beats.KStopIdx==2,Fields.FStopBot2,iif(Beats.KStopIdx==3,Fields.FStopBot3,iif(Beats.KStopIdx==4,Fields.FStopBot4,iif(Beats.KStopIdx==5,Fields.FStopBot5,iif(Beats.KStopIdx==6,Fields.FStopBot6,iif(Beats.KStopIdx==7,Fields.FStopBot7,Fields.FStopBot8)))))))")
+    s.measure("NextIdx", "min(max(1,Fields.FStopCount),Beats.KStopIdx+1)")
+    s.measure("RawTopB", "iif(Beats.KNextIdx<=1,Fields.FStopTop1,iif(Beats.KNextIdx==2,Fields.FStopTop2,iif(Beats.KNextIdx==3,Fields.FStopTop3,iif(Beats.KNextIdx==4,Fields.FStopTop4,iif(Beats.KNextIdx==5,Fields.FStopTop5,iif(Beats.KNextIdx==6,Fields.FStopTop6,iif(Beats.KNextIdx==7,Fields.FStopTop7,Fields.FStopTop8)))))))")
+    s.measure("RawBotB", "iif(Beats.KNextIdx<=1,Fields.FStopBot1,iif(Beats.KNextIdx==2,Fields.FStopBot2,iif(Beats.KNextIdx==3,Fields.FStopBot3,iif(Beats.KNextIdx==4,Fields.FStopBot4,iif(Beats.KNextIdx==5,Fields.FStopBot5,iif(Beats.KNextIdx==6,Fields.FStopBot6,iif(Beats.KNextIdx==7,Fields.FStopBot7,Fields.FStopBot8)))))))")
+    s.measure("StopTopA", "min(Beats.KTotal,max(0,${rebase_expr("Beats.KRawTopA")}))")
+    s.measure("StopBotA", "min(Beats.KTotal,max(Beats.KStopTopA+1,${rebase_expr("Beats.KRawBotA")}))")
+    s.measure("StopTopB", "min(Beats.KTotal,max(0,${rebase_expr("Beats.KRawTopB")}))")
+    s.measure("StopBotB", "min(Beats.KTotal,max(Beats.KStopTopB+1,${rebase_expr("Beats.KRawBotB")}))")
+
+    // Standard 2-stop modes (0..7) + unified Pin author across scroll AND Reading stops modes.
+    s.measure("Photo", "iif(Fields.FShow==7 and Beats.KPicture>0,1,0)")
+    s.measure("Reveal", "iif((Fields.FShow==2 or Fields.FShow==3) and Beats.KQuote>0,1,0)")
+    s.measure("Moving", "iif(Beats.KIsStops==1,1,iif(Fields.FShow==5 and Beats.KLinked==1,1,iif(Fields.FShow==6,1,Beats.KPhoto+Beats.KReveal)))")
+    s.measure("Pin", "iif((Fields.FShow>=6) and Beats.KLinked==0,Fields.FHeaderEnd*Fields.FPin,0)")
+    s.measure("First", "min(Beats.KTotal,iif(Beats.KLinked==1,Fields.FQuoteFirst,min(Fields.FFirst,iif(Beats.KPhoto==1,Beats.KText,Beats.KBefore))))")
+    s.measure("Target", "iif(Beats.KPhoto==1,Beats.KText,iif(Fields.FShow==6,Fields.FLanding,Fields.FPreview))")
+    s.measure("Rebased", rebase_expr("Beats.KTarget"))
+    s.measure("Landing", "iif(Beats.KLinked==1,Fields.FQuoteLanding,iif(Beats.KRebased>=Beats.KTotal,0,Beats.KRebased))")
+    s.measure("Bottom", "min(Beats.KTotal,iif(Beats.KLinked==1,Fields.FQuoteStop,iif(Beats.KPhoto==1,Beats.KBefore,iif(Fields.FShow==6,Fields.FStopEnd,Beats.KTotal))))")
+    s.measure("Offset", "max(0,Beats.KLanding-Beats.KPin)*Beats.KMoving")
+    s.measure("Rows", "iif(Beats.KIsStops==1,max(1,Beats.KStopBotA-max(0,Beats.KStopTopA-Beats.KPin)),iif(Beats.KMoving==0,Beats.KTotal,Beats.KFirst))")
+    s.measure("Last", "iif(Beats.KIsStops==1,max(1,Beats.KStopBotB-max(0,Beats.KStopTopB-Beats.KPin)),iif(Beats.KMoving==0,Beats.KTotal,max(1,Beats.KBottom-Beats.KOffset)))")
+    // Keep scale constant across all configured reading stops so card width never pops at stop boundaries.
+    s.measure("MaxStopRows", "max(1,max(iif(Fields.FStopCount>=1,max(1,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopBot1")}))-max(0,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopTop1")}))-Beats.KPin)),1),max(iif(Fields.FStopCount>=2,max(1,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopBot2")}))-max(0,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopTop2")}))-Beats.KPin)),1),max(iif(Fields.FStopCount>=3,max(1,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopBot3")}))-max(0,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopTop3")}))-Beats.KPin)),1),max(iif(Fields.FStopCount>=4,max(1,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopBot4")}))-max(0,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopTop4")}))-Beats.KPin)),1),max(iif(Fields.FStopCount>=5,max(1,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopBot5")}))-max(0,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopTop5")}))-Beats.KPin)),1),max(iif(Fields.FStopCount>=6,max(1,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopBot6")}))-max(0,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopTop6")}))-Beats.KPin)),1),max(iif(Fields.FStopCount>=7,max(1,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopBot7")}))-max(0,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopTop7")}))-Beats.KPin)),1),iif(Fields.FStopCount>=8,max(1,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopBot8")}))-max(0,min(Beats.KTotal,max(0,${rebase_expr("Fields.FStopTop8")}))-Beats.KPin)),1)))))))))")
+    s.measure("Progress", "iif(Beats.KIsStops==1,Beats.KStopEase,Beats.KMoving*iif(Fields.FShow==2,1-Beats.KMove,Beats.KMove))")
+    s.measure("Skip", "iif(Beats.KIsStops==1,max(0,Beats.KStopTopA-Beats.KPin)+(max(0,Beats.KStopTopB-Beats.KPin)-max(0,Beats.KStopTopA-Beats.KPin))*Beats.KStopEase,Beats.KOffset*Beats.KProgress)")
+
+    // 1:1 native UHD pixel cap: uses 4x desktop width when Centred and bound, 3x desktop when Side.
+    // Quantise stationary rest positions to exact UHD pixel centres; interpolate smoothly in motion.
+    s.measure("Limit", "iif(Fields.FPlace==0,${style.width},${style.side_width})")
+    s.measure("PixelCap", "0.25*Beats.KDisplayWidth/Beats.KWidth")
+    s.measure("ScaleRows", "iif(Beats.KIsStops==1,Beats.KMaxStopRows,max(1,Beats.KRows,Beats.KLast))")
+    s.measure("Scale", "Fields.FSize*0.01*min(Beats.KPixelCap,Beats.KLimit/Beats.KWidth,${style.height}/Beats.KScaleRows)")
+    s.measure("W", "Beats.KWidth*Beats.KScale")
+    s.measure("H", "(Beats.KRows+(Beats.KLast-Beats.KRows)*Beats.KProgress)*Beats.KScale")
+    s.measure("Left", "iif(Fields.FPlace==0,480-Beats.KW/2,iif(Fields.FPlace==1,${style.margin},960-${style.margin}-Beats.KW))")
+    s.measure("X", "floor(Beats.KLeft*4+0.5)/4+Beats.KW/2")
+    s.measure("A", "floor(${style.center_y * 4.0}-Beats.KRows*Beats.KScale*2+0.5)/4")
+    s.measure("B", "floor(${style.center_y * 4.0}-Beats.KLast*Beats.KScale*2+0.5)/4")
+    s.measure("Edge", "iif(Beats.KPin>0,min(Beats.KA,Beats.KB),Beats.KA+(Beats.KB-Beats.KA)*Beats.KProgress)")
+    s.measure("Top", "Beats.KEdge-Beats.KSkip*Beats.KScale")
+    s.measure("InMotion", "iif(Beats.KIsStops==1,min(1,Beats.KStopFracRaw*8,(1-Beats.KStopFracRaw)*8),Beats.KMoving*min(1,Beats.KMove*8,(1-Beats.KMove)*8))")
+    s.measure("Feather", "0.022*Beats.KInMotion*iif(Beats.KPin>0,0,1)")
 }
 
-pub fn Graph.tweet_input(mut g: Graph,id:str,caption:str,y:i64) {
-    g.add(id,kind:"MediaIn",x:-380,y:y,
-        inputs:"MediaSource=Input{Value=FuID{\"MediaPool\"}},Loop=Input{Value=1},GlobalOut=Input{Value=100000}")
-    g.publish("${id}Image",tool:id.clone(),input:"ClipName",label:caption.clone(),page:"Source")
-    // A head trim moves MediaIn.GlobalIn. The original must be sampled
-    // inside its current range, including when a roll extends it earlier.
-    g.add("Still$id",kind:"TimeStretcher",x:-220,y:y,inputs:"Input=${image(id)},SourceTime=${expr("comp.RenderStart")}")
+pub fn Graph.tweet_input(mut g: Graph, id: str, caption: str, y: i64) {
+    g.add(id, Node {
+        kind: "MediaIn"
+        x: -380
+        y: y
+        inputs: "MediaSource=Input{Value=FuID{\"MediaPool\"}},Loop=Input{Value=1},GlobalOut=Input{Value=100000}"
+    })
+    g.publish("${id}Image", Port { tool: id.clone(), input: "ClipName", label: caption.clone(), page: "Source" })
+    // Sample inside the clip's current range so head trims and rolls never go black.
+    g.add("Still$id", Node {
+        kind: "TimeStretcher"
+        x: -220
+        y: y
+        inputs: "Input=${image(id)},SourceTime=${raw_expr("comp.RenderStart")}"
+    })
 }
 
-/// One layout for the native graph and the GPU row table.
-pub struct Band { name: str, start: str, y: str }
+/// One band layout shared by the DAG-inlined Stock graph and the DoD GPU Fuse.
+pub struct Band {
+    pub name: str
+    pub start: str
+    pub y: str
+}
+
 pub fn tweet_bands() -> Vec<Band> {
     [
-        Band {name:"Text", start:"0", y:"0"},
-        Band {name:"Picture", start:"Fields.FBodyEnd", y:"Beats.KText"},
-        Band {name:"Quote", start:"Fields.FPictureEnd", y:"Beats.KBefore"},
-        Band {name:"Note", start:"Fields.FQuoteEnd", y:"Beats.KBefore+Beats.KQuote"},
-        Band {name:"Footer", start:"Fields.FNoteEnd", y:"Beats.KBefore+Beats.KQuote+Beats.KNote"},
-        Band {name:"Original", start:"0", y:"0"}
+        Band { name: "Text", start: "0", y: "0" },
+        Band { name: "Picture", start: "Fields.FBodyEnd", y: "Beats.KText" },
+        Band { name: "Quote", start: "Fields.FPictureEnd", y: "Beats.KBefore" },
+        Band { name: "Note", start: "Fields.FQuoteEnd", y: "Beats.KBefore+Beats.KQuote" },
+        Band { name: "Footer", start: "Fields.FNoteEnd", y: "Beats.KBefore+Beats.KQuote+Beats.KNote" },
+        Band { name: "Original", start: "0", y: "0" },
     ]
 }
 
-/// The full image runs through one transform. This avoids filtering the
-/// two sides of a seam independently. Corrections only fill closed gaps.
-priv fn Graph.whole(mut g:Graph,id:str,under:str,src:str,y:i64,mix:str) {
-    let point = expr("Point(Beats.KX/960,1-(Beats.KTop+self.Foreground.OriginalHeight*Beats.KScale/2)/540)")
-    let size = expr("Beats.KScale*Blank.Width/960")
-    g.add(id,kind:"Merge",x:240,y:y,
-        inputs:"Background=${image(under)},Foreground=${image(src)},Center=$point,Size=$size,Blend=${expr(mix)},FilterMethod=Input{Value=9},PerformDepthMerge=Input{Value=0}")
+priv fn Graph.whole(mut g: Graph, s: Scene, id: str, under: str, src: str, y: i64, mix: str) {
+    let point = inlined_expr(s, "Point(Beats.KX/960,1-(Beats.KTop+self.Foreground.OriginalHeight*(Beats.KWidth/max(1,self.Foreground.OriginalWidth))*Beats.KScale/2)/540)", "Fields")
+    let size = inlined_expr(s, "(Beats.KScale*Beats.KWidth/max(1,self.Foreground.OriginalWidth))*Blank.Width/960", "Fields")
+    g.add(id, Node {
+        kind: "Merge"
+        x: 240
+        y: y
+        inputs: "Background=${image(under)},Foreground=${image(src)},Center=$point,Size=$size,Blend=${inlined_expr(s, mix, "Fields")},FilterMethod=Input{Value=9},PerformDepthMerge=Input{Value=0}"
+    })
 }
 
-priv fn Graph.strip(mut g: Graph,under:str,part:str,src:str,y:i64,start:str,at:str) -> str {
+priv fn Graph.strip(mut g: Graph, s: Scene, under: str, part: str, src: str, y: i64, start: str, at: str, gate: str) -> str {
     let h = "Beats.K$part"
-    let center = expr("Point(Beats.KX/960,1-(Beats.KTop+(($at)+$h/2)*Beats.KScale)/540)")
-    let height = expr("max(0,$h*Beats.KScale/540)")
-    g.add("Mask$part",kind:"RectangleMask",x:40,y:y,
-        inputs:"MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$center,Width=${expr("Beats.KW/960")},Height=$height")
-    let place = expr("Point(Beats.KX/960,1-(Beats.KTop+(($at)-($start)+self.Foreground.OriginalHeight/2)*Beats.KScale)/540)")
-    let size = expr("Beats.KScale*Blank.Width/960")
-    let alpha = expr("iif($h>0 and ($start)~=($at),1,0)")
-    g.add("Place$part",kind:"Merge",x:250,y:y,
-        inputs:"Background=${image(under)},Foreground=${image(src)},Center=$place,Size=$size,Blend=$alpha,FilterMethod=Input{Value=9},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$part\",Source=\"Mask\"}")
-    "Place$part"
+    let center = inlined_expr(s, "Point(Beats.KX/960,1-(Beats.KTop+(($at)+$h/2)*Beats.KScale)/540)", "Fields")
+    let height = inlined_expr(s, "max(0,$h*Beats.KScale/540)", "Fields")
+    let suffix = if gate == "1-Beats.KUseWide" { "" } else { "Wide" }
+    g.add("Mask$part$suffix", Node {
+        kind: "RectangleMask"
+        x: 40
+        y: y
+        inputs: "MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$center,Width=${inlined_expr(s, "Beats.KW/960", "Fields")},Height=$height"
+    })
+    let place = inlined_expr(s, "Point(Beats.KX/960,1-(Beats.KTop+(($at)-($start)+self.Foreground.OriginalHeight*(Beats.KWidth/max(1,self.Foreground.OriginalWidth))/2)*Beats.KScale)/540)", "Fields")
+    let size = inlined_expr(s, "(Beats.KScale*Beats.KWidth/max(1,self.Foreground.OriginalWidth))*Blank.Width/960", "Fields")
+    let alpha = inlined_expr(s, "iif($h>0 and ($start)~=($at),$gate,0)", "Fields")
+    g.add("Place$part$suffix", Node {
+        kind: "Merge"
+        x: 250
+        y: y
+        inputs: "Background=${image(under)},Foreground=${image(src)},Center=$place,Size=$size,Blend=$alpha,FilterMethod=Input{Value=9},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$part$suffix\",Source=\"Mask\"}"
+    })
+    "Place$part$suffix"
 }
 
-pub fn Graph.render_tweet(mut g: Graph,style:Tweet,background:str) -> str {
-    g.tweet_input("Original","Tweet",160)
-    g.tweet_input("Quoted","Quoted original",280)
-    g.add("Sheet",kind:"Background",x:240,y:0,
-        inputs:"$FRAME,Depth=Input{Value=8},TopLeftRed=Input{Value=1},TopLeftGreen=Input{Value=1},TopLeftBlue=Input{Value=1}")
-    g.whole("PostPixels","Sheet","StillOriginal",90,"1-Beats.KLinked")
-    g.whole("QuotePixels","PostPixels","StillQuoted",170,"Beats.KLinked")
-    let surface = "QuotePixels"
-    let y = 250i64
+pub fn Graph.render_tweet(mut g: Graph, s: Scene, style: Tweet, background: str) -> str {
+    g.tweet_input("Original", "Tweet (3x / default)", 120)
+    g.tweet_input("OriginalWide", "Tweet Wide (4x)", 200)
+    g.tweet_input("Quoted", "Quoted original (3x)", 280)
+    g.tweet_input("QuotedWide", "Quoted original Wide (4x)", 360)
+    g.add("Sheet", Node {
+        kind: "Background"
+        x: 240
+        y: 0
+        inputs: "$FRAME,Depth=Input{Value=8},TopLeftRed=Input{Value=1},TopLeftGreen=Input{Value=1},TopLeftBlue=Input{Value=1}"
+    })
+    g.whole(s, "PostPixels", "Sheet", "StillOriginal", 90, "(1-Beats.KLinked)*(1-Beats.KUseWide)")
+    g.whole(s, "PostWidePixels", "PostPixels", "StillOriginalWide", 150, "(1-Beats.KLinked)*Beats.KUseWide")
+    g.whole(s, "QuotePixels", "PostWidePixels", "StillQuoted", 210, "Beats.KLinked*(1-Beats.KUseWide)")
+    g.whole(s, "QuoteWidePixels", "QuotePixels", "StillQuotedWide", 270, "Beats.KLinked*Beats.KUseWide")
+    let surface = "QuoteWidePixels"
+    let y: i64 = 330
     for part in tweet_bands() {
-        if part.name=="Quote" || part.name=="Note" || part.name=="Footer" {
-            surface = g.strip(surface,part.name,"StillOriginal",y,part.start,part.y)
-            y += 80
+        if part.name == "Quote" || part.name == "Note" || part.name == "Footer" {
+            surface = g.strip(s, surface, part.name, "StillOriginal", y, part.start, part.y, "1-Beats.KUseWide")
+            y += 60
+            surface = g.strip(s, surface, part.name, "StillOriginalWide", y, part.start, part.y, "Beats.KUseWide")
+            y += 60
         }
     }
-    let final = g.strip(surface,"Pin","StillOriginal",y,"0","Beats.KSkip")
-    let center = expr("Point(Beats.KX/960,1-(Beats.KEdge+Beats.KH/2)/540)")
-    let width = expr("Beats.KW/960")
-    let height = expr("Beats.KH/540")
+    surface = g.strip(s, surface, "Pin", "StillOriginal", y, "0", "Beats.KSkip", "1-Beats.KUseWide")
+    y += 60
+    let final_layer = g.strip(s, surface, "Pin", "StillOriginalWide", y, "0", "Beats.KSkip", "Beats.KUseWide")
+    let center = inlined_expr(s, "Point(Beats.KX/960,1-(Beats.KEdge+Beats.KH/2)/540)", "Fields")
+    let width = inlined_expr(s, "Beats.KW/960", "Fields")
+    let height = inlined_expr(s, "Beats.KH/540", "Fields")
     let mask = "MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$center"
-    g.add("ReadEdge",kind:"RectangleMask",x:480,y:380,
-        inputs:"$mask,Width=Input{Value=1.6},Height=${expr("max(0,Beats.KH/540-1.6*Beats.KFeather)")},SoftEdge=${expr("Beats.KFeather")}")
-    g.add("Reading",kind:"Merge",x:480,y:490,
-        inputs:"Background=${image("Sheet")},Foreground=${image(final)},EffectMask=Input{SourceOp=\"ReadEdge\",Source=\"Mask\"},PerformDepthMerge=Input{Value=0}")
-    g.add("CardEdge",kind:"RectangleMask",x:700,y:380,
-        inputs:"$mask,Width=$width,Height=$height,CornerRadius=Input{Value=${style.radius}}")
-    g.add("Card",kind:"Merge",x:700,y:490,
-        inputs:"Background=${image(background)},Foreground=${image("Reading")},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"CardEdge\",Source=\"Mask\"}")
+    g.add("ReadEdge", Node {
+        kind: "RectangleMask"
+        x: 480
+        y: 520
+        inputs: "$mask,Width=Input{Value=1.6},Height=${inlined_expr(s, "max(0,Beats.KH/540-1.6*Beats.KFeather)", "Fields")},SoftEdge=${inlined_expr(s, "Beats.KFeather", "Fields")}"
+    })
+    g.add("Reading", Node {
+        kind: "Merge"
+        x: 480
+        y: 620
+        inputs: "Background=${image("Sheet")},Foreground=${image(final_layer)},EffectMask=Input{SourceOp=\"ReadEdge\",Source=\"Mask\"},PerformDepthMerge=Input{Value=0}"
+    })
+    g.add("CardEdge", Node {
+        kind: "RectangleMask"
+        x: 700
+        y: 520
+        inputs: "$mask,Width=$width,Height=$height,CornerRadius=Input{Value=${style.radius}}"
+    })
+    g.add("Card", Node {
+        kind: "Merge"
+        x: 700
+        y: 620
+        inputs: "Background=${image(background)},Foreground=${image("Reading")},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"CardEdge\",Source=\"Mask\"}"
+    })
     "Card"
 }

@@ -1,70 +1,113 @@
 /// Map a full-resolution Media Pool item into a window on the current clip.
 /// A change of source does not require a change of template.
-namespace bloodshot.fusion
+namespace bloodshot_fusion
 
 pub struct Window {
-    x: Scalar, y: Scalar
-    width: f64, height: f64
-    size: Scalar, top_px: Scalar, rows: Scalar
-    paper: Ink, opacity: Scalar
+    pub x: Scalar
+    pub y: Scalar
+    pub width: f64
+    pub height: f64
+    pub size: Scalar
+    pub top_px: Scalar
+    pub rows: Scalar
+    pub paper: Ink
+    pub opacity: Scalar
 }
+
 pub struct Projection {
-    cx: Scalar, cy: Scalar, scale: Scalar
-    top: Scalar, rows: Scalar
-    paper: Ink, opacity: Scalar
+    pub cx: Scalar
+    pub cy: Scalar
+    pub scale: Scalar
+    pub top: Scalar
+    pub rows: Scalar
+    pub paper: Ink
+    pub opacity: Scalar
 }
+
 pub fn Scalar.over(a: Scalar, b: Scalar) -> Scalar { Scalar { code: "((${a.code})/max(0.000001,${b.code}))" } }
+
 pub fn Scalar.limit(a: Scalar, lo: Scalar, hi: Scalar) -> Scalar {
     Scalar { code: "min(${hi.code},max(${lo.code},${a.code}))" }
 }
-priv fn smaller(a: Scalar,b: Scalar) -> Scalar { Scalar { code: "min(${a.code},${b.code})" } }
-priv fn source_w() -> Scalar { Scalar {code:"ShowSource.Foreground.OriginalWidth"} }
-priv fn source_h() -> Scalar { Scalar {code:"ShowSource.Foreground.OriginalHeight"} }
+
+priv fn smaller(a: Scalar, b: Scalar) -> Scalar { Scalar { code: "min(${a.code},${b.code})" } }
+priv fn source_w() -> Scalar { Scalar { code: "ShowSource.Foreground.OriginalWidth" } }
+priv fn source_h() -> Scalar { Scalar { code: "ShowSource.Foreground.OriginalHeight" } }
 
 pub fn Scene.source(mut s: Scene, v: Window) -> Projection {
-    assert !s.effect() && !s.lettering.is_some() && v.width > 0.0 && v.height > 0.0
+    assert !s.effect() && v.width > 0.0 && v.height > 0.0
     let rows = v.rows.limit(n(1.0), source_h())
     let top = v.top_px.limit(n(0.0), source_h().minus(rows))
-    let scale = smaller(n(v.width).over(source_w()),n(v.height).over(rows)).times(v.size)
+    let scale = smaller(n(v.width).over(source_w()), n(v.height).over(rows)).times(v.size)
     let view = Projection {
-        cx: v.x.clone(), cy: v.y.clone(), scale, top, rows: rows.clone()
-        paper: v.paper, opacity: v.opacity.clone()
+        cx: v.x.clone()
+        cy: v.y.clone()
+        scale
+        top
+        rows: rows.clone()
+        paper: v.paper
+        opacity: v.opacity.clone()
     }
     s.input = .Some(view.clone())
     move view
 }
+
 pub fn Projection.x(v: Projection, px: Scalar) -> Scalar {
     v.cx.plus(v.scale.times(px.minus(source_w().times(n(0.5)))))
 }
+
 pub fn Projection.y(v: Projection, px: Scalar) -> Scalar {
     v.cy.plus(v.scale.times(px.minus(v.top).minus(v.rows.times(n(0.5)))))
 }
+
 pub fn Projection.visible(v: Projection, px: Scalar) -> Scalar {
     let a = px.minus(v.top)
-    Scalar {code:"iif(${a.code}>=0,iif(${a.code}<${v.rows.code},1,0),0)"}
+    Scalar { code: "iif(${a.code}>=0,iif(${a.code}<${v.rows.code},1,0),0)" }
 }
 
 pub fn Graph.host_input(mut g: Graph) {
-    // Resolve has already cropped the host image to the timeline. Read
-    // Original instead, retaining the actual clip as the editor's unit of work.
+    // Keep the timeline clip as the editor's unit of work while reading the full-res Media Pool source.
     g.ports.push("    MainInput1=InstanceInput{SourceOp=\"HostClip\",Source=\"Input\"},\n")
-    g.add("HostClip",kind:"Transform",x:-380,y:980,inputs:"Size=Input{Value=1}")
+    g.add("HostClip", Node { kind: "Transform", x: -380, y: 980, inputs: "Size=Input{Value=1}" })
 }
 
-pub fn Graph.clip_view(mut g: Graph,v: Projection,background: str) {
-    g.add("Original",kind:"MediaIn",x:-380,y:1110,
-        inputs:"MediaSource=Input{Value=FuID{\"MediaPool\"}},Loop=Input{Value=1},GlobalOut=Input{Value=100000}")
-    g.publish("OriginalImage",tool:"Original",input:"ClipName",label:"Full resolution original",page:"Source")
-    g.add("SourcePixels",kind:"ColorSpaceTransform",x:-180,y:1110,meta:"Version=1,",
-        inputs:"Input=${image("Original")},InputColorSpace=Input{Value=FuID{\"DWG_COLORSPACE\"}},OutputGamma=Input{Value=FuID{\"REC709_GAMMA\"}},ToneMappingMethod=Input{Value=FuID{\"TM_NONE\"}},GamutMappingMethod=Input{Value=FuID{\"GM_NONE\"}},UseHDRStandardConversions=Input{Value=1},IsRec2390ScalingEnabled=Input{Value=1}")
-    let width = expr("ShowSource.Foreground.OriginalWidth*ShowSource.Size/self.MaskWidth")
-    let height = expr("(${v.rows.code})*ShowSource.Size/self.MaskHeight")
-    let origin = expr("Point((${v.cx.code})/960,1-(${v.cy.code})/540)")
-    g.add("Viewport",kind:"RectangleMask",x:0,y:1220,
-        inputs:"MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$origin,Width=$width,Height=$height")
+pub fn Graph.clip_view(mut g: Graph, s: Scene, v: Projection, background: str) {
+    g.add("Original", Node {
+        kind: "MediaIn"
+        x: -380
+        y: 1110
+        inputs: "MediaSource=Input{Value=FuID{\"MediaPool\"}},Loop=Input{Value=1},GlobalOut=Input{Value=100000}"
+    })
+    g.publish("OriginalImage", Port { tool: "Original", input: "ClipName", label: "Full resolution original", page: "Source" })
+    g.add("StillOriginal", Node {
+        kind: "TimeStretcher"
+        x: -280
+        y: 1110
+        inputs: "Input=${image("Original")},SourceTime=${raw_expr("comp.RenderStart")}"
+    })
+    g.add("SourcePixels", Node {
+        kind: "ColorSpaceTransform"
+        x: -180
+        y: 1110
+        meta: "Version=1,"
+        inputs: "Input=${image("StillOriginal")},InputColorSpace=Input{Value=FuID{\"DWG_COLORSPACE\"}},OutputGamma=Input{Value=FuID{\"GAMMA24_GAMMA\"}},ToneMappingMethod=Input{Value=FuID{\"TM_NONE\"}},GamutMappingMethod=Input{Value=FuID{\"GM_NONE\"}},UseHDRStandardConversions=Input{Value=1},IsRec2390ScalingEnabled=Input{Value=1}"
+    })
+    let width = raw_expr("ShowSource.Foreground.OriginalWidth*ShowSource.Size/self.MaskWidth")
+    let height = inlined_expr(s, "(${v.rows.code})*ShowSource.Size/self.MaskHeight", "Fields")
+    let origin = inlined_expr(s, "Point((${v.cx.code})/960,1-(${v.cy.code})/540)", "Fields")
+    g.add("Viewport", Node {
+        kind: "RectangleMask"
+        x: 0
+        y: 1220
+        inputs: "MaskWidth=Input{Value=3840},MaskHeight=Input{Value=2160},UseFrameFormatSettings=Input{Value=1},Center=$origin,Width=$width,Height=$height"
+    })
     let cy = v.y(source_h().times(n(0.5)))
-    let point = expr("Point(Viewport.Center.X,1-(${cy.code})/540)")
-    let size = expr("(${v.scale.code})*Blank.Width/960")
-    g.add("ShowSource",kind:"Merge",x:180,y:1110,
-        inputs:"Background=${image(background)},Foreground=${image("SourcePixels")},Center=$point,Size=$size,FilterMethod=Input{Value=9},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Viewport\",Source=\"Mask\"}")
+    let point = inlined_expr(s, "Point(Viewport.Center.X,1-(${cy.code})/540)", "Fields")
+    let size = inlined_expr(s, "(${v.scale.code})*Blank.Width/960", "Fields")
+    g.add("ShowSource", Node {
+        kind: "Merge"
+        x: 180
+        y: 1110
+        inputs: "Background=${image(background)},Foreground=${image("SourcePixels")},Center=$point,Size=$size,FilterMethod=Input{Value=9},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Viewport\",Source=\"Mask\"}"
+    })
 }

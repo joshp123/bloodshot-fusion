@@ -1,27 +1,40 @@
 /// One effect on the original still. All document-specific values belong to the clip.
-namespace bloodshot.fusion
+namespace bloodshot_fusion
 
-priv fn design() -> Scene {
+pub fn design() -> Scene {
     let s = Scene { id: "Passage" }
-    let size = s.slider("Size", label: "Size (%)", initial: 100.0, low: 10.0, high: 100.0)
-    let hold = s.slider("Hold", label: "First hold (s)", initial: 2.0, low: 0.0, high: 60.0)
-    let travel = s.slider("Travel", label: "Scroll time (s)", initial: 1.4, low: 0.04, high: 30.0)
-    let bg = s.slider("Paper", label: "Background opacity", initial: 1.0, low: 0.0, high: 1.0)
-    let x = s.slider("Horizontal", label: "Centre X (%)", initial: 50.0, low: 0.0, high: 100.0)
-    let y = s.slider("Vertical", label: "Centre Y (%)", initial: 41.0, low: 0.0, high: 100.0)
-    let start = s.slider("From", label: "First row (px)", initial: 0.0, low: 0.0, high: 32000.0, page: "Source")
-    let end = s.slider("To", label: "Land on row (px)", initial: 0.0, low: 0.0, high: 32000.0, page: "Source")
-    let rows = s.slider("Rows", label: "Visible rows (px)", initial: 32000.0, low: 1.0, high: 32000.0, page: "Source")
-    let progress = s.transition("Scroll",hold,travel,0.0,.Smoothstep)
-    let page = s.source(x: x.times(n(9.6)), y: y.times(n(5.4)), width: 864.0, height: 372.0,
-        size: size.times(n(0.01)), top_px: start.plus(end.minus(start).times(progress)), rows: rows,
-        paper: rgb(0x102A38), opacity: bg)
-
-    let mark = s.slider("Line", label: "Underline row (px)", initial: 0.0, low: 0.0, high: 32000.0, page: "Emphasis")
-    let left = s.slider("Left", label: "From (px)", initial: 0.0, low: 0.0, high: 32000.0, page: "Emphasis")
-    let right = s.slider("Right", label: "To (px)", initial: 0.0, low: 0.0, high: 32000.0, page: "Emphasis")
+    let size = s.slider("Size", Slider { label: "Size (%)", initial: 100.0, low: 10.0, high: 100.0 })
+    let hold = s.slider("Hold", Slider { label: "First hold (s)", initial: 2.0, low: 0.0, high: 60.0 })
+    let travel = s.slider("Travel", Slider { label: "Scroll time (s)", initial: 1.2, low: 0.04, high: 30.0 })
+    let bg = s.slider("Paper", Slider { label: "Background opacity", initial: 1.0, low: 0.0, high: 1.0 })
+    let x = s.slider("Horizontal", Slider { label: "Centre X (%)", initial: 50.0, low: 0.0, high: 100.0 })
+    let y = s.slider("Vertical", Slider { label: "Centre Y (%)", initial: 41.0, low: 0.0, high: 100.0 })
+    let start = s.slider("From", Slider { label: "First row (px)", initial: 0.0, low: 0.0, high: 32000.0, page: "Source" })
+    let end = s.slider("To", Slider { label: "Land on row (px)", initial: 0.0, low: 0.0, high: 32000.0, page: "Source" })
+    let rows = s.slider("Rows", Slider { label: "Visible rows (px)", initial: 32000.0, low: 1.0, high: 32000.0, page: "Source" })
+    let progress = s.transition("Scroll", hold, travel, 0.0, motion.Ease.whip())
+    let page = s.source(Window {
+        x: x.times(n(9.6))
+        y: y.times(n(5.4))
+        width: 864.0
+        height: 372.0
+        size: size.times(n(0.01))
+        top_px: start.plus(end.minus(start).times(progress))
+        rows: rows
+        paper: rgb(0x102A38)
+        opacity: bg
+    })
+    let mark = s.slider("Line", Slider { label: "Underline row (px)", initial: 0.0, low: 0.0, high: 32000.0, page: "Emphasis" })
+    let left = s.slider("Left", Slider { label: "From (px)", initial: 0.0, low: 0.0, high: 32000.0, page: "Emphasis" })
+    let right = s.slider("Right", Slider { label: "To (px)", initial: 0.0, low: 0.0, high: 32000.0, page: "Emphasis" })
     let width = right.minus(left).times(page.scale)
-    s.box("Mark", x: page.x(left).plus(width.times(n(0.5))), y: page.y(mark),
-        w: width, h: n(3.0), ink: rgb(0xFF552C), opacity: page.visible(mark))
+    s.box("Mark", Block {
+        x: page.x(left).plus(width.times(n(0.5)))
+        y: page.y(mark)
+        w: width
+        h: n(3.0)
+        ink: rgb(0xFF552C)
+        opacity: page.visible(mark)
+    })
     move s
 }

@@ -1,36 +1,42 @@
-/// Sample observations. Edit the values in Resolve or change which hours survive here.
-namespace bloodshot.fusion
+/// Sample observations. Edit values in Resolve or change which hours survive here.
+namespace bloodshot_fusion
 
-priv fn coast() -> Palette {
-    Palette {
-        paper: rgb(0xF5F2E8), type: rgb(0x112A3A), line: rgb(0xCDCFC7)
-        accent: rgb(0xF5512C), quiet: rgb(0x82A8B6)
-    }
-}
-
-priv fn hour(name: str, rain: i64, keep: bool) -> Reading {
-    Reading { label: name.clone(), percent: rain, focus: keep }
-}
-
-priv fn design() -> Scene {
+pub fn design() -> Scene {
     let s = Scene { id: "Forecast" }
-    let ink = coast()
-    let title = s.words("Title", label: "Headline", initial: "Rain chance")
-    let place = s.words("Station", label: "Station", initial: "NORTH COAST")
-    let day = s.words("Day", label: "Date", initial: "SUN  14  JUL")
-    s.box("Sheet", x: n(480.0), y: n(270.0), w: n(912.0), h: n(494.0), ink: ink.paper)
-    s.label("Headline", x: n(239.0), y: n(101.0), size: n(70.0), max_width: 527.0, max_size: 70.0, text: title, ink: ink.type)
-    s.label("Station", x: n(806.0), y: n(66.0), size: n(23.0), text: place, ink: ink.type)
-    s.label("Date", x: n(806.0), y: n(99.0), size: n(23.0), text: day, ink: ink.type)
-    s.rule("Header", left: 44.0, right: 916.0, y: 126.0, weight: 3.0, ink: ink.type)
-    for k in 1..4 {
-        let y = 418.0 - 56.0*k.to_f64()
-        s.rule("Tick$k", left: 44.0, right: 916.0, y: y, weight: 1.0, ink: ink.line)
+    let ink = Palette {
+        paper: rgb(0xF5F2E8)
+        ink_type: rgb(0x112A3A)
+        line: rgb(0xCDCFC7)
+        accent: rgb(0xF5512C)
+        quiet: rgb(0x82A8B6)
     }
-    s.columns(style: ink, at: 5.4, duration: 0.8, items: [
-        hour("06:00", 12, false), hour("08:00", 19, true),  hour("10:00", 35, false),
-        hour("12:00", 48, false), hour("14:00", 72, true),  hour("16:00", 86, false),
-        hour("18:00", 54, false), hour("20:00", 38, true),  hour("22:00", 16, false)
-    ])
+    let title = s.words("Title", Lettering { label: "Headline", initial: "Rain chance" })
+    let place = s.words("Station", Lettering { label: "Station", initial: "NORTH COAST" })
+    let day = s.words("Day", Lettering { label: "Date", initial: "SUN  14  JUL" })
+    s.box("Sheet", Block { x: n(480.0), y: n(270.0), w: n(912.0), h: n(494.0), ink: ink.paper, radius: 6.0 })
+    s.label("Headline", TypeLine { x: n(239.0), y: n(101.0), size: n(70.0), max_width: 527.0, max_size: 70.0, text: title, ink: ink.ink_type })
+    s.label("Station", TypeLine { x: n(806.0), y: n(66.0), size: n(23.0), text: place, ink: ink.ink_type })
+    s.label("Date", TypeLine { x: n(806.0), y: n(99.0), size: n(23.0), text: day, ink: ink.ink_type })
+    s.rule("Header", Rule { left: 44.0, right: 916.0, y: 126.0, weight: 3.0, ink: ink.ink_type })
+    for k in 1..4 {
+        let y = 418.0 - 56.0 * k.to_f64()
+        s.rule("Tick$k", Rule { left: 44.0, right: 916.0, y: y, weight: 1.0, ink: ink.line })
+    }
+    s.columns(Plot {
+        style: ink
+        at: 5.4
+        duration: 0.8
+        items: [
+            Reading { label: "06:00", percent: 12, focus: false },
+            Reading { label: "08:00", percent: 19, focus: true },
+            Reading { label: "10:00", percent: 35, focus: false },
+            Reading { label: "12:00", percent: 48, focus: false },
+            Reading { label: "14:00", percent: 72, focus: true },
+            Reading { label: "16:00", percent: 86, focus: false },
+            Reading { label: "18:00", percent: 54, focus: false },
+            Reading { label: "20:00", percent: 38, focus: true },
+            Reading { label: "22:00", percent: 16, focus: false },
+        ]
+    })
     move s
 }

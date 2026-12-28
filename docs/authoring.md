@@ -1,86 +1,67 @@
-# From a Blood file to a Resolve clip
+# Authoring and Compiler Architecture
 
 | Change | Where it belongs |
 | --- | --- |
-| New number, headline, time or keyframe | Inspector on the existing clip |
-| Different screenshot with the same treatment | Put the new still on the timeline and bind the same effect to it |
-| New framing, art direction, exposed controls or choreography | A new Blood design, compiled once |
-| Drawing or projection the library cannot express | A change to the library |
+| New number, headline, stop, toggle, timing or keyframe | Resolve Edit Inspector on the placed clip |
+| Different tweet or screenshot with the same treatment | Bind the new Media Pool still to the installed effect |
+| New framing, controls or choreography | A Blood scene compiled once into a kit |
+| New drawing or GPU primitive | The `bloodshot-fusion` compiler and Fuse templates |
 
-A design produces **defaults**. A placed instance belongs to Resolve. Editing a control does not rewrite a Blood file. Rebuilding the design does not migrate existing edits. For a structural change, install a separately named version and compare it on a spare track before replacing anything.
+A Blood design produces **defaults**. Once placed on a timeline, the clip owns its edits in Resolve. Reopening a project requires neither the compiler nor an agent.
 
-## Use a real clip
-
-[Passage](../examples/passage.blood) is a native effect. Its package contains zero screenshots. A clip carries the original source, the frame, background and optional emphasis. A cut moves them together. They work with no separate background track. Reduce Background opacity to put the captured material over a camera.
-
-Resolve can pass a scaled, cropped timeline frame into an Edit effect. Binding the original Media Pool item separately lets the effect see all the pixels in a tall document. Bind once per clip. If replacing the underlying still later, reselect the matching original in Source and check the range. A relink under the same media ID can also change the pixels.
-
-### Example using the bundled photograph
-
-Install [BF Passage](../kits/Passage), import [earthrise.jpg](../assets/earthrise.jpg) into the Media Pool, then place it on an empty track for six seconds at 25p. With a Resolve scripting connection named `resolve`, give the helper that specific timeline item. Run from the repository root or add the checkout to the Python path.
-
-```python
-from tools.revise import attach, revise
-
-project = resolve.GetProjectManager().GetCurrentProject()
-timeline = project.GetCurrentTimeline()
-clip, = timeline.GetItemListInTrack("video", 1)  # This example has one still on V1.
-attach(resolve, clip, first=700, last=1300, rows=1080,
-       hold=1.4, travel=1.2, underline=(1422, 1982, 1767))
-```
-
-The view starts at row 700 and scrolls down 600 source pixels. The three underline coordinates are left, right and baseline, measured from the top left of the original. The line travels with the picture. Leave out `last` to hold one excerpt. Omit `underline` to show the source without marking it.
-
-Select the clip on the Edit page and adjust **First hold (s)** or **Size (%)**. To revise one field from a script later, use the same clip.
-
-```python
-revise(clip, "Hold", 2.4)
-```
-
-The [helper](../tools/revise.py) checks for connected or keyframed fields before writing. It refuses to attach a second Fusion effect over an existing effect. For the shipped Passage recipe, it also rejects source rectangles outside the still and scrolls that cannot land before the clip ends. It does not choose reading time, check caption collisions or detect a new file under an unchanged Media Pool ID. Manual Inspector edits remain under the editor's control.
-
-For another generated source design, use `bind(resolve, clip, "BF DesignName", **fields)` with its published IDs. This is the lower-level placement call without Passage-specific checks. For an existing Forecast title, `revise(clip, "Sample2", 44)` moves the bar and its number. For Earthrise, `revise(clip, "Start", 3.65)` retimes the move while leaving any animation on Zoom in place.
-
-## Write a design
-
-Copy [Earthrise](../examples/earthrise.blood) or [Forecast](../examples/forecast.blood). Keep the namespace and entry point. Give the scene a distinct alphanumeric ID beginning with a letter. Start with fixed art and expose controls for changes you expect in the edit.
+## Build and install (pure Blood 0.0.25)
 
 ```sh
-./scripts/fusion setup
-./scripts/fusion build path/to/my-design.blood path/to/art
+blood check --all-errors
+blood test --release
+blood build bloodshot_fusion.main --release --opt 3 -o build/bloodshot-fusion
+./build/bloodshot-fusion build-all -o kits
+./build/bloodshot-fusion install kits/Tweet --gpu --force
 ```
 
-The second argument is optional and defaults to the repository's assets directory. Setup puts its private checkout in `.build`. Set `BF_CACHE` for both commands to put that checkout elsewhere. The build takes one trusted Blood source file and produces a kit in `build/<ID>`. It compiles and executes the design locally. Only build trusted code.
+Everything—scene IR, validation, DAG-inlined Stock codegen, GPU Fuse codegen, `.drfx` zip packaging (`pkg/zip`), PNG inspection (`pkg/image`), Chrome CDP capture (`pkg/http`), and MCP JSON-RPC (`pkg/jsonrpc`)—is compiled directly into the standalone `bloodshot-fusion` binary.
 
-| Operation | Meaning |
-| --- | --- |
-| [slider, words](../src/scene.blood) | Publish a number or string with a stable ID and human-readable Inspector name |
-| [cue, transition](../src/scene.blood) | Share eased progress from 0 to 1. Cue uses a fixed duration. Transition accepts a live duration |
-| [box, label](../src/scene.blood) | Draw a rectangle by centre and size, or type by horizontal centre and baseline |
-| [image](../src/media.blood) | Bundle reusable artwork. Its crop in original pixels moves with the plate. Its clip stays fixed on screen |
-| [source](../src/source.blood) | Fit a moving window of a Media Pool original into an area on the canvas. Return the transform for attached marks |
-| [tweet](tweets.md) | Frame an untouched browser capture and link a second still for the full quoted original |
-| [rule, underline, brackets, columns](../src/composition.blood) | Compose the drawing operations into larger pieces |
+## Coordinate system and primitives
 
-The picture is 960 × 540 design units with the origin at top left. One design unit spans four UHD pixels. `Plate.x` and `Plate.y` project source coordinates through the same pan and zoom used by the photo. The `Projection` returned by `s.source` does the same for live frame dimensions and reading positions. Use these coordinates for emphasis instead of duplicating a second animation. The compositor stacks packaged images first, then the live still, then the marks in declaration order. Each packaged still is sampled at source frame zero. Rolling a cut earlier can take local Fusion time below zero, outside even a looping Loader's range. The fixed source time keeps the artwork visible through that edit.
+Designs work in a `960 x 540` top-left coordinate space (`1` design unit = `4` UHD pixels):
 
-### Before opening Resolve
+| Primitive | Module | Purpose |
+| --- | --- | --- |
+| `slider`, `words` | `src/scene.blood` | Publish a numeric/menu/checkbox or text control with a stable ID |
+| `cue`, `transition` | `src/scene.blood` | Shared eased `0..1` progress (`Smoothstep`, `EaseInOut`, `Whip`, `Snap`, exact cubic Bezier) |
+| `box`, `label` | `src/scene.blood` | Rectangle and typographic label drawn by Stock Shapes and GPU MTSDF |
+| `image` | `src/media.blood` | Bundled artwork plate with source-pixel crop and fixed screen viewport |
+| `source` | `src/source.blood` | Moving window over a full-resolution Media Pool still with projected anchor coordinates |
+| `tweet` | `src/tweet.blood` | Unified desktop X tweet renderer with dual 4x/3x DPR, 9 modes, band collapsing, and linked quote |
+| `rule`, `underline`, `brackets`, `columns` | `src/composition.blood` | Composed graphics built from the orthogonal primitives above |
 
-The compiler uses Bloodshot to decode packaged pictures and check their stated dimensions. It rejects invalid crops and viewports. It tests a requested easing curve against its cubic representation at 101 points and refuses to approximate unsupported eases silently. Designs using the GPU font atlas check its glyph set and measure initial text where a slot width and size are supplied. A later text change may still overflow. Inspect the longest likely labels, the first and last frame of motion, and the finished sequence with captions.
+## Dual backend compilation
 
-### Choosing an output
+### 1. DAG-inlined Stock Fusion (`src/stock.blood`)
 
-- **Stock.** Each shape and text line is a native Fusion tool. Forecast and Earthrise use one shared Shapes render plus native media processing. Typeset uses Text+ and masks. Put `stock_only: true` in the scene to use another installed `font` and `style`. The chosen font must cover the text. Passage and Typeset always use this path.
-- **GPU.** A design-specific Fuse batches the drawing operations. For Twitter it projects the visible source bands in one pass. The image loaders, masks and merges remain native. A new GPU design needs its corresponding Fuse installed once on each machine. Each new clip of that design reuses it. The bundled atlas covers printable ASCII and selected punctuation and symbols. The code limits a frame to 512 marks and 512 drawable glyphs, with up to 16 marks per 30 × 30 tile. Test dense compositions at their busiest frame.
+Stock graphs emit native Fusion tools (`GroupOperator`, `sRectangle`, `sText`, `sMerge`, `sRender`, `MediaIn`, `TimeStretcher`, `Merge`, `RectangleMask`).
 
-The kits use 25 fps. For a different integer timebase, compile a new design with e.g. `Scene { id: "Field50", fps: 50 }`. The rate is a build parameter, so use a matching timeline. The supplied Passage helper's landing check assumes 25p. Only the packaged 25p examples have been tested end to end.
+Instead of routing animated properties through a central helper `Beats` node (whose cross-tool expression chains force Fusion to re-evaluate expressions hundreds of times per frame), the compiler topologically sorts each expression's `Beats.*` dependencies and emits flat local Lua (`:local calcA=...; return ...`). Solid backdrops are pre-linearised at compile time from Rec.709 Gamma 2.4 to linear DaVinci Wide Gamut, eliminating per-frame `ColorSpaceTransform` nodes.
 
-### Rebuilding the font
+### 2. DoD-aware GPU Fuses (`src/gpu.blood`, `gpu/Bands.fuse.in`, `gpu/Canvas.fuse.in`)
 
-Forecast GPU and Earthrise GPU include the atlas. To regenerate it on macOS, run `python3 tools/font.py` and rebuild the designs. The [generator](../tools/atlas.c) reads CoreText outlines, generates the RGB distance field and checks sample points against the outlines. With the bundled font it flags isolated subpixel discrepancies on 14 of 107 glyphs, including several digits. The atlas is a rendering approximation. Use the stock text path for font fidelity or unsupported scripts.
+GPU kits compile into two shared DCTL/Metal kernels:
 
-## How it works
+- **`Bands.fuse.in` (Tweet compositor):**
+  - `REG_SupportsDoD = true` and `IMG_DeferAlloc = not req:IsPreCalc()` with `ImgRectI` tight bounding boxes (full-frame only when an opaque solid backdrop is active).
+  - Weak-keyed per-instance cache (`instance_cache[self]`) so multiple clips in a comp never thrash.
+  - Explicit `native_grid` 1:1 bypass on stationary aligned holds (0/255 delta), 4-tap vertical-only Mitchell-Netravali during 1:1 scroll, and linear-light supersampling on downscale.
+- **`Canvas.fuse.in` (Vector & typography compositor):**
+  - `REG_SupportsDoD = true`, `IMG_DeferAlloc`, tight ink-bbox DoD, and per-instance hold caching evaluated before layout.
+  - 16-bit **MTSDF** (`assets/spartan.png` + `assets/spartan.json` built by `c/atlas.c` with 32/48-step Bezier flattening and true signed distance in alpha) with automatic true-SDF fallback at small screen pixel ranges or sharp corners.
+  - O(log N) binary search over sorted glyph runs inside 30x30 design-unit tiles, plus analytical SDF rounded boxes, strokes, and soft shadows.
 
-The [Blood entry point](../src/main.blood) evaluates the design once. [Stock](../src/stock.blood) writes a GroupOperator, InstanceInputs, live expressions and individual tools. [GPU](../src/gpu.blood) generates the matching controls and draw calls for the [drawing kernel](../gpu/Canvas.fuse.in) or [source compositor](../gpu/Bands.fuse.in). The [packager](../scripts/build.py) wraps those outputs and only the referenced assets in DRFX archives. It makes no artistic or timing decisions.
+## Regenerating the 16-bit MTSDF atlas
 
-For Earthrise we trimmed both variants, added a marker, keyed Zoom at three frames, changed Start, exported a project and reopened it. Both kept the marker, trim, changed time and keys. A later key changed the picture and restoring its value restored the same pixels. The scripting helper also declined a write to the animated field. These checks cover named controls on these designs, not arbitrary graph rewrites.
+On macOS, `c/atlas.c` reads CoreText glyph outlines and emits both the 16-bit RGBA MTSDF PNG and JSON metrics:
+
+```sh
+clang -O2 -framework CoreText -framework CoreGraphics -framework CoreFoundation -framework ImageIO -framework UniformTypeIdentifiers c/atlas.c -o /tmp/bf-atlas
+/tmp/bf-atlas assets/LeagueSpartan-ExtraBold.ttf assets/spartan.png assets/spartan.json
+rm /tmp/bf-atlas
+```

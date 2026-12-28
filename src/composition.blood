@@ -1,102 +1,169 @@
-/// These are layout choices. Neither renderer knows what a series or a byline is.
-namespace bloodshot.fusion
+/// Reusable orthogonal composition primitives. Neither renderer knows what a series or byline is.
+namespace bloodshot_fusion
 
 pub struct Palette {
-    paper: Ink
-    type: Ink
-    line: Ink
-    accent: Ink
-    quiet: Ink
+    pub paper: Ink
+    pub ink_type: Ink
+    pub line: Ink
+    pub accent: Ink
+    pub quiet: Ink
 }
+
 pub struct Rule {
-    left: f64, right: f64, y: f64
-    weight: f64 = 2.0
-    ink: Ink
-    progress: Scalar = Scalar { code: "1" }
+    pub left: f64
+    pub right: f64
+    pub y: f64
+    pub weight: f64 = 2.0
+    pub ink: Ink
+    pub progress: Scalar = Scalar { code: "1" }
 }
+
 pub fn Scene.rule(mut s: Scene, id: str, r: Rule) {
-    let width = r.progress.times(n(r.right-r.left))
-    s.box(id, x: n(r.left).plus(width.times(n(0.5))), y: n(r.y), w: width,
-        h: n(r.weight), ink: r.ink)
+    let width = r.progress.times(n(r.right - r.left))
+    s.box(id, Block {
+        x: n(r.left).plus(width.times(n(0.5)))
+        y: n(r.y)
+        w: width
+        h: n(r.weight)
+        ink: r.ink
+    })
 }
 
 /// Mark a span in the original image, keeping stroke weight in picture units.
 pub fn Scene.underline(mut s: Scene, id: str, plate: Plate, r: Rule) {
     assert r.left >= 0.0 && r.left < r.right && r.right <= plate.width_px.to_f64()
     assert r.y >= 0.0 && r.y <= plate.height_px.to_f64()
-    let width = plate.scale.times(n(r.right-r.left)).times(r.progress)
-    s.box(id, x: plate.x(r.left).plus(width.times(n(0.5))), y: plate.y(r.y),
-        w: width, h: n(r.weight), ink: r.ink)
+    let width = plate.scale.times(n(r.right - r.left)).times(r.progress)
+    s.box(id, Block {
+        x: plate.x(r.left).plus(width.times(n(0.5)))
+        y: plate.y(r.y)
+        w: width
+        h: n(r.weight)
+        ink: r.ink
+    })
 }
 
 pub struct Reading {
-    label: str
-    percent: i64
-    focus: bool = false
+    pub label: str
+    pub percent: i64
+    pub focus: bool = false
 }
+
 pub struct Plot {
-    items: Vec<Reading>
-    style: Palette
-    left: f64 = 44.0, right: f64 = 916.0
-    baseline: f64 = 418.0
-    height: f64 = 224.0
-    at: f64 = 5.4
-    duration: f64 = 0.84
+    pub items: Vec<Reading>
+    pub style: Palette
+    pub left: f64 = 44.0
+    pub right: f64 = 916.0
+    pub baseline: f64 = 418.0
+    pub height: f64 = 224.0
+    pub at: f64 = 5.4
+    pub duration: f64 = 0.84
 }
-/// Identify the subject once, by stable input ID. Renaming a label never retargets a cue.
+
+/// Identify the subject once by stable input ID. Uses idiomatic `Ease.whip()` for spatial reframing
+/// and `Smoothstep` for opacity fade.
 pub fn Scene.columns(mut s: Scene, plot: Plot) {
     let count = plot.items.len()
-    let selected = 0u64
+    let selected: u64 = 0
     for row in plot.items { if row.focus { selected += 1 } }
     assert count >= 2 && count <= 12 && selected >= 1 && selected < count
-    let when = s.slider("Focus", label: "Focus at (s)", initial: plot.at, low: 0.0, high: 60.0)
-    let fade = s.cue("Isolate", at: when.clone(), duration: 0.24)
-    let move_to = s.cue("Reframe", at: when, delay: 0.24, duration: plot.duration)
-    let step = (plot.right-plot.left)/count.to_f64()
-    let wide = (plot.right-plot.left)/selected.to_f64()
-    let index = 0u64
+    let when = s.slider("Focus", Slider { label: "Focus at (s)", initial: plot.at, low: 0.0, high: 60.0 })
+    let fade = s.cue("Isolate", Cue { at: when.clone(), duration: 0.24, ease: .Smoothstep })
+    let move_to = s.cue("Reframe", Cue { at: when, delay: 0.24, duration: plot.duration, ease: motion.Ease.whip() })
+    let step = (plot.right - plot.left) / count.to_f64()
+    let wide = (plot.right - plot.left) / selected.to_f64()
+    let index: u64 = 0
     for i in 0..count {
         let row = plot.items[i]
-        let key = "Sample${i+1}"
-        let value = s.slider(key, label: "${row.label} (%)", initial: row.percent.to_f64(),
-            low: 0.0, high: 100.0, whole: true, page: "Values")
-        let name = s.words("Label${i+1}", label: "Label ${i+1}", initial: row.label.clone(), page: "Labels")
-        let x = plot.left + step*(0.5+i.to_f64())
-        let to = if row.focus { plot.left + wide*(0.5+index.to_f64()) } else { x }
-        let center = move_to.between(x,to)
-        let width = move_to.between(step*0.68, if row.focus { wide*0.71 } else { step*0.68 })
+        let key = "Sample${i + 1}"
+        let value = s.slider(key, Slider {
+            label: "${row.label} (%)"
+            initial: row.percent.to_f64()
+            low: 0.0
+            high: 100.0
+            whole: true
+            page: "Values"
+        })
+        let name = s.words("Label${i + 1}", Lettering {
+            label: "Label ${i + 1}"
+            initial: row.label.clone()
+            page: "Labels"
+        })
+        let x = plot.left + step * (0.5 + i.to_f64())
+        let to = if row.focus { plot.left + wide * (0.5 + index.to_f64()) } else { x }
+        let center = move_to.between(x, to)
+        let width = move_to.between(step * 0.68, if row.focus { wide * 0.71 } else { step * 0.68 })
         let opacity = if row.focus { n(1.0) } else { n(1.0).minus(fade) }
-        let height = value.times(n(plot.height/100.0))
+        let height = value.times(n(plot.height / 100.0))
         let top = n(plot.baseline).minus(height)
         let size = move_to.between(34.0, if row.focus && selected <= 4 { 58.0 } else { 34.0 })
         let label_size = move_to.between(21.0, if row.focus && selected <= 4 { 32.0 } else { 21.0 })
         let fill = if row.focus { plot.style.accent } else { plot.style.quiet }
-        s.box("${key}Column", x: center.clone(), y: top.plus(height.times(n(0.5))),
-            w: width, h: height, ink: fill, opacity: opacity.clone())
-        s.label("${key}Amount", x: center.clone(), y: top.minus(n(10.0)), size: size,
-            text: .Percent { value: value.clone() }, ink: plot.style.type, opacity: opacity.clone())
-        s.label("${key}Name", x: center, y: move_to.between(plot.baseline+32.0,plot.baseline+37.0),
-            size: label_size, max_width: step-5.0, max_size: 21.0, text: name, ink: plot.style.type, opacity: opacity)
+        s.box("${key}Column", Block {
+            x: center.clone()
+            y: top.plus(height.times(n(0.5)))
+            w: width
+            h: height
+            ink: fill
+            opacity: opacity.clone()
+            radius: 2.0
+        })
+        s.label("${key}Amount", TypeLine {
+            x: center.clone()
+            y: top.minus(n(10.0))
+            size: size
+            text: .Percent { value: value.clone() }
+            ink: plot.style.ink_type
+            opacity: opacity.clone()
+        })
+        s.label("${key}Name", TypeLine {
+            x: center
+            y: move_to.between(plot.baseline + 32.0, plot.baseline + 37.0)
+            size: label_size
+            max_width: step - 5.0
+            max_size: 21.0
+            text: name
+            ink: plot.style.ink_type
+            opacity: opacity
+        })
         if row.focus { index += 1 }
     }
-    s.rule("Axis", left: plot.left, right: plot.right, y: plot.baseline, ink: plot.style.type)
+    s.rule("Axis", Rule { left: plot.left, right: plot.right, y: plot.baseline, ink: plot.style.ink_type })
 }
 
-pub struct Brackets { target: Rect, color: Ink, opacity: Scalar, arm: f64 = 14.0 }
+pub struct Brackets {
+    pub target: Rect
+    pub color: Ink
+    pub opacity: Scalar
+    pub arm: f64 = 14.0
+}
+
 pub fn Scene.brackets(mut s: Scene, id: str, plate: Plate, style: Brackets) {
     let r = style.target
     assert r.left >= 0.0 && r.top >= 0.0 && r.width > 0.0 && r.height > 0.0
     assert r.left + r.width <= plate.width_px.to_f64() && r.top + r.height <= plate.height_px.to_f64()
     for i in 0..4 {
-        let right = i%2 == 1
-        let bottom = i>=2
-        let x = plate.x(if right { r.left+r.width } else {r.left})
-        let y = plate.y(if bottom { r.top+r.height } else {r.top})
-        let dx = n(if right { -0.5*style.arm } else { 0.5*style.arm })
-        let dy = n(if bottom { -0.5*style.arm } else { 0.5*style.arm })
-        s.box("${id}H$i", x: x.plus(dx), y: y.clone(), w: n(style.arm), h: n(1.75),
-            ink: style.color, opacity: style.opacity.clone())
-        s.box("${id}V$i", x: x, y: y.plus(dy), w: n(1.75), h: n(style.arm),
-            ink: style.color, opacity: style.opacity.clone())
+        let right = i % 2 == 1
+        let bottom = i >= 2
+        let x = plate.x(if right { r.left + r.width } else { r.left })
+        let y = plate.y(if bottom { r.top + r.height } else { r.top })
+        let dx = n(if right { -0.5 * style.arm } else { 0.5 * style.arm })
+        let dy = n(if bottom { -0.5 * style.arm } else { 0.5 * style.arm })
+        s.box("${id}H$i", Block {
+            x: x.plus(dx)
+            y: y.clone()
+            w: n(style.arm)
+            h: n(1.75)
+            ink: style.color
+            opacity: style.opacity.clone()
+        })
+        s.box("${id}V$i", Block {
+            x: x
+            y: y.plus(dy)
+            w: n(1.75)
+            h: n(style.arm)
+            ink: style.color
+            opacity: style.opacity.clone()
+        })
     }
 }
