@@ -63,7 +63,7 @@ The second argument is optional and defaults to the repository's assets director
 | [source](../src/source.blood) | Fit a moving window of a Media Pool original into an area on the canvas. Return the transform for attached marks |
 | [rule, underline, brackets, columns](../src/composition.blood) | Compose the drawing operations into larger pieces |
 
-The picture is 960 × 540 design units with the origin at top left. One design unit spans four UHD pixels. `Plate.x` and `Plate.y` project source coordinates through the same pan and zoom used by the photo. The `Projection` returned by `s.source` does the same for live frame dimensions and reading positions. Use these coordinates for emphasis instead of duplicating a second animation. The compositor stacks packaged images first, then the live still, then the marks in declaration order.
+The picture is 960 × 540 design units with the origin at top left. One design unit spans four UHD pixels. `Plate.x` and `Plate.y` project source coordinates through the same pan and zoom used by the photo. The `Projection` returned by `s.source` does the same for live frame dimensions and reading positions. Use these coordinates for emphasis instead of duplicating a second animation. The compositor stacks packaged images first, then the live still, then the marks in declaration order. Each packaged still is sampled at source frame zero. Rolling a cut earlier can take local Fusion time below zero, outside even a looping Loader's range. The fixed source time keeps the artwork visible through that edit.
 
 ### Before opening Resolve
 
@@ -75,6 +75,10 @@ The compiler uses Bloodshot to decode packaged pictures and check their stated d
 - **GPU.** A design-specific Fuse batches the drawing operations. The image loaders, masks and merges remain native. A new GPU design needs its corresponding Fuse installed once on each machine. Each new clip of that design reuses it. The bundled atlas covers printable ASCII and selected punctuation and symbols. The code limits a frame to 512 marks and 512 drawable glyphs, with up to 16 marks per 30 × 30 tile. Test dense compositions at their busiest frame.
 
 The kits use 25 fps. For a different integer timebase, compile a new design with e.g. `Scene { id: "Field50", fps: 50 }`. The rate is a build parameter, so use a matching timeline. The supplied Passage helper's landing check assumes 25p. Only the packaged 25p examples have been tested end to end.
+
+### Rebuilding the font
+
+The GPU examples include the atlas. To regenerate it on macOS, run `python3 tools/font.py` and rebuild the designs. The [generator](../tools/atlas.c) reads CoreText outlines, generates the RGB distance field and checks sample points against the outlines. With the bundled font it flags isolated subpixel discrepancies on 14 of 107 glyphs, including several digits. The atlas is a rendering approximation. Use the stock text path for font fidelity or unsupported scripts.
 
 ## How it works
 

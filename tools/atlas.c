@@ -308,15 +308,14 @@ int main(int argc, char **argv) {
     double cap_height = CTFontGetCapHeight(ctfont) / REF_SIZE;
     double x_height = CTFontGetXHeight(ctfont) / REF_SIZE;
 
-    /* Charset: ASCII 32..126 (95 glyphs) + typographic punctuation (13 glyphs) = 108 <= 128 */
+    /* Printable ASCII plus punctuation and symbols present in the font. */
     uint32_t cps[128];
     int n_cps = 0;
     for (uint32_t c = 32; c <= 126; c++) cps[n_cps++] = c;
     uint32_t extras[] = {
         0x2018, /* ‘ */ 0x2019, /* ’ */ 0x201C, /* “ */ 0x201D, /* ” */
         0x2013, /* – */ 0x2014, /* — */ 0x2022, /* • */ 0x00D7, /* × */
-        0x2026, /* … */ 0x00B0, /* ° */ 0x00A3, /* £ */ 0x20AC, /* € */
-        0x2192  /* → */
+        0x2026, /* … */ 0x00B0, /* ° */ 0x00A3, /* £ */ 0x20AC  /* € */
     };
     for (size_t i = 0; i < sizeof(extras)/sizeof(extras[0]); i++) cps[n_cps++] = extras[i];
 
@@ -330,7 +329,10 @@ int main(int argc, char **argv) {
     for (int i = 0; i < n_cps; i++) {
         UniChar uc = (UniChar)cps[i];
         CGGlyph g = 0;
-        CTFontGetGlyphsForCharacters(ctfont, &uc, &g, 1);
+        if (!CTFontGetGlyphsForCharacters(ctfont, &uc, &g, 1) || !g) {
+            fprintf(stderr, "Missing glyph U+%04X\n", uc);
+            return 1;
+        }
         cgglyphs[i] = g;
         CGRect bb = CTFontGetBoundingRectsForGlyphs(ctfont, kCTFontOrientationHorizontal, &g, NULL, 1);
         if (bb.size.width > 0 && bb.size.height > 0) {
@@ -344,7 +346,7 @@ int main(int argc, char **argv) {
     }
 
     /* Uniform scale: fit widest glyph inside (CELL_W - 2*CELL_PAD) texels */
-    double usable = CELL_W - 2.0 * CELL_PAD; /* 48 texels */
+    double usable = CELL_W - 2.0 * CELL_PAD; /* 100 texels */
     double texels_per_em = usable / fmax(max_dim, 1.0);
     double em_range = PX_RANGE / texels_per_em;
 
@@ -694,7 +696,7 @@ int main(int argc, char **argv) {
     fclose(jf);
     CFRelease(ctfont);
     free(atlas);
-    printf("Generated MTSDF atlas (%dx%d, %d glyphs, texelsPerEm=%.4f, capHeight=%.4f)\n",
+    printf("Generated MSDF atlas (%dx%d, %d glyphs, texelsPerEm=%.4f, capHeight=%.4f)\n",
            ATLAS_W, ATLAS_H, n_cps, texels_per_em, cap_height);
     return 0;
 }

@@ -102,7 +102,7 @@ def revise(clip, field, value):
     if isinstance(previous, str):
         if not isinstance(value, str) or not value or not value.isprintable():
             raise ValueError("Expected a single line of text")
-        if owner.Name == "Canvas" and any(c not in "–—‘’“”•…→€£°×" and not 32 <= ord(c) <= 126 for c in value):
+        if owner.Name == "Canvas" and any(c not in "–—‘’“”•…€£°×" and not 32 <= ord(c) <= 126 for c in value):
             raise ValueError("Text contains a character outside the title font atlas")
     elif type(value) not in (int, float) or not math.isfinite(value):
         raise ValueError("Expected a finite number")

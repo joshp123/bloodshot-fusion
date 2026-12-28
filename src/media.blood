@@ -93,7 +93,11 @@ pub fn Graph.composite(mut g: Graph, s: Scene, drawing: str, accelerated: bool) 
         let file = std.json.encode("Setting:/art/${p.file}")
         let format = if p.file.ends_with(".png") {"PNGFormat"} else {"JpegFormat"}
         let clip = "ID=\"Clip1\",Filename=$file,FormatID=\"$format\",StartFrame=-1,LengthSetManually=true,TrimIn=0,TrimOut=0,ExtendFirst=0,ExtendLast=100000,Loop=0,AspectMode=0,Depth=5,TimeCode=0,GlobalStart=0,GlobalEnd=100000"
-        g.add("Source$id",kind:"Loader",x:0,y:row,inputs:"Depth=Input{Value=5}",meta:"Clips={Clip{$clip}},")
+        g.add("Source$id",kind:"Loader",x:-180,y:row,inputs:"Depth=Input{Value=5}",meta:"Clips={Clip{$clip}},")
+        // A roll can make local time negative. Even a looping Loader
+        // has a Global In. Sample static art at zero on both sides of the cut.
+        g.add("Still$id",kind:"TimeStretcher",x:0,y:row,
+            inputs:"Input=${image("Source$id")},SourceTime=Input{Value=0}")
         g.publish("Image$id",tool:"Source$id",input:"Clip",label:id.clone(),page:"Media")
         let bounds = mask_bounds(p,owner)
         g.add("Mask$id",kind:"RectangleMask",x:180,y:row-54,
@@ -103,7 +107,7 @@ pub fn Graph.composite(mut g: Graph, s: Scene, drawing: str, accelerated: bool) 
         let centre = expr("Point(($x)/960,1-($y)/540)")
         let scale = expr("(${plate_expr(p.scale, owner)})*self.Background.OriginalWidth/960")
         g.add("View$id",kind:"Merge",x:180,y:row,
-            inputs:"Background=${image(lower)},Foreground=${image("Source$id")},Center=$centre,Size=$scale,FilterMethod=Input{Value=8},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$id\",Source=\"Mask\"}")
+            inputs:"Background=${image(lower)},Foreground=${image("Still$id")},Center=$centre,Size=$scale,FilterMethod=Input{Value=8},PerformDepthMerge=Input{Value=0},EffectMask=Input{SourceOp=\"Mask$id\",Source=\"Mask\"}")
         lower = "View$id"
     }
     if s.input is .Some(view) {
