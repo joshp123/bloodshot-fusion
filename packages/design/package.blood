@@ -1,0 +1,18 @@
+/// Layer 2: Show design system and cached C ABI host for Resolve/OpenFX.
+Package {
+    name: "design"
+    deps: [
+        Dep { name: "tweet", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "bloodshot", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+    caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "bf_tweet_open",
+            "bf_tweet_render",
+            "bf_tweet_close",
+            "bf_tweet_info",
+        ]
+    }
+}

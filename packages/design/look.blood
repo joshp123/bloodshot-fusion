@@ -1,0 +1,108 @@
+/// Layer 2: Show Look tokens and card chrome.
+/// All design coordinates are 1920x1080 logical points (4K scales 2x automatically).
+namespace design
+
+pub const FRAME_W: f32 = 1920.0
+pub const FRAME_H: f32 = 1080.0
+priv const FADE_PX: f32 = 34.0
+
+@derive(Copy, Eq)
+pub enum BackdropMode {
+    Clear
+    Color
+    Image
+}
+
+pub struct Look {
+    pub backdrop_mode: BackdropMode = .Clear
+    pub backdrop_image: str = ""
+    pub backdrop_color: ui.Color = ui.Color.srgb(44u8, 61u8, 207u8, 1.0)
+    pub card_paper: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub corners: f32 = 18.0
+    pub shadow_radius: f32 = 18.0
+    pub scroll_ms: u64 = 900
+    pub reading_wps: f64 = 4.5
+    pub max_reading_wps: f64 = 9.0
+    pub min_clip_s: f64 = 3.0
+    pub max_clip_s: f64 = 15.0
+}
+
+pub fn Look.paint_card(
+    look: Look,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    card: ui.Rect,
+    opacity: f32,
+    more_below: bool,
+    scroll_blur_px: f32,
+    content: (mut bloodshot.Stage, mut ui.View<bloodshot.PreviewMsg>) -> (),
+) {
+    // Subtle drop shadow behind the card when composited over camera or dots.
+    if look.shadow_radius > 0.0 {
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
+        let _ = bloodshot.draw_panel(mut v, "shadow-base", card, bloodshot.PanelSpec {
+            radius: look.corners
+            fill: look.card_paper
+        })
+        stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+            radius_px: look.shadow_radius
+            spread_px: 0.0
+            dx_px: 0.0
+            dy_px: 8.0
+            tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.24)
+        }))
+        stage.layer_end(v)
+    }
+
+    // Layer 2: Opaque rounded card paper (flat layer — Bloodshot layers do not nest).
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
+    let _ = bloodshot.draw_panel(mut v, "paper", card, bloodshot.PanelSpec {
+        radius: look.corners
+        fill: look.card_paper
+    })
+    stage.layer_end(v)
+
+    // Layer 3: Tweet content in one flat layer. When scrolling, DirectionalBlur runs first and
+    // RoundedBox mask runs second so BOTH text and blur tails clip cleanly inside the card corners.
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
+    stage.bleed_begin(v)
+    content(mut stage, mut v)
+    stage.bleed_end(v)
+    if scroll_blur_px.abs() >= 0.5 {
+        stage.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(
+            bloodshot.gpu.DirectionalBlur.from_velocity(0.0, scroll_blur_px, 1.0)
+        ))
+    }
+    stage.layer_effect(look.rounded_mask(stage, card))
+    stage.layer_end(v)
+
+    // Soft bottom fade cue when content continues below the card window.
+    if more_below {
+        let clear = ui.Color { a: 0.0, ..look.card_paper }
+        let y = card.y + card.h - FADE_PX
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
+        stage.fill_quad_gradient(
+            [
+                ui.canvas.Pt.new(card.x, y),
+                ui.canvas.Pt.new(card.x + card.w, y),
+                ui.canvas.Pt.new(card.x + card.w, y + FADE_PX),
+                ui.canvas.Pt.new(card.x, y + FADE_PX),
+            ],
+            [clear, clear, look.card_paper, look.card_paper],
+        )
+        stage.layer_effect(look.rounded_mask(stage, card))
+        stage.layer_end(v)
+    }
+}
+
+priv fn Look.rounded_mask(look: Look, stage: bloodshot.Stage, card: ui.Rect) -> bloodshot.gpu.LayerEffect {
+    let px = stage.output.scale.factor().to_f32()
+    bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+        shape: .RoundedBox
+        corner_radius_px: look.corners * px
+        center_x_px: (card.x + card.w * 0.5) * px
+        center_y_px: (card.y + card.h * 0.5) * px
+        half_width_px: card.w * 0.5 * px
+        half_height_px: card.h * 0.5 * px
+    })
+}

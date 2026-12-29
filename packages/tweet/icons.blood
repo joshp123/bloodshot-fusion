@@ -1,0 +1,39 @@
+/// X's own vector icons as served by x.com.
+namespace tweet
+
+pub const BADGE: u64 = 0
+pub const REPLY: u64 = 1
+pub const REPOST: u64 = 2
+pub const LIKE: u64 = 3
+pub const BOOKMARK: u64 = 4
+pub const SHARE: u64 = 5
+
+pub const X_BLUE: ui.Color = ui.Color.srgb(29u8, 155u8, 240u8, 1.0)
+
+pub struct Icons {
+    pub shapes: Vec<bloodshot.SvgDocument>
+}
+
+pub fn Icons.load(folder: str) -> Icons needs { std.sys.Fs } fails { bloodshot.Error } {
+    let icons = Icons { shapes: [] }
+    for name in ["badge", "reply", "repost", "like", "bookmark", "share"] {
+        let drawing = try { std.sys.Fs.read_text("$folder/$name.svg")? } catch {
+            _ => fail bloodshot.err(.Io, "missing icon SVG at $folder/$name.svg")
+        }
+        icons.shapes.push(bloodshot.parse_svg(drawing)?)
+    }
+    icons
+}
+
+pub fn Icons.draw(
+    icons: Icons,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    icon: u64,
+    rect: ui.Rect,
+    ink: ui.Color,
+) {
+    bloodshot.draw_svg(mut v, mut stage, icons.shapes[icon], bloodshot.SvgStyle { rect, tint: .Some(ink) }) catch {
+        _ => stage.record_dropped(1)
+    }
+}

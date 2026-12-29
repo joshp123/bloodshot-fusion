@@ -1,0 +1,17 @@
+/// Layer 1: Raw X post primitive in native Bloodshot. Transparent by default, zero show chrome.
+Package {
+    name: "tweet"
+    deps: [
+        Dep { name: "bloodshot", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+    caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
+    ffi: .Some { value: Ffi {
+        symbols: ["bf_tweet_ensure_mip"]
+        macos: Link {
+            c_sources: ["mip_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-O2"]
+            frameworks: ["Accelerate", "CoreGraphics", "ImageIO", "Foundation", "UniformTypeIdentifiers"]
+        }
+    } }
+}

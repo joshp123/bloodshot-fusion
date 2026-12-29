@@ -1,0 +1,27 @@
+/// Bloodshot Fusion: native Bloodshot graphics compiled into live, editable DaVinci Resolve / Fusion templates.
+/// `bloodshot/` is managed declaratively by Nix (`devenv.nix`) and never edited in-tree.
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "bloodshot/pkg/abi",
+        "bloodshot/pkg/gpu",
+        "bloodshot/pkg/ui/authority",
+        "bloodshot/pkg/ui/doc",
+        "bloodshot/pkg/ui/handoff",
+        "bloodshot/pkg/ui/render_plan",
+        "bloodshot/pkg/ui/tokens",
+        "bloodshot/pkg/ui",
+        "bloodshot/pkg/audio",
+        "bloodshot/pkg/audio/sfx",
+        "bloodshot/pkg/color",
+        "bloodshot/pkg/timeline",
+        "bloodshot/pkg/noise",
+        "bloodshot/pkg/materials",
+        "bloodshot/pkg/math",
+        "bloodshot/pkg/motion",
+        "bloodshot/src",
+        "packages/tweet",
+        "packages/design",
+        "packages/resolve_cli",
+    ]
+}

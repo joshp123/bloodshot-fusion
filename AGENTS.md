@@ -1,10 +1,16 @@
-# AGENTS.md — bloodshot-fusion
+# Agent Instructions
 
-`bloodshot-fusion` is a **public, pure-Blood (0.0.25)** compiler, GPU Fuse generator, and URL-first Tweet intake engine for DaVinci Resolve Fusion.
+## Upstream Blood and Bloodshot cadence (IMPORTANT)
 
-## Hard Boundaries
+`anomalyco/blood` and `anomalyco/bloodshot` are moving extremely fast (multiple commits per hour, frequent toolchain bumps).
+- **Check upstream daily (or hourly during active work)** via `gh api repos/anomalyco/blood/releases/latest` and `gh api repos/anomalyco/bloodshot/commits?per_page=5` (plus active PRs/branches like `chore/bump-blood-*`).
+- Pin exact revisions in `devenv.yaml` (no fork needed): bump `blood-src`, `bloodshot-src`, and the `blood` release URL + SHA-256 in `devenv.nix`, then re-run `devenv shell -- blood build` and tests.
+- Never edit files inside `bloodshot/` directly (`devenv` owns that directory via `rsync`). If a temporary upstream patch is ever needed, apply it declaratively inside `devenv.nix`.
 
-1. **Zero Python.** All scene compilation, DAG expression inlining, `.drfx` ZIP packaging, MTSDF font validation, Chrome CDP tweet capture/reflow, shift-left preflight, pixel verification, and MCP serving live in compiled Blood (`toolchain: "0.0.25"`). Never add Python helpers, scripts, or test harnesses.
-2. **Public repository hygiene.** Never commit real podcast footage, private tweets/captures, personal paths, external volume names, T3 thread links, or private show tokens. All tests and fixtures in git must be synthetic or openly licensed assets.
-3. **One scene IR, honest baselines.** Every design compiles to both DAG-inlined stock Fusion nodes and (when eligible) a DoD-enabled GPU Fuse from one Blood scene. Never benchmark against unoptimised stock expressions or claim speedups without paired, apples-to-apples Resolve measurements.
-4. **DaVinci Resolve owns editorial state.** Once placed on a timeline, clips keep real thumbnails, editable Inspector controls, manual trims, rolls and keyframes. Never require compiler regeneration for ordinary editorial tweaks.
+## Architecture boundaries
+
+- **Layer 1 (`packages/tweet`):** Pure raw X post primitive in real Bloodshot (Chirp via CoreText, SVG icons, linear-light Lanczos5 mipmaps, live reflow). Transparent by default. Zero show colours, margins, or episode timestamps.
+- **Layer 2 (`packages/design`):** Show design system (`Look`, `TweetCard`, shared tokens, 16-bit linear compositing, velocity-driven directional blur). Compiles reusable parameterized Resolve templates with zero episode timestamps.
+- **Host / OpenFX (`ofx/` + `packages/design/plugin.blood`):** Thin OpenFX Metal plugin hosting the compiled Bloodshot shared library (`--emit cdylib`), wrapped in a native Fusion Generator (`GroupOperator` with 0 inputs, 1 output) plus stationary-card Fusion Transition (`BF Scroll Reveal`) so both humans (Inspector + Fusion page + Speed Editor) and agents (`GetInput`/`SetInput`/`BezierSpline`) edit the exact same published controls with zero Media Pool placeholders.
+- **Placement (`packages/resolve_cli`):** Compiled Blood CLI (`bf`) talking directly to ResolveMCP (`templates`, `sync`, `inspect`, `patch`, `list`, `render-tests`). Resolve owns the timeline once placed; `sync` reconciles by stable Blood ID with a 3-way diff stored on the Fusion node (`Comments`) so manual trims, rolls, markers, and Inspector edits are preserved.
+- **Zero Python files or tooling in this repo.** Keep all private episode data, personal screenshots, and show assets outside this public repository.

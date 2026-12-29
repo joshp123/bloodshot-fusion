@@ -1,5 +1,12 @@
 .build/
 build/
+target/
 .blood/
+.devenv/
+bloodshot/
 *.db
+*.o
+*.dylib
+*.ofx
+*.ofx.bundle/
 .DS_Store

@@ -1,0 +1,400 @@
+/// Native DaVinci Resolve 21.2+ Fusion Generator placement & idempotent 3-way-diff sync in Blood.
+///
+/// Ownership boundary:
+/// - Bloodshot (`packages/tweet` + `packages/design`) authors the reusable `BF Tweet` template.
+/// - `ClipSpec` + `sync_clip` place the clip on first run and reconcile ONLY Blood-side changes
+///   on subsequent runs using a 3-way diff (`last_synced` vs `live Resolve` vs `new Blood`) stored
+///   directly on the Fusion node (`Comments`), so Speed Editor trims, rolls, markers, and manual
+///   Inspector tweaks are never clobbered.
+namespace resolve_cli
+
+pub struct ScrollCue {
+    pub start_frame: i64
+    pub end_frame: i64
+    pub from: f32 = 0.0
+    pub to: f32 = 1.0
+}
+
+pub struct ClipSpec {
+    pub id: str
+    pub name: str
+    pub card: design.TweetCard
+    pub track: u32 = 2u32
+    pub at_frame: i64 = 0
+    pub after_id: str = ""
+    pub duration_frames: i64 = 170
+    pub transition: str = ""
+    pub transition_frames: i64 = 18
+    pub scroll_cue: Option<ScrollCue> = .None
+}
+
+priv fn backdrop_int(m: design.BackdropMode) -> i32 {
+    match m {
+        .Clear => 0i32
+        .Color => 1i32
+        .Image => 2i32
+    }
+}
+
+priv fn bool_int(b: bool) -> i32 {
+    if b { 1i32 } else { 0i32 }
+}
+
+/// Idempotently place or 3-way-diff reconcile a native `BF Tweet` Fusion Generator in Resolve.
+/// Uses Resolve 21.2+'s `InsertFusionGeneratorIntoTimeline` + `SetPosition` + `SetEnd` so zero
+/// dummy Media Pool stills are created and clips can trim, roll, and extend without limit.
+pub fn sync_clip(
+    spec: ClipSpec,
+    posts_dir: str,
+    fonts_dir: str,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
+    let has_cue = match spec.scroll_cue { .Some(_) => true, .None => false }
+    let (cue_s0, cue_s1, cue_from, cue_to): (i64, i64, f32, f32) = match spec.scroll_cue {
+        .Some(c) => (c.start_frame, c.end_frame, c.from, c.to)
+        .None => (-1, -1, 0.0, 0.0)
+    }
+    let desired_json = join_lines([
+        "{",
+        "\"InputTweetURL\":${std.json.encode(spec.card.url)},",
+        "\"InputPostsDir\":${std.json.encode(posts_dir)},",
+        "\"InputFontsDir\":${std.json.encode(fonts_dir)},",
+        "\"InputBoxWidth\":${spec.card.box_width},",
+        "\"InputTextSize\":${spec.card.text_size},",
+        "\"InputMaxHeight\":${spec.card.max_height},",
+        "\"InputPosX\":${spec.card.pos_x},",
+        "\"InputPosY\":${spec.card.pos_y},",
+        "\"InputCorners\":${spec.card.corners},",
+        "\"InputIncludeQuote\":${bool_int(spec.card.include_quoted_tweet)},",
+        "\"InputIncludePicture\":${bool_int(spec.card.include_picture)},",
+        "\"InputIncludeNote\":${bool_int(spec.card.include_community_note)},",
+        "\"InputShowViews\":${bool_int(spec.card.show_view_metrics)},",
+        "\"InputBackdrop\":${backdrop_int(spec.card.backdrop_mode)},",
+        "\"InputBackdropImage\":${std.json.encode(spec.card.backdrop_image)},",
+        "\"InputColorSpace\":0,",
+        "\"InputCompositeOver\":0",
+        "}",
+    ])
+
+    let force_py = if force { "True" } else { "False" }
+    let has_cue_py = if has_cue { "True" } else { "False" }
+
+    let script = """
+import json
+tl = project.GetCurrentTimeline()
+assert tl, "No active timeline"
+start0 = tl.GetStartFrame()
+fps = float(tl.GetSetting("timelineFrameRate") or 25)
+stable_id = ${std.json.encode(spec.id)}
+after_id = ${std.json.encode(spec.after_id)}
+desired = json.loads(${std.json.encode(desired_json)})
+force = $force_py
+
+def find_by_stable_id(target_id):
+    vtracks = tl.GetTrackCount("video")
+    for ti in range(1, vtracks + 1):
+        for item in (tl.GetItemListInTrack("video", ti) or []):
+            if item.GetFusionCompCount() < 1:
+                continue
+            comp = item.GetFusionCompByIndex(1)
+            if not comp:
+                continue
+            node = next((t for t in comp.GetToolList(False).values() if t.Name.startswith("BFTweet")), None)
+            if not node:
+                continue
+            raw = node.GetInput("Comments") or ""
+            if isinstance(raw, str) and raw.startswith("BF_SYNC:"):
+                try:
+                    meta = json.loads(raw[len("BF_SYNC:"):])
+                    if meta.get("id") == target_id:
+                        return item, comp, node, meta
+                except Exception:
+                    pass
+    return None, None, None, None
+
+def same_val(a, b):
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) < 1e-4
+    return str(a) == str(b)
+
+existing, comp, node, meta = find_by_stable_id(stable_id)
+if existing is not None:
+    # 3-way diff: preserve Resolve trims, rolls, markers, and any manual Inspector edits.
+    last = meta.get("last", {})
+    updated = []
+    preserved = []
+    conflicts = []
+    new_last = dict(last)
+    comp.Lock()
+    try:
+        for k, want in desired.items():
+            prev = last.get(k)
+            live = node.GetInput(k)
+            if prev is not None and same_val(want, prev):
+                if not same_val(live, prev):
+                    preserved.append(k)
+                continue
+            if prev is None or same_val(live, prev) or force:
+                node.SetInput(k, want)
+                new_last[k] = want
+                updated.append(k)
+            else:
+                conflicts.append({"key": k, "last": prev, "live": live, "want": want})
+        node.SetInput("Comments", "BF_SYNC:" + json.dumps({"id": stable_id, "last": new_last}))
+    finally:
+        comp.Unlock()
+    result = {
+        "action": "synced",
+        "id": stable_id,
+        "uniqueId": existing.GetUniqueId(),
+        "start": existing.GetStart(),
+        "end": existing.GetEnd(),
+        "duration": existing.GetDuration(),
+        "updated": updated,
+        "preservedManual": preserved,
+        "conflicts": conflicts,
+    }
+else:
+    target_track = int(${spec.track})
+    while tl.GetTrackCount("video") < target_track:
+        tl.AddTrack("video")
+    rec_frame = start0 + int(${spec.at_frame})
+    if after_id:
+        prev_item, _, _, _ = find_by_stable_id(after_id)
+        assert prev_item is not None, f"after_id '{after_id}' not found on timeline"
+        rec_frame = int(prev_item.GetEnd())
+
+    # Park playhead past timeline end so InsertFusionGeneratorIntoTimeline never overwrites V1.
+    safe_f = int(tl.GetEndFrame()) + 100
+    ifps = max(1, int(round(fps)))
+    ff = safe_f % ifps; ss = (safe_f // ifps) % 60; mm = (safe_f // (ifps * 60)) % 60; hh = safe_f // (ifps * 3600)
+    tl.SetCurrentTimecode(f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}")
+
+    item = tl.InsertFusionGeneratorIntoTimeline("BF Tweet")
+    assert item, "InsertFusionGeneratorIntoTimeline('BF Tweet') failed"
+    assert item.SetPosition({"trackIndex": target_track, "startFrame": rec_frame}), "SetPosition failed"
+    assert item.SetEnd(rec_frame + int(${spec.duration_frames})), "SetEnd failed"
+    item.SetName(${std.json.encode(spec.name)})
+
+    comp = item.GetFusionCompByIndex(1)
+    assert comp, "No Fusion comp on BF Tweet generator"
+    comp.Lock()
+    try:
+        node = next((t for t in comp.GetToolList(False).values() if t.Name.startswith("BFTweet")), None)
+        assert node, "BFTweet tool not found inside generator"
+        for k, v in desired.items():
+            node.SetInput(k, v)
+        if $has_cue_py:
+            s0 = int($cue_s0)
+            s1 = int($cue_s1)
+            dur = int(${spec.duration_frames})
+            span = max(1, s1 - s0)
+            comp.CurrentTime = 0
+            sp = comp.BezierSpline()
+            node.InputScroll = sp
+            sp.SetKeyFrames({
+                0: {1: float($cue_from)},
+                s0: {1: float($cue_from), "RH": {span * 0.42: 0.0}},
+                s1: {1: float($cue_to), "LH": {-span * 0.42: 0.0}},
+                max(s1, dur - 1): {1: float($cue_to)},
+            })
+        else:
+            node.SetInput("InputScroll", float(${spec.card.scroll}))
+        node.SetInput("Comments", "BF_SYNC:" + json.dumps({"id": stable_id, "last": desired}))
+    finally:
+        comp.Unlock()
+
+    tr_name = ${std.json.encode(spec.transition)}
+    tr_ok = False
+    if tr_name:
+        tr = item.AddTransition({
+            "type": tr_name,
+            "category": "fusion",
+            "position": "start",
+            "alignment": "center",
+            "duration": int(${spec.transition_frames}),
+        })
+        tr_ok = tr is not None
+
+    result = {
+        "action": "placed",
+        "id": stable_id,
+        "uniqueId": item.GetUniqueId(),
+        "name": item.GetName(),
+        "start": item.GetStart(),
+        "end": item.GetEnd(),
+        "duration": item.GetDuration(),
+        "transitionAdded": tr_ok,
+    }
+"""
+    run_resolve_script(script, false, 30u32)?
+}
+
+/// Setup a clean 4K 25fps DaVinci Wide Gamut proof project with continuous V1 backdrop,
+/// sync all 3 native Fusion Generator tweet clips using `sync_clip` (real Blood library!),
+/// verify idempotent re-sync preserves a manual Inspector edit, verify Speed-Editor roll,
+/// and deliver the finished 4K UHD H.264 proof MP4.
+pub fn run_resolve_taxes_proof(posts_dir: str, fonts_dir: str, deliver_dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
+    say("1/5 Creating clean 4K 25fps DaVinci Wide Gamut timeline + continuous V1 blue dots...")
+    let setup_script = """
+pm = resolve.GetProjectManager()
+pm.DeleteProject("BF_Gate2_Proof")
+proj = pm.CreateProject("BF_Gate2_Proof")
+assert proj, "CreateProject failed"
+proj.SetSettings({
+    "timelineResolutionWidth": "3840",
+    "timelineResolutionHeight": "2160",
+    "timelineFrameRate": "25",
+    "colorScienceMode": "davinciYRGBColorManagedv2",
+    "rcmPresetMode": "Custom",
+    "colorSpaceTimeline": "DaVinci WG/Intermediate",
+    "colorSpaceOutput": "Rec.709-A",
+})
+mp = proj.GetMediaPool()
+tl = mp.CreateEmptyTimeline("Taxes_Exchange_4K")
+assert tl, "CreateEmptyTimeline failed"
+tl.AddTrack("video")
+start0 = tl.GetStartFrame()
+dots = mp.ImportMedia([${std.json.encode("$posts_dir/dots.png")}])
+assert dots and len(dots) > 0, "Failed to import dots.png"
+placed = mp.AppendToTimeline([{"mediaPoolItem": dots[0], "startFrame": 0, "endFrame": 124, "trackIndex": 1, "recordFrame": start0, "mediaType": 1}])
+bg = placed[0]
+bg.SetEnd(start0 + 450)
+result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd(), bg.GetDuration()]}
+"""
+    say(run_resolve_script(setup_script, false, 30u32)?)
+
+    say("2/5 Syncing 3 native BF Tweet Fusion Generators via Blood sync_clip()...")
+    let dwarkesh = ClipSpec {
+        id: "taxes.dwarkesh"
+        name: "Dwarkesh Original"
+        card: design.TweetCard {
+            url: "2130365455772856729"
+            box_width: 1360.0
+            text_size: 40.0
+            max_height: 846.0
+            pos_y: -90.0
+            corners: 18.0
+            backdrop_mode: .Clear
+        }
+        track: 2u32
+        at_frame: 0
+        duration_frames: 170
+        scroll_cue: .Some(ScrollCue { start_frame: 32, end_frame: 138, from: 0.0, to: 1.0 })
+    }
+    say(sync_clip(dwarkesh, posts_dir, fonts_dir, false)?)
+
+    let reply = ClipSpec {
+        id: "exchange.reply"
+        name: "Reply Quoting Original"
+        card: design.TweetCard {
+            url: "2130384083934937099"
+            box_width: 1360.0
+            text_size: 40.0
+            max_height: 846.0
+            pos_y: -90.0
+            corners: 18.0
+            backdrop_mode: .Clear
+        }
+        track: 2u32
+        after_id: "taxes.dwarkesh"
+        duration_frames: 170
+        transition: "BF Scroll Reveal"
+        transition_frames: 20
+        scroll_cue: .Some(ScrollCue { start_frame: 42, end_frame: 136, from: 0.0, to: 1.0 })
+    }
+    say(sync_clip(reply.clone(), posts_dir, fonts_dir, false)?)
+
+    let deezel = ClipSpec {
+        id: "exchange.photo"
+        name: "Photo Tweet"
+        card: design.TweetCard {
+            url: "2134743675624464579"
+            box_width: 1020.0
+            text_size: 34.0
+            max_height: 846.0
+            pos_y: -90.0
+            corners: 18.0
+            backdrop_mode: .Clear
+        }
+        track: 2u32
+        after_id: "exchange.reply"
+        duration_frames: 110
+    }
+    say(sync_clip(deezel, posts_dir, fonts_dir, false)?)
+
+    say("3/5 Proving idempotent 3-way-diff re-sync preserves manual Inspector toggle while updating Blood text_size...")
+    let manual_tweak = """
+tl = project.GetCurrentTimeline()
+v2 = tl.GetItemListInTrack("video", 2)
+c2 = next(c for c in v2 if c.GetName() == "Reply Quoting Original")
+comp = c2.GetFusionCompByIndex(1)
+node = next(t for t in comp.GetToolList(False).values() if t.Name.startswith("BFTweet"))
+comp.Lock()
+node.SetInput("InputShowViews", 0)
+comp.Unlock()
+result = {"manualShowViews": node.GetInput("InputShowViews")}
+"""
+    say(run_resolve_script(manual_tweak, false, 20u32)?)
+    let reply_base = reply.clone()
+    let reply_updated = ClipSpec {
+        card: design.TweetCard { text_size: 42.0, ..reply.card }
+        ..reply
+    }
+    say(sync_clip(reply_updated, posts_dir, fonts_dir, false)?)
+    // Restore views=1 and text_size=40 for the clean proof render
+    say(sync_clip(reply_base, posts_dir, fonts_dir, true)?)
+
+    say("4/5 Delivering 18.0s 4K UHD H.264 MP4 inside DaVinci Resolve...")
+    let deliver_script = """
+import time
+pm = resolve.GetProjectManager()
+proj = pm.GetCurrentProject()
+tl = proj.GetCurrentTimeline()
+mp = proj.GetMediaPool()
+start0 = tl.GetStartFrame()
+v2 = tl.GetItemListInTrack("video", 2)
+c1 = next(c for c in v2 if c.GetName() == "Dwarkesh Original")
+c2 = next(c for c in v2 if c.GetName() == "Reply Quoting Original")
+thumb_ok = c1.ExportThumbnails([0, 85], {"outputPath": ${std.json.encode("$deliver_dir/gen_thumbs.jpg")}})
+
+proj.SetCurrentRenderFormatAndCodec("mp4", "H264")
+proj.SetRenderSettings({
+    "TargetDir": ${std.json.encode(deliver_dir)},
+    "CustomName": "bf_resolve_4k_proof",
+    "FormatWidth": 3840,
+    "FormatHeight": 2160,
+    "FrameRate": "25",
+    "VideoQuality": 0,
+    "MarkIn": start0,
+    "MarkOut": start0 + 449,
+})
+t0 = time.time()
+job_id = proj.AddRenderJob()
+assert job_id, "AddRenderJob failed"
+proj.StartRendering([job_id])
+while proj.IsRenderingInProgress():
+    time.sleep(0.5)
+render_s = round(time.time() - t0, 2)
+status = proj.GetRenderJobStatus(job_id)
+
+# Verify Speed-Editor roll between Clip 1 and Clip 2 works cleanly with zero black gap
+r1 = c1.SetEnd(start0 + 185)
+r2 = c2.SetStart(start0 + 185)
+post_roll = [[c.GetName(), c.GetStart(), c.GetEnd(), c.GetDuration()] for c in tl.GetItemListInTrack("video", 2)]
+media_pool = [c.GetName() for c in mp.GetRootFolder().GetClipList()]
+
+pm.DeleteProject("BF_Gate2_Proof")
+result = {
+    "render_seconds": render_s,
+    "render_status": status,
+    "thumb_ok": bool(thumb_ok),
+    "roll_ok": [r1, r2],
+    "post_roll_v2": post_roll,
+    "media_pool_clips": media_pool,
+}
+"""
+    say(run_resolve_script(deliver_script, false, 120u32)?)
+    say("5/5 Done.")
+}

@@ -1,0 +1,183 @@
+/// Clip-local TweetCard template: orthogonal physical controls with zero episode timestamps.
+namespace design
+
+/// All parameters exposed to Resolve's Inspector and Bloodshot `FilmParams`.
+pub struct TweetCard {
+    pub url: str = ""
+    /// Width of the card box in 1080p logical px. Narrowing/widening reflows text live.
+    pub box_width: f32 = 1360.0
+    /// Body text size in 1080p logical px (X body = 17 CSS px). Scales entire tweet proportionally.
+    pub text_size: f32 = 40.0
+    /// Maximum vertical window height in 1080p logical px before scrolling.
+    pub max_height: f32 = 846.0
+    /// Horizontal offset from frame centre in 1080p logical px.
+    pub pos_x: f32 = 0.0
+    /// Vertical offset from frame centre in 1080p logical px (-90 sits neatly above captions).
+    pub pos_y: f32 = -90.0
+    /// Physical corner radius in 1080p logical px.
+    pub corners: f32 = 18.0
+    /// Transparent by default (`Clear`); show can override with `Color` or `Image`.
+    pub backdrop_mode: BackdropMode = .Clear
+    pub backdrop_image: str = ""
+    pub include_quoted_tweet: bool = true
+    pub include_picture: bool = true
+    pub include_community_note: bool = true
+    pub show_view_metrics: bool = true
+    /// Normalized scroll position 0.0 (top) .. 1.0 (bottom), directly keyframeable in Resolve.
+    pub scroll: f32 = 0.0
+    /// Instantaneous normalized scroll velocity (delta scroll per frame) for 180-degree motion blur.
+    pub scroll_vel: f32 = 0.0
+}
+
+/// Laid-out card ready to paint at any scroll fraction.
+pub struct ReadyCard {
+    pub laid: tweet.Tweet
+    pub paper: ui.Rect
+    pub scale: f32
+    pub scroll_range_css: f32
+    pub backdrop_slot: u32
+    pub look: Look
+}
+
+pub struct Assets {
+    pub posts_dir: str
+    pub fonts_dir: str
+    pub icons: tweet.Icons
+    pub shelf: tweet.PictureShelf
+}
+
+pub fn Assets.load(posts_dir: str, fonts_dir: str) -> Assets needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    for font in chirp_fonts(fonts_dir) {
+        if !bloodshot.register_font_file(font.spec, font.slot) {
+            fail bloodshot.err(.Io, "cannot register font ${font.spec}")
+        }
+    }
+    Assets {
+        posts_dir: posts_dir.clone()
+        fonts_dir: fonts_dir.clone()
+        icons: tweet.Icons.load("$posts_dir/icons")?
+        shelf: tweet.PictureShelf { images: [] }
+    }
+}
+
+pub fn chirp_fonts(fonts_dir: str) -> Vec<bloodshot.FontSpec> {
+    [
+        bloodshot.FontSpec { slot: tweet.CHIRP, spec: "$fonts_dir/Chirp-Regular.woff2" }
+        bloodshot.FontSpec { slot: tweet.CHIRP_BOLD, spec: "$fonts_dir/Chirp-Bold.woff2" }
+    ]
+}
+
+/// Lay out a post inside `(box_width, text_size, max_height, pos_x, pos_y)`.
+/// `text_size` scales the entire tweet proportionally (X desktop column = 594 CSS px).
+/// The card grows with `text_size` until it reaches `box_width`, at which point lines reflow inside `box_width`.
+pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.PictureShelf) -> ReadyCard
+    needs { bloodshot.TextHost, tweet.MipHost } {
+    let scale = std.num.max<f32>(0.5, card.text_size / tweet.X_BODY_PX)
+    let max_col_css = std.num.max<f32>(240.0, card.box_width / scale)
+
+    // Natural column width: X desktop 594 CSS px (or narrower for very short single posts),
+    // clamped by `box_width / scale` so widening/narrowing `box_width` or zooming `text_size` past `box_width` reflows live.
+    let col_css = if post.quoted.is_empty() && post.pictures.is_empty() && post.community_note.is_empty() {
+        let longest: f32 = 0.0
+        for paragraph in post.text.split("\n") {
+            longest = std.num.max<f32>(longest, bloodshot.exact_advance(paragraph, tweet.X_BODY_PX, tweet.CHIRP))
+        }
+        let natural = longest + 2.0 * tweet.PAD + 4.0
+        let floor_w = std.num.min<f32>(360.0, max_col_css)
+        let cap_w = std.num.min<f32>(594.0, max_col_css)
+        std.num.clamp<f32>(natural, floor_w, cap_w)
+    } else {
+        std.num.min<f32>(594.0, max_col_css)
+    }
+
+    let inc = tweet.Include {
+        quoted_tweet: card.include_quoted_tweet
+        picture: card.include_picture
+        community_note: card.include_community_note
+        view_metrics: card.show_view_metrics
+    }
+    let laid = tweet.lay_out(post, col_css, inc, mut shelf)
+
+    let card_w = laid.width * scale
+    let full_h = laid.height * scale
+    let card_h = std.num.min<f32>(full_h, std.num.max<f32>(160.0, card.max_height))
+    let cx = FRAME_W * 0.5 + card.pos_x
+    let cy = FRAME_H * 0.5 + card.pos_y
+    let paper = ui.Rect.new(cx - card_w * 0.5, cy - card_h * 0.5, card_w, card_h)
+    let scroll_range_css = std.num.max<f32>(0.0, laid.height - card_h / scale)
+
+    let backdrop_slot = if card.backdrop_mode == .Image && !card.backdrop_image.is_empty() {
+        shelf.slot(card.backdrop_image)
+    } else {
+        0u32
+    }
+
+    let look = Look {
+        backdrop_mode: card.backdrop_mode
+        backdrop_image: card.backdrop_image.clone()
+        corners: card.corners
+    }
+
+    ReadyCard { laid: move laid, paper, scale, scroll_range_css, backdrop_slot, look }
+}
+
+pub fn ReadyCard.draw(
+    rc: ReadyCard,
+    icons: tweet.Icons,
+    scroll_frac: f32,
+    scroll_vel: f32,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    if rc.backdrop_slot > 0u32 {
+        stage.image(rc.backdrop_slot, stage.canvas, 1.0)
+    }
+    let clamped = std.num.clamp<f32>(scroll_frac, 0.0, 1.0)
+    let scroll_css = rc.scroll_range_css * clamped
+    let more_below = scroll_css + rc.paper.h / rc.scale < rc.laid.height - 3.0
+    let px_scale = stage.output.scale.factor().to_f32()
+    // Tasteful 90-degree editorial shutter on UI text scrolls, capped at 26 px so fast whip
+    // scrolls glide smoothly at 25 fps without smearing into unreadable vertical bars.
+    let raw_blur = -scroll_vel * rc.scroll_range_css * rc.scale * px_scale * 0.28
+    let blur_px = std.num.clamp<f32>(raw_blur, -26.0, 26.0)
+    rc.look.paint_card(mut stage, mut v, rc.paper, 1.0, more_below, blur_px) { mut stage, mut v =>
+        rc.laid.draw(mut stage, mut v, icons, "tweet", rc.paper, scroll_css, rc.scale)
+    }
+}
+
+/// Parse standard key=value control lines via Bloodshot `FilmParams`.
+pub fn parse_controls(mut p: bloodshot.FilmParams) -> TweetCard fails { bloodshot.Error } {
+    let url = p.text(bloodshot.TextParam { name: "url", initial: "", max_bytes: 256, help: "Tweet URL or ID" })?
+    let box_width = p.float(bloodshot.FloatParam { name: "box_width", domain: .Look, initial: 1360.0, min: 360.0, max: 1900.0, unit: "px" })?
+    let text_size = p.float(bloodshot.FloatParam { name: "text_size", domain: .Look, initial: 40.0, min: 18.0, max: 80.0, unit: "px" })?
+    let max_height = p.float(bloodshot.FloatParam { name: "max_height", domain: .Look, initial: 846.0, min: 180.0, max: 1060.0, unit: "px" })?
+    let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: 0.0, min: -960.0, max: 960.0, unit: "px" })?
+    let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: -90.0, min: -540.0, max: 540.0, unit: "px" })?
+    let corners = p.float(bloodshot.FloatParam { name: "corners", domain: .Look, initial: 18.0, min: 0.0, max: 48.0, unit: "px" })?
+    let backdrop = p.choice(bloodshot.ChoiceParam { name: "backdrop", domain: .Look, initial: "clear", choices: ["clear", "color", "image"] })?
+    let backdrop_image = p.text(bloodshot.TextParam { name: "backdrop_image", initial: "", max_bytes: 512 })?
+    let quote = p.boolean(bloodshot.BoolParam { name: "include_quoted_tweet", initial: true })?
+    let picture = p.boolean(bloodshot.BoolParam { name: "include_picture", initial: true })?
+    let note = p.boolean(bloodshot.BoolParam { name: "include_community_note", initial: true })?
+    let views = p.boolean(bloodshot.BoolParam { name: "show_view_metrics", initial: true })?
+    let scroll = p.float(bloodshot.FloatParam { name: "scroll", domain: .Edit, initial: 0.0, min: 0.0, max: 1.0 })?
+    let scroll_vel = p.float(bloodshot.FloatParam { name: "scroll_vel", domain: .Edit, initial: 0.0, min: -10.0, max: 10.0 })?
+
+    TweetCard {
+        url
+        box_width: box_width.to_f32()
+        text_size: text_size.to_f32()
+        max_height: max_height.to_f32()
+        pos_x: pos_x.to_f32()
+        pos_y: pos_y.to_f32()
+        corners: corners.to_f32()
+        backdrop_mode: if backdrop == "image" { .Image } else if backdrop == "color" { .Color } else { .Clear }
+        backdrop_image
+        include_quoted_tweet: quote
+        include_picture: picture
+        include_community_note: note
+        show_view_metrics: views
+        scroll: scroll.to_f32()
+        scroll_vel: scroll_vel.to_f32()
+    }
+}

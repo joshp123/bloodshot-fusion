@@ -1,0 +1,9 @@
+inputs:
+  nixpkgs:
+    url: github:cachix/devenv-nixpkgs/rolling
+  blood-src:
+    url: github:anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d
+    flake: false
+  bloodshot-src:
+    url: github:anomalyco/bloodshot/a0a2e59a86939c5419240e547ab7d8d2cfb45492
+    flake: false

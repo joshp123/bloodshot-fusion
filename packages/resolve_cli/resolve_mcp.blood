@@ -1,0 +1,59 @@
+/// Direct JSON-RPC client from compiled Blood to DaVinci Resolve's built-in ResolveMCP binary.
+/// Supports both local Resolve and remote macOS Resolve over SSH (`BF_RESOLVE_SSH=<host>`).
+namespace resolve_cli
+
+pub const RESOLVE_MCP_BIN: str = "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolveMCP"
+
+pub fn join_lines(lines: Vec<str>) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out = "$out\n" }
+        out = "$out${lines[i]}"
+    }
+    out
+}
+
+pub fn call_mcp(tool_name: str, args_json: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodshot-fusion\",\"version\":\"0.3\"}}}"
+    let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(tool_name)},\"arguments\":$args_json}}"
+    let payload = "$init\n$notif\n$req\n"
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("bf-mcp")
+    let tmp = "/tmp/bf-mcp-${pid}-${nonce}.jsonl"
+    try { std.sys.write_text(tmp, payload)? } catch {
+        _ => fail bloodshot.err(.Io, "failed to write temp JSON-RPC payload")
+    }
+    defer { let _ = std.sys.Fs.remove(tmp) ?? () }
+
+    let ssh_host = std.sys.Env.var("BF_RESOLVE_SSH") ?? ""
+    let cmd = std.sys.command("/bin/sh")
+    let sh_line = if ssh_host.is_empty() {
+        "\"$RESOLVE_MCP_BIN\" < \"$tmp\""
+    } else {
+        "ssh $ssh_host '\"$RESOLVE_MCP_BIN\"' < \"$tmp\""
+    }
+    cmd.args = ["-c", sh_line]
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => fail bloodshot.err(.Host, "failed to invoke ResolveMCP")
+    }
+    let last_line = ""
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() { last_line = t.clone() }
+    }
+    if last_line.is_empty() {
+        fail bloodshot.err(.Host, "empty response from ResolveMCP (stderr: ${out.stderr})")
+    }
+    last_line
+}
+
+pub fn run_resolve_script(script: str, unsafe_os: bool, timeout_s: u32) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let tool = if unsafe_os { "run_script_unsafe" } else { "run_script" }
+    let args = "{\"script\":${std.json.encode(script)},\"timeout\":$timeout_s}"
+    call_mcp(tool, args)?
+}
+
+pub fn describe_timeline() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    call_mcp("describe_timeline", "{}")?
+}

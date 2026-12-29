@@ -1,0 +1,485 @@
+/// Layer 1: Raw Tweet primitive.
+/// Sets a saved X post in X's own Chirp typography and geometry at any column width.
+/// Transparent by default: no backdrop, card corners, show margins, or episode timing.
+/// All internal layout units are X CSS pixels (body text = 17 px, line height = 24 px).
+namespace tweet
+
+pub const CHIRP: u8 = 16u8
+pub const CHIRP_BOLD: u8 = 17u8
+
+pub const X_BODY_PX: f32 = 17.0
+pub const PAD: f32 = 16.0
+
+priv const TEXT_INK: ui.Color = ui.Color.srgb(15u8, 20u8, 25u8, 1.0)
+priv const QUIET_INK: ui.Color = ui.Color.srgb(83u8, 100u8, 113u8, 1.0)
+priv const RULE_INK: ui.Color = ui.Color.srgb(207u8, 217u8, 222u8, 1.0)
+priv const NOTE_BG: ui.Color = ui.Color.srgb(247u8, 249u8, 249u8, 1.0)
+priv const QUOTE_LINE_LIMIT: u64 = 5
+
+@derive(std.Json)
+pub struct Picture {
+    pub file: str
+    pub width: f32
+    pub height: f32
+    pub thumb: str = ""
+}
+
+/// Frozen post structure loaded from a local JSON bundle.
+/// `quoted` holds the full original quoted post when present.
+@derive(std.Json)
+pub struct Post {
+    pub name: str
+    pub handle: str
+    pub avatar: str
+    pub verified: bool = true
+    pub text: str
+    pub day: str = ""
+    pub time: str = ""
+    pub views: str = ""
+    pub replies: str = ""
+    pub reposts: str = ""
+    pub likes: str = ""
+    pub bookmarks: str = ""
+    pub community_note: str = ""
+    pub pictures: Vec<Picture> = []
+    pub quoted: Vec<Post> = []
+}
+
+/// Which sections of a post to include.
+@derive(Copy)
+pub struct Include {
+    pub quoted_tweet: bool = true
+    pub picture: bool = true
+    pub community_note: bool = true
+    pub view_metrics: bool = true
+}
+
+pub extern service MipHost {
+    fn ensure_mip(path: [u8], divisor: u32, mut out: [u8], mut meta: [u64]) -> u64 = "bf_tweet_ensure_mip"
+}
+
+/// Linear-light Lanczos5 mip levels for one image so Bloodshot's bilinear sampler never minifies > 1.6x.
+@derive(Copy)
+pub struct MipSet {
+    pub full: u32
+    pub half: u32
+    pub quarter: u32
+    pub native_w: f32
+}
+
+/// Deduplicated image slots for Bloodshot `Scene.images`.
+pub struct PictureShelf {
+    pub images: Vec<bloodshot.ImageSpec>
+}
+
+pub fn PictureShelf.slot(mut shelf: PictureShelf, file: str) -> u32 {
+    for image in shelf.images {
+        if image.path == file { return image.slot }
+    }
+    let slot = shelf.images.len().to_u32() + 1u32
+    shelf.images.push(bloodshot.ImageSpec { slot, path: file.clone() })
+    slot
+}
+
+priv fn ensure_mip_path(file: str, divisor: u32) -> (str, f32) needs { MipHost } {
+    let out: Vec<u8> = std.Vec.filled<u8>(1024, 0u8)
+    let meta: [u64; 2] = [0u64, 0u64]
+    let path_bytes = std.bytes.of_str(file)
+    let n = MipHost.ensure_mip(path_bytes, divisor, mut out, mut meta)
+    let native_w = meta[0].to_f32()
+    if n == 0 || n > out.len() {
+        return (file.clone(), native_w)
+    }
+    let slice: Vec<u8> = []
+    for i in 0..n { slice.push(out[i]) }
+    let resolved = std.text.from_utf8_slice(slice) catch { _ => file.clone() }
+    (resolved, native_w)
+}
+
+pub fn PictureShelf.mip_slot(mut shelf: PictureShelf, file: str) -> MipSet needs { MipHost } {
+    let full = shelf.slot(file.clone())
+    let (p2, native_w) = ensure_mip_path(file.clone(), 2u32)
+    let (p4, _) = ensure_mip_path(file.clone(), 4u32)
+    let half = shelf.slot(p2)
+    let quarter = shelf.slot(p4)
+    MipSet { full, half, quarter, native_w }
+}
+
+pub enum Mark {
+    Line { text: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color }
+    Image { mips: MipSet, rect: ui.Rect }
+    FillBox { rect: ui.Rect, radius: f32, ink: ui.Color }
+    Outline { rect: ui.Rect, radius: f32 }
+    Bar { rect: ui.Rect }
+    Rule { rect: ui.Rect }
+    Icon { icon: u64, rect: ui.Rect, ink: ui.Color }
+}
+
+/// A post laid out at one CSS column width, with semantic scroll anchors.
+pub struct Tweet {
+    pub marks: Vec<Mark> = []
+    pub width: f32
+    pub height: f32 = 0.0
+    pub header_bottom: f32 = 0.0
+    pub body_bottom: f32 = 0.0
+    pub picture_top: f32 = 0.0
+    pub picture_bottom: f32 = 0.0
+    pub quote_top: f32 = 0.0
+    pub note_top: f32 = 0.0
+    pub words: u64 = 0
+}
+
+/// Load a saved post by URL or status ID from `folder`.
+pub fn saved(folder: str, url_or_id: str) -> Post needs { std.sys.Fs } fails { bloodshot.Error } {
+    let trimmed = url_or_id.trim()
+    let file = if trimmed.ends_with(".json") {
+        trimmed.clone()
+    } else {
+        let parts = trimmed.split("/")
+        let id = parts[parts.len() - 1].split("?")[0]
+        "$folder/$id.json"
+    }
+    let raw = try { std.sys.Fs.read_text(file)? } catch {
+        _ => fail bloodshot.err(.Io, "no saved tweet JSON at $file")
+    }
+    let post = try { std.json.decode<Post>(raw)? } catch {
+        _ => fail bloodshot.err(.InvalidInput, "invalid tweet JSON at $file")
+    }
+    post.resolve_paths(folder)
+    post
+}
+
+priv fn Post.resolve_paths(mut post: Post, folder: str) needs { std.sys.Fs } {
+    if !post.avatar.is_empty() && !post.avatar.starts_with("/") {
+        post.avatar = "$folder/${post.avatar}"
+    }
+    for i in 0..post.pictures.len() {
+        if !post.pictures[i].file.starts_with("/") {
+            post.pictures[i].file = "$folder/${post.pictures[i].file}"
+        }
+        let candidate = post.pictures[i].file.replace(".png", "-thumb.png")
+        let has_thumb = std.sys.Fs.exists(candidate) ?? false
+        post.pictures[i].thumb = if has_thumb { candidate } else { post.pictures[i].file.clone() }
+    }
+    for i in 0..post.quoted.len() {
+        post.quoted[i].resolve_paths(folder)
+    }
+}
+
+/// Greedy word wrap using exact CoreText/Chirp advances, preserving explicit line breaks.
+priv fn wrap(text: str, width: f32, size: f32) -> Vec<str> needs { bloodshot.TextHost } {
+    let lines: Vec<str> = []
+    for paragraph in text.split("\n") {
+        let line = ""
+        for word in paragraph.split(" ") {
+            let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+            if !line.is_empty() && bloodshot.exact_advance(longer, size, CHIRP) > width {
+                lines.push(move line)
+                line = word.clone()
+            } else {
+                line = move longer
+            }
+        }
+        lines.push(move line)
+    }
+    lines
+}
+
+priv fn is_x_link_token(tok: str) -> bool {
+    if tok.starts_with("@") && tok.len() > 1 { return true }
+    if tok.starts_with("#") && tok.len() > 1 { return true }
+    if tok.starts_with("http://") || tok.starts_with("https://") { return true }
+    if tok.contains(".com/") || tok.contains(".org/") || tok.contains(".dev/") || tok.contains(".ai/") { return true }
+    false
+}
+
+/// Emit a body line with authentic X blue tinting for @mentions, #hashtags, and links.
+priv fn Tweet.styled_line(mut t: Tweet, text: str, x: f32, y: f32, size: f32) needs { bloodshot.TextHost } {
+    if text.is_empty() { return }
+    let has_accent = for tok in text.split(" ") {
+        if is_x_link_token(tok) { break true }
+    } else { false }
+    if !has_accent {
+        let _ = t.line(text, x, y, size, CHIRP, TEXT_INK)
+        return
+    }
+    let cx = x
+    let space_w = bloodshot.exact_advance(" ", size, CHIRP)
+    let first = true
+    for tok in text.split(" ") {
+        if !first { cx += space_w }
+        first = false
+        if !tok.is_empty() {
+            let ink = if is_x_link_token(tok) { X_BLUE } else { TEXT_INK }
+            cx = t.line(tok, cx, y, size, CHIRP, ink)
+        }
+    }
+}
+
+priv fn Tweet.line(mut t: Tweet, text: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color) -> f32 needs { bloodshot.TextHost } {
+    t.marks.push(.Line { text: text.clone(), x, y, size, face, ink })
+    x + bloodshot.exact_advance(text, size, face)
+}
+
+priv fn Tweet.badge(mut t: Tweet, post: Post, x: f32, y: f32) -> f32 {
+    if !post.verified { return x }
+    t.marks.push(.Icon { icon: BADGE, rect: ui.Rect.new(x + 4.0, y + 2.0, 15.0, 15.0), ink: X_BLUE })
+    x + 19.0
+}
+
+priv fn Tweet.byline(mut t: Tweet, post: Post, x: f32, y: f32) needs { bloodshot.TextHost } {
+    let after_name = t.line(post.name, x, y, 15.0, CHIRP_BOLD, TEXT_INK)
+    let after_badge = t.badge(post, after_name, y)
+    let meta = if post.day.is_empty() { post.handle.clone() } else { "${post.handle} · ${post.day}" }
+    let _ = t.line(meta, after_badge + 4.0, y, 15.0, CHIRP, QUIET_INK)
+}
+
+priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, mut shelf: PictureShelf) -> f32 needs { bloodshot.TextHost, MipHost } {
+    let left = PAD + 12.0
+    let inner = t.width - 2.0 * left
+    if !post.avatar.is_empty() {
+        t.marks.push(.Image { mips: shelf.mip_slot(post.avatar), rect: ui.Rect.new(left, top + 12.0, 22.0, 22.0) })
+    }
+    t.byline(post, left + 28.0, top + 14.0)
+    let y = top + 40.0
+    let lines = wrap(post.text, inner, 15.0)
+    let shown = std.num.min<u64>(lines.len(), QUOTE_LINE_LIMIT)
+    for i in 0..shown {
+        let cut = i + 1 == shown && lines.len() > shown
+        let text = if cut { "${lines[i].trim()}…" } else { lines[i].clone() }
+        t.styled_line(text, left, y, 15.0)
+        y += 20.0
+    }
+    for picture in post.pictures {
+        y += 10.0
+        let height = inner * picture.height / std.num.max<f32>(1.0, picture.width)
+        t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect: ui.Rect.new(left, y, inner, height) })
+        y += height
+    }
+    for deeper in post.quoted {
+        y = t.quote_strip(deeper, left, y + 10.0, inner, mut shelf)
+    }
+    let bottom = y + 12.0
+    t.marks.push(.Outline { rect: ui.Rect.new(PAD, top, t.width - 2.0 * PAD, bottom - top), radius: 14.0 })
+    bottom
+}
+
+priv fn Tweet.quote_strip(mut t: Tweet, post: Post, left: f32, top: f32, width: f32, mut shelf: PictureShelf) -> f32 needs { bloodshot.TextHost, MipHost } {
+    t.marks.push(.Bar { rect: ui.Rect.new(left, top, 3.0, 96.0) })
+    let x = left + 14.0
+    if !post.avatar.is_empty() {
+        t.marks.push(.Image { mips: shelf.mip_slot(post.avatar), rect: ui.Rect.new(x, top + 4.0, 20.0, 20.0) })
+    }
+    t.byline(post, x + 24.0, top + 4.0)
+    let text_x = x
+    for picture in post.pictures {
+        let thumb_path = if !picture.thumb.is_empty() { picture.thumb.clone() } else { picture.file.clone() }
+        t.marks.push(.Image { mips: shelf.mip_slot(thumb_path), rect: ui.Rect.new(x, top + 30.0, 60.0, 60.0) })
+        t.marks.push(.Outline { rect: ui.Rect.new(x, top + 30.0, 60.0, 60.0), radius: 8.0 })
+        text_x = x + 68.0
+    }
+    let lines = wrap(post.text, left + width - text_x, 15.0)
+    let filled: Vec<str> = []
+    for line in lines { if !line.is_empty() { filled.push(line.clone()) } }
+    for i in 0..std.num.min<u64>(filled.len(), 2) {
+        let line_text = if i == 1 && filled.len() > 2 { "${filled[i]}…" } else { filled[i].clone() }
+        t.styled_line(line_text, text_x, top + 40.0 + 20.0 * i.to_f32(), 15.0)
+    }
+    top + 96.0
+}
+
+priv fn Tweet.community_note_box(mut t: Tweet, note: str, top: f32) -> f32 needs { bloodshot.TextHost } {
+    let left = PAD + 14.0
+    let inner = t.width - 2.0 * left
+    let lines = wrap(note, inner, 15.0)
+    let box_h = 40.0 + lines.len().to_f32() * 20.0 + 14.0
+    let rect = ui.Rect.new(PAD, top, t.width - 2.0 * PAD, box_h)
+    t.marks.push(.FillBox { rect, radius: 12.0, ink: NOTE_BG })
+    t.marks.push(.Outline { rect, radius: 12.0 })
+    let _ = t.line("Readers added context", left, top + 12.0, 15.0, CHIRP_BOLD, TEXT_INK)
+    let y = top + 38.0
+    for line in lines {
+        t.styled_line(line, left, y, 15.0)
+        y += 20.0
+    }
+    top + box_h
+}
+
+priv fn Tweet.metrics(mut t: Tweet, post: Post, top: f32) -> f32 needs { bloodshot.TextHost } {
+    let y = top
+    if !post.time.is_empty() || !post.day.is_empty() || !post.views.is_empty() {
+        let x = PAD
+        if !post.time.is_empty() && !post.day.is_empty() {
+            x = t.line("${post.time} · ${post.day} 2026", x, y, 15.0, CHIRP, QUIET_INK)
+            if !post.views.is_empty() {
+                x = t.line(" · ", x, y, 15.0, CHIRP, QUIET_INK)
+            }
+        }
+        if !post.views.is_empty() {
+            x = t.line(post.views, x, y, 15.0, CHIRP_BOLD, TEXT_INK)
+            let _ = t.line(" Views", x, y, 15.0, CHIRP, QUIET_INK)
+        }
+        y += 28.0
+    }
+    t.marks.push(.Rule { rect: ui.Rect.new(PAD, y, t.width - 2.0 * PAD, 1.0) })
+    let row = y + 12.0
+    let step = (t.width - 2.0 * PAD - 96.0) / 4.0
+    let counts = [post.replies.clone(), post.reposts.clone(), post.likes.clone(), post.bookmarks.clone()]
+    for i in 0..4 {
+        let left = PAD + 4.0 + step * i.to_f32()
+        t.marks.push(.Icon { icon: REPLY + i, rect: ui.Rect.new(left, row, 19.0, 19.0), ink: QUIET_INK })
+        if !counts[i].is_empty() {
+            let _ = t.line(counts[i], left + 24.0, row + 1.0, 14.0, CHIRP, QUIET_INK)
+        }
+    }
+    t.marks.push(.Icon { icon: SHARE, rect: ui.Rect.new(t.width - PAD - 20.0, row, 19.0, 19.0), ink: QUIET_INK })
+    row + 30.0
+}
+
+/// Lay out `post` at `width` CSS pixels. Always preserves body text above any photo.
+pub fn lay_out(post: Post, width: f32, include: Include, mut shelf: PictureShelf) -> Tweet needs { bloodshot.TextHost, MipHost } {
+    let col_w = std.num.max<f32>(220.0, width)
+    let t = Tweet { width: col_w }
+    if !post.avatar.is_empty() {
+        t.marks.push(.Image { mips: shelf.mip_slot(post.avatar), rect: ui.Rect.new(PAD, 12.0, 40.0, 40.0) })
+    }
+    let after_name = t.line(post.name, PAD + 48.0, 12.0, 15.0, CHIRP_BOLD, TEXT_INK)
+    let _ = t.badge(post, after_name, 12.0)
+    let _ = t.line(post.handle, PAD + 48.0, 32.0, 15.0, CHIRP, QUIET_INK)
+    t.header_bottom = 62.0
+
+    let y: f32 = 66.0
+    for text in wrap(post.text, col_w - 2.0 * PAD, X_BODY_PX) {
+        for word in text.split(" ") {
+            if !word.is_empty() { t.words += 1 }
+        }
+        t.styled_line(text, PAD, y, X_BODY_PX)
+        y += 24.0
+    }
+    t.body_bottom = y
+    t.picture_top = y + 10.0
+
+    if include.picture && !post.pictures.is_empty() {
+        let inner = col_w - 2.0 * PAD
+        for picture in post.pictures {
+            y += 12.0
+            let height = inner * picture.height / std.num.max<f32>(1.0, picture.width)
+            t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect: ui.Rect.new(PAD, y, inner, height) })
+            t.marks.push(.Outline { rect: ui.Rect.new(PAD, y, inner, height), radius: 2.0 })
+            y += height
+        }
+        t.picture_bottom = y + 12.0
+    } else {
+        t.picture_bottom = t.body_bottom
+    }
+
+    t.quote_top = y + 12.0
+    if include.quoted_tweet && !post.quoted.is_empty() {
+        for quoted in post.quoted {
+            y = t.quote_box(quoted, y + 12.0, mut shelf)
+        }
+    }
+
+    t.note_top = y + 12.0
+    if include.community_note && !post.community_note.is_empty() {
+        y = t.community_note_box(post.community_note, y + 12.0)
+    }
+
+    t.height = if include.view_metrics { t.metrics(post, y + 14.0) } else { y + 16.0 }
+    t
+}
+
+/// Draw the visible portion of `t` inside `window`, scrolled down by `scroll_css` CSS px.
+/// `scale` is output 1080p points per CSS px.
+pub fn Tweet.draw(
+    t: Tweet,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    icons: Icons,
+    key: str,
+    window: ui.Rect,
+    scroll_css: f32,
+    scale: f32,
+) {
+    let place = Placement { x: window.x, y: window.y - scroll_css * scale, scale }
+    let vis_top = scroll_css - 32.0
+    let vis_bottom = scroll_css + window.h / scale + 32.0
+    for i in 0..t.marks.len() {
+        match t.marks[i] {
+            .Line { text, x, y, size, face, ink } => {
+                if y + size >= vis_top && y <= vis_bottom && !text.is_empty() {
+                    bloodshot.draw_text(mut v, mut stage, "$key-$i", text, bloodshot.TextSpec {
+                        x: place.x + x * scale
+                        y: place.y + y * scale
+                        size_pt: size * scale
+                        face
+                        ink
+                    })
+                }
+            }
+            .Image { mips, rect } => {
+                if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
+                    let dst = place.rect(rect)
+                    let px_scale = stage.output.scale.factor().to_f32()
+                    let dst_px = dst.w * px_scale
+                    let slot = if mips.native_w >= dst_px * 3.2 {
+                        mips.quarter
+                    } else if mips.native_w >= dst_px * 1.6 {
+                        mips.half
+                    } else {
+                        mips.full
+                    }
+                    stage.image(slot, dst, 1.0)
+                }
+            }
+            .FillBox { rect, radius, ink } => {
+                if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
+                    panel(mut stage, mut v, "$key-$i", place.rect(rect), ui.Style {
+                        radius: radius * scale, corners: .Squircle, bg: .Some(ink)
+                    })
+                }
+            }
+            .Outline { rect, radius } => {
+                if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
+                    panel(mut stage, mut v, "$key-$i", place.rect(rect), ui.Style {
+                        radius: radius * scale, corners: .Squircle, border_w: std.num.max<f32>(1.0, scale), bg: .Some(ui.Color.clear()), border: .Some(RULE_INK)
+                    })
+                }
+            }
+            .Bar { rect } => {
+                if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
+                    panel(mut stage, mut v, "$key-$i", place.rect(rect), ui.Style {
+                        radius: 1.5 * scale, corners: .Squircle, bg: .Some(RULE_INK)
+                    })
+                }
+            }
+            .Rule { rect } => {
+                if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
+                    panel(mut stage, mut v, "$key-$i", place.rect(rect), ui.Style {
+                        bg: .Some(RULE_INK)
+                    })
+                }
+            }
+            .Icon { icon, rect, ink } => {
+                if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
+                    icons.draw(mut stage, mut v, icon, place.rect(rect), ink)
+                }
+            }
+        }
+    }
+}
+
+priv fn panel(mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, rect: ui.Rect, look: ui.Style) {
+    let place = stage.place_at(mut v, "$key-at", rect)
+    let style = v.style(look)
+    let body = v.open_stack(key, ui.Box { style, w: ui.Sizing.Fixed { pt: rect.w }, h: ui.Sizing.Fixed { pt: rect.h } })
+    v.end(move body)
+    v.end(move place)
+}
+
+@derive(Copy)
+priv struct Placement { x: f32, y: f32, scale: f32 }
+
+priv fn Placement.rect(p: Placement, r: ui.Rect) -> ui.Rect {
+    ui.Rect.new(p.x + r.x * p.scale, p.y + r.y * p.scale, r.w * p.scale, r.h * p.scale)
+}
