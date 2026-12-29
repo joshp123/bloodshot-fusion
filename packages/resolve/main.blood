@@ -217,6 +217,23 @@ priv fn cmd_ar_preview(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, ui.Win
     say("Rendered ${out_paths.len()} AR sign preview(s)")
 }
 
+priv fn cmd_ar_check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
+    let spec_path = arg_value(args, "--spec", "")
+    let bsoc_path = arg_value(args, "--bsoc", "")
+    let frame_png = arg_value(args, "--frame", "")
+    let out_path = arg_value(args, "--out", "")
+    let crop_out = arg_value(args, "--crop-out", "")
+    let src_f_s = arg_value(args, "--source-frame", "")
+    if spec_path.is_empty() || bsoc_path.is_empty() || frame_png.is_empty() || out_path.is_empty() || src_f_s.is_empty() {
+        fail bloodshot.err(.Cli, "usage: bf ar-check --spec <sign.json> --bsoc <sign.bsoc> --frame <src4k.png> --source-frame <N> --out <out.png> [--crop-out <crop.png>] [--progress P] [--focus-match 1.0]")
+    }
+    let src_f = (try std.num.parse_i64(src_f_s)).ok() ?? fail bloodshot.err(.Cli, "invalid --source-frame '$src_f_s'")
+    let prog_ov = parse_f32_or(arg_value(args, "--progress", "-1.0"), -1.0)
+    let focus_m = parse_f32_or(arg_value(args, "--focus-match", "1.0"), 1.0)
+    let rep = ar_sign.check_ar_sign_frame(spec_path, bsoc_path, frame_png, src_f.to_i32(), prog_ov, focus_m, out_path, crop_out)?
+    say(std.json.encode(rep))
+}
+
 priv fn cmd_sync_signs(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
     let manifest_path = arg_value(args, "--manifest", "")
     if manifest_path.is_empty() {
@@ -258,6 +275,8 @@ pub fn run(args: Vec<str>) -> u8 needs {
             cmd_sync_signs(args)?
         } else if sub == "ar-preview" {
             cmd_ar_preview(args)?
+        } else if sub == "ar-check" {
+            cmd_ar_check(args)?
         } else {
             fail bloodshot.err(.Cli, "unknown subcommand: $sub")
         }

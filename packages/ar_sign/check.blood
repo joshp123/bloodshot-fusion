@@ -1,0 +1,433 @@
+/// Pure-Blood zero-render 4K composite verifier (`bf ar-check`).
+/// Runs the EXACT same Bloodshot `ArSignRig`, `.bsoc` v2 homography + `W`/`F_local` matte decoder,
+/// non-bloom `FocusMatch` optical softness estimator, and linear-light compositor as Resolve's Metal
+/// OpenFX plugin so we can verify dozens of signs against real 4K frames in seconds without launching Resolve.
+namespace ar_sign
+
+@derive(std.Json)
+pub struct ArCheckReport {
+    pub source_frame: i32
+    pub progress: f32
+    pub focus_sigma: f32
+    pub has_matte: bool
+    pub occluded_px: u64
+    pub out_path: str
+    pub crop_path: str
+}
+
+priv fn rd_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8u16)
+}
+
+priv fn rd_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8u32)
+        | (b[off + 2].to_u32() << 16u32)
+        | (b[off + 3].to_u32() << 24u32)
+}
+
+priv fn rd_u64_le(b: [u8], off: u64) -> u64 {
+    rd_u32_le(b, off).to_u64() | (rd_u32_le(b, off + 4).to_u64() << 32u64)
+}
+
+priv fn rd_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(rd_u32_le(b, off))
+}
+
+priv fn srgb_u8_to_lin(u: u8) -> f32 {
+    let s = u.to_f32() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+priv fn bt709_u8_to_lin(u: u8) -> f32 {
+    let e = u.to_f32() / 255.0
+    if e < 0.081 { e / 4.5 } else { std.f32.pow((e + 0.099) / 1.099, 1.0 / 0.45) }
+}
+
+priv fn lin_to_srgb_u8(l: f32) -> u8 {
+    let c = std.f32.clamp(l, 0.0, 1.0)
+    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+    std.f32.clamp(s * 255.0 + 0.5, 0.0, 255.0).to_u8()
+}
+
+priv fn eval_shift_x(keys: Vec<Vec<f32>>, clip_off: f32) -> f32 {
+    let n = keys.len()
+    if n == 0 || keys[0].len() < 2 { return 0.0 }
+    if clip_off <= keys[0][0] { return keys[0][1] }
+    if keys[n - 1].len() >= 2 && clip_off >= keys[n - 1][0] { return keys[n - 1][1] }
+    for i in 0..(n - 1) {
+        if keys[i].len() >= 2 && keys[i + 1].len() >= 2 {
+            let x0 = keys[i][0]
+            let x1 = keys[i + 1][0]
+            if clip_off >= x0 && clip_off <= x1 {
+                let t = if x1 - x0 > 1.0e-5 { (clip_off - x0) / (x1 - x0) } else { 0.0 }
+                return keys[i][1] + (keys[i + 1][1] - keys[i][1]) * t
+            }
+        }
+    }
+    0.0
+}
+
+priv fn sample_slab_lin(bgra: [u8], sw: u64, sh: u64, u: f32, v: f32) -> [f32; 4] {
+    if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 { return [0.0, 0.0, 0.0, 0.0] }
+    let fx = u * sw.to_f32() - 0.5
+    let fy = v * sh.to_f32() - 0.5
+    let x0 = std.f32.floor(fx).to_i64()
+    let y0 = std.f32.floor(fy).to_i64()
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let swi = sw.to_i64()
+    let shi = sh.to_i64()
+
+    let acc = [0.0f32; 4]
+    let ws = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty]
+    let ox = [0i64, 1i64, 0i64, 1i64]
+    let oy = [0i64, 0i64, 1i64, 1i64]
+    for k in 0..4u64 {
+        let px = x0 + ox[k]
+        let py = y0 + oy[k]
+        if px >= 0 && px < swi && py >= 0 && py < shi {
+            let idx = (py.to_u64() * sw + px.to_u64()) * 4
+            let w = ws[k]
+            acc[0] += srgb_u8_to_lin(bgra[idx + 2]) * w
+            acc[1] += srgb_u8_to_lin(bgra[idx + 1]) * w
+            acc[2] += srgb_u8_to_lin(bgra[idx + 0]) * w
+            acc[3] += (bgra[idx + 3].to_f32() / 255.0) * w
+        }
+    }
+    acc
+}
+
+priv fn perceptual_luma_rgba(img: [u8], iw: i64, ih: i64, x: i64, y: i64) -> f32 {
+    let cx = std.num.max<i64>(0, std.num.min<i64>(iw - 1, x)).to_u64()
+    let cy = std.num.max<i64>(0, std.num.min<i64>(ih - 1, y)).to_u64()
+    let idx = (cy * iw.to_u64() + cx) * 4
+    let r = srgb_u8_to_lin(img[idx + 0])
+    let g = srgb_u8_to_lin(img[idx + 1])
+    let b = srgb_u8_to_lin(img[idx + 2])
+    let lum = std.f32.max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b)
+    std.f32.pow(std.f32.clamp(lum, 0.0, 2.0), 0.45)
+}
+
+/// Composite one real 4K frame PNG with a Bloodshot `SignSpec` + `.bsoc` v2 occlusion cache
+/// and optional focus-softness matching, writing full-frame and optional cropped PNGs.
+pub fn check_ar_sign_frame(
+    spec_path: str,
+    bsoc_path: str,
+    frame_png: str,
+    source_frame: i32,
+    progress_override: f32,
+    focus_match: f32,
+    out_path: str,
+    crop_out_path: str,
+) -> ArCheckReport needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
+    let src_bytes = std.sys.Fs.read(frame_png) catch {
+        _ => fail bloodshot.err(.Io, "cannot read frame PNG $frame_png")
+    }
+    let src_img = image.decode(src_bytes.view_of(), image.Caps {}) catch {
+        _ => fail bloodshot.err(.InvalidInput, "cannot decode frame PNG $frame_png")
+    }
+    let bsoc_bytes = std.sys.Fs.read(bsoc_path) catch {
+        _ => fail bloodshot.err(.Io, "cannot read bsoc $bsoc_path")
+    }
+    if bsoc_bytes.len() < 64 || bsoc_bytes[0] != 66u8 || bsoc_bytes[1] != 83u8 || bsoc_bytes[2] != 79u8 || bsoc_bytes[3] != 67u8 {
+        fail bloodshot.err(.InvalidInput, "invalid BSOC v2 header in $bsoc_path")
+    }
+    let bsoc_w = rd_u32_le(bsoc_bytes.view_of(), 8)
+    let bsoc_h = rd_u32_le(bsoc_bytes.view_of(), 12)
+    let frame_start = rd_u32_le(bsoc_bytes.view_of(), 16).to_i32()
+    let num_frames = rd_u32_le(bsoc_bytes.view_of(), 20)
+    let table_off = rd_u64_le(bsoc_bytes.view_of(), 40)
+    let rel_i = source_frame - frame_start
+    if rel_i < 0i32 || rel_i.to_u32() >= num_frames {
+        fail bloodshot.err(.InvalidInput, "source_frame $source_frame outside bsoc [$frame_start..${frame_start + num_frames.to_i32() - 1}]")
+    }
+    let e_off = table_off + rel_i.to_u64() * 64u64
+    let h_inv = [0.0f32; 9]
+    for k in 0..9u64 { h_inv[k] = rd_f32_le(bsoc_bytes.view_of(), e_off + 4 + k * 4) }
+    let rx = rd_u16_le(bsoc_bytes.view_of(), e_off + 40).to_i32()
+    let ry = rd_u16_le(bsoc_bytes.view_of(), e_off + 42).to_i32()
+    let rw = rd_u16_le(bsoc_bytes.view_of(), e_off + 44).to_i32()
+    let rh = rd_u16_le(bsoc_bytes.view_of(), e_off + 46).to_i32()
+    let data_off = rd_u64_le(bsoc_bytes.view_of(), e_off + 48)
+    let comp_len = rd_u32_le(bsoc_bytes.view_of(), e_off + 56).to_u64()
+
+    let has_matte = false
+    let w_plane: Vec<u8> = []
+    let f_plane: Vec<u8> = []
+    let hw = ((rw + 1) / 2).to_u64()
+    let hh = ((rh + 1) / 2).to_u64()
+    if comp_len > 0 && rw > 0 && rh > 0 {
+        let w_len = rw.to_u64() * rh.to_u64()
+        let f_len = hw * hh * 3u64
+        let planar: Vec<u8> = Vec.filled<u8>(w_len + f_len, 0u8)
+        let wrote = decode_bsoc_v2_tile(bsoc_bytes[data_off..(data_off + comp_len)], mut planar)
+        if wrote < w_len + f_len {
+            fail bloodshot.err(.InvalidInput, "failed decoding bsoc LZ4 tile for frame $source_frame")
+        }
+        w_plane = planar[0..w_len].to_vec()
+        f_plane = planar[w_len..(w_len + f_len)].to_vec()
+        has_matte = true
+    }
+
+    let sess = open_ar_sign_session(spec_path, 0u32, 0u32)?
+    let ArSignSession {
+        reader, canvas_spec, tl, sign_spec, fonts, images, layer_slots,
+        sdf_w, sdf_h, cached_sdf, cached_view_input, ..
+    } = move sess
+
+    let prog = if progress_override >= 0.0 {
+        std.f32.clamp(progress_override, 0.0, 1.0)
+    } else if sign_spec.cue_duration > 0.0 {
+        std.f32.clamp((source_frame.to_f32() - sign_spec.cue_frame) / sign_spec.cue_duration, 0.0, 1.0)
+    } else {
+        1.0
+    }
+    let bgra = Vec.filled<u8>(canvas_spec.frame_bytes(), 0u8)
+    let render_res: Result<(), bloodshot.Error> = try {
+        let (fields, fid) = build_sign_field_table(sdf_w, sdf_h, move cached_sdf, move cached_view_input)?
+        let scene = bloodshot.Scene<ArSignRig> {
+            title: "BF AR Check"
+            duration_ns: bloodshot.sec(1.0)
+            tl: tl.clone()
+            spec: canvas_spec
+            auto_glide: false
+            audio: []
+            images: images.clone()
+            fonts: fonts.clone()
+            fields: move fields
+            rig: ArSignRig {
+                spec: sign_spec.clone()
+                ov: ArSignOverrides { progress: prog }
+                field: fid
+                canvas_w: canvas_spec.width_px.to_f32()
+                canvas_h: canvas_spec.height_px.to_f32()
+                layer_slots: layer_slots.clone()
+            }
+        }
+        reader.read_bgra(scene, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, mut bgra)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    reader.close()
+    if render_res is .Err(e) { fail e }
+
+    let iw = src_img.w.to_i64()
+    let ih = src_img.h.to_i64()
+    let scale_x = if bsoc_w > 0u32 && iw > 0 { bsoc_w.to_f32() / iw.to_f32() } else { 1.0 }
+    let scale_y = if bsoc_h > 0u32 && ih > 0 { bsoc_h.to_f32() / ih.to_f32() } else { 1.0 }
+
+    // Measure non-bloom focus softness using the 90th-percentile step-edge sharpness inside the sign bbox
+    // (immune to smooth spotlight gradients and shadows that drag down an RMS mean on sharp frames).
+    let blur_px = 0.0f32
+    if focus_match > 0.01 && rw > 16i32 && rh > 16i32 {
+        let ratios: Vec<f32> = []
+        for sy in 0..48u64 {
+            let fy_src = (ry + 6i32).to_f32() + (sy.to_f32() / 48.0) * std.num.max<i32>(1i32, rh - 12i32).to_f32()
+            let fy_i = std.f32.round((fy_src + 0.5) / std.f32.max(scale_y, 0.25) - 0.5).to_i64()
+            for sx in 0..48u64 {
+                let fx_src = (rx + 6i32).to_f32() + (sx.to_f32() / 48.0) * std.num.max<i32>(1i32, rw - 12i32).to_f32()
+                let fx_i = std.f32.round((fx_src + 0.5) / std.f32.max(scale_x, 0.25) - 0.5).to_i64()
+                if has_matte {
+                    let mx = std.num.max<i64>(0, std.num.min<i64>(rw.to_i64() - 1, (fx_src - rx.to_f32()).to_i64())).to_u64()
+                    let my = std.num.max<i64>(0, std.num.min<i64>(rh.to_i64() - 1, (fy_src - ry.to_f32()).to_i64())).to_u64()
+                    if w_plane[my * rw.to_u64() + mx] < 204u8 { continue }
+                }
+                let lc = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i)
+                if lc > 0.72 { continue }
+                let lx_p4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i + 4, fy_i)
+                let lx_m4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i - 4, fy_i)
+                let ly_p4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i + 4)
+                let ly_m4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i - 4)
+                if std.f32.max(std.f32.max(lx_p4, lx_m4), std.f32.max(ly_p4, ly_m4)) > 0.78 { continue }
+                let g4 = std.f32.sqrt((lx_p4 - lx_m4) * (lx_p4 - lx_m4) + (ly_p4 - ly_m4) * (ly_p4 - ly_m4))
+                if g4 > 0.16 {
+                    let lx_p1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i + 1, fy_i)
+                    let lx_m1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i - 1, fy_i)
+                    let ly_p1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i + 1)
+                    let ly_m1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i - 1)
+                    let g1 = std.f32.sqrt((lx_p1 - lx_m1) * (lx_p1 - lx_m1) + (ly_p1 - ly_m1) * (ly_p1 - ly_m1))
+                    if g1 > 0.15 * g4 {
+                        ratios.push(std.f32.min(1.0, g1 / g4))
+                    }
+                }
+            }
+        }
+        if ratios.len() >= 12 {
+            // Simple top-decile (p90) selection via 32-bin histogram (matches GPU BFArFocusKernel)
+            let hist = [0u32; 32]
+            for r in ratios {
+                let bi = std.num.min<u64>(31u64, std.f32.floor(r * 32.0).to_u64())
+                hist[bi] += 1u32
+            }
+            let target = (ratios.len() * 9) / 10
+            let acc = 0u64
+            let p90 = 0.65f32
+            for b in 0..32u64 {
+                acc += hist[b].to_u64()
+                if acc >= target {
+                    p90 = (b.to_f32() + 0.5) / 32.0
+                    break
+                }
+            }
+            if p90 < 0.52 {
+                let ratio = 0.52 / std.f32.max(p90, 0.16)
+                blur_px = std.f32.min(4.8, 2.4 * std.f32.sqrt(std.f32.max(0.0, ratio * ratio - 1.0))) * focus_match * 0.5 * (scale_x + scale_y)
+            }
+        }
+        // Subtle 4K camera lens MTF floor when FocusMatch is enabled (preserves 0.0 override)
+        let floor_px = 0.60 * focus_match * 0.5 * (scale_x + scale_y)
+        if blur_px < floor_px { blur_px = floor_px }
+    }
+
+    let par_split = sign_spec.parallax.split_v
+    let sub_shift_u = if sign_spec.ref_w > 1.0 && !sign_spec.parallax.shift_x_keys.is_empty() {
+        eval_shift_x(sign_spec.parallax.shift_x_keys, source_frame.to_f32() - sign_spec.clip_start) / sign_spec.ref_w
+    } else {
+        0.0
+    }
+
+    let out_px = src_img.pixels.clone()
+    let sw = canvas_spec.width_px.to_u64()
+    let sh = canvas_spec.height_px.to_u64()
+    let pad = 24i64
+    let bx0 = std.num.max<i64>(0, ((rx.to_f32() / scale_x) - pad.to_f32()).to_i64())
+    let by0 = std.num.max<i64>(0, ((ry.to_f32() / scale_y) - pad.to_f32()).to_i64())
+    let bx1 = std.num.min<i64>(iw, (((rx + rw).to_f32() / scale_x) + pad.to_f32()).to_i64())
+    let by1 = std.num.min<i64>(ih, (((ry + rh).to_f32() / scale_y) + pad.to_f32()).to_i64())
+    let occl_px = 0u64
+
+    for py in by0..by1 {
+        let fy = (py.to_f32() + 0.5) * scale_y - 0.5
+        for px in bx0..bx1 {
+            let fx = (px.to_f32() + 0.5) * scale_x - 0.5
+            let pw = h_inv[6] * fx + h_inv[7] * fy + h_inv[8]
+            if std.f32.abs(pw) < 1.0e-6 { continue }
+            let su = (h_inv[0] * fx + h_inv[1] * fy + h_inv[2]) / pw
+            let sv = (h_inv[3] * fx + h_inv[4] * fy + h_inv[5]) / pw
+            if par_split > 0.001 && sv > par_split { su -= sub_shift_u }
+            if su < -0.02 || su > 1.02 || sv < -0.02 || sv > 1.02 { continue }
+
+            let s = if blur_px <= 0.18 {
+                sample_slab_lin(bgra.view_of(), sw, sh, su, sv)
+            } else {
+                let dux = (h_inv[0] - h_inv[6] * su) / pw
+                let dvx = (h_inv[3] - h_inv[6] * sv) / pw
+                let duy = (h_inv[1] - h_inv[7] * su) / pw
+                let dvy = (h_inv[4] - h_inv[7] * sv) / pw
+                let s0 = sample_slab_lin(bgra.view_of(), sw, sh, su, sv)
+                let r1 = 0.95 * blur_px
+                let r2 = 1.06 * blur_px
+                let r3 = 2.10 * blur_px
+                let p1 = sample_slab_lin(bgra.view_of(), sw, sh, su + dux * r1, sv + dvx * r1)
+                let p2 = sample_slab_lin(bgra.view_of(), sw, sh, su - dux * r1, sv - dvx * r1)
+                let p3 = sample_slab_lin(bgra.view_of(), sw, sh, su + duy * r1, sv + dvy * r1)
+                let p4 = sample_slab_lin(bgra.view_of(), sw, sh, su - duy * r1, sv - dvy * r1)
+                let d1 = sample_slab_lin(bgra.view_of(), sw, sh, su + (dux + duy) * r2, sv + (dvx + dvy) * r2)
+                let d2 = sample_slab_lin(bgra.view_of(), sw, sh, su - (dux + duy) * r2, sv - (dvx + dvy) * r2)
+                let d3 = sample_slab_lin(bgra.view_of(), sw, sh, su + (dux - duy) * r2, sv + (dvx - dvy) * r2)
+                let d4 = sample_slab_lin(bgra.view_of(), sw, sh, su - (dux - duy) * r2, sv - (dvx - dvy) * r2)
+                let q1 = sample_slab_lin(bgra.view_of(), sw, sh, su + dux * r3, sv + dvx * r3)
+                let q2 = sample_slab_lin(bgra.view_of(), sw, sh, su - dux * r3, sv - dvx * r3)
+                let q3 = sample_slab_lin(bgra.view_of(), sw, sh, su + duy * r3, sv + dvy * r3)
+                let q4 = sample_slab_lin(bgra.view_of(), sw, sh, su - duy * r3, sv - dvy * r3)
+                let res = [0.0f32; 4]
+                for c in 0..4u64 {
+                    res[c] = 0.20 * s0[c] + 0.10 * (p1[c] + p2[c] + p3[c] + p4[c])
+                        + 0.06 * (d1[c] + d2[c] + d3[c] + d4[c])
+                        + 0.04 * (q1[c] + q2[c] + q3[c] + q4[c])
+                }
+                res
+            }
+            let a = std.f32.clamp(s[3], 0.0, 1.0)
+            if a <= 1.0e-5 { continue }
+
+            let vis = 1.0f32
+            let has_f = false
+            let fr = 0.0f32
+            let fg = 0.0f32
+            let fb = 0.0f32
+            if has_matte {
+                let mx = fx - rx.to_f32()
+                let my = fy - ry.to_f32()
+                if mx >= 0.0 && mx < rw.to_f32() && my >= 0.0 && my < rh.to_f32() {
+                    let ix = std.num.max<i64>(0, std.num.min<i64>(rw.to_i64() - 1, mx.to_i64())).to_u64()
+                    let iy = std.num.max<i64>(0, std.num.min<i64>(rh.to_i64() - 1, my.to_i64())).to_u64()
+                    vis = w_plane[iy * rw.to_u64() + ix].to_f32() / 255.0
+                    if vis < 0.5 { occl_px += 1 }
+                    if vis > 0.01 && vis < 0.99 {
+                        let hx = std.num.min<u64>(hw - 1, ix / 2)
+                        let hy = std.num.min<u64>(hh - 1, iy / 2)
+                        let fo = (hy * hw + hx) * 3u64
+                        let r8 = f_plane[fo + 0]
+                        let g8 = f_plane[fo + 1]
+                        let b8 = f_plane[fo + 2]
+                        if (r8 | g8 | b8) != 0u8 {
+                            fr = bt709_u8_to_lin(r8)
+                            fg = bt709_u8_to_lin(g8)
+                            fb = bt709_u8_to_lin(b8)
+                            has_f = true
+                        }
+                    }
+                }
+            }
+            let idx = (py.to_u64() * iw.to_u64() + px.to_u64()) * 4
+            let bgr = srgb_u8_to_lin(out_px[idx + 0])
+            let bgg = srgb_u8_to_lin(out_px[idx + 1])
+            let bgb = srgb_u8_to_lin(out_px[idx + 2])
+            let eff_a = a * vis
+            let out_r = if has_f { bgr * (1.0 - a) + fr * (a * (1.0 - vis)) + s[0] * vis } else { s[0] * vis + bgr * (1.0 - eff_a) }
+            let out_g = if has_f { bgg * (1.0 - a) + fg * (a * (1.0 - vis)) + s[1] * vis } else { s[1] * vis + bgg * (1.0 - eff_a) }
+            let out_b = if has_f { bgb * (1.0 - a) + fb * (a * (1.0 - vis)) + s[2] * vis } else { s[2] * vis + bgb * (1.0 - eff_a) }
+            out_px[idx + 0] = lin_to_srgb_u8(out_r)
+            out_px[idx + 1] = lin_to_srgb_u8(out_g)
+            out_px[idx + 2] = lin_to_srgb_u8(out_b)
+            out_px[idx + 3] = 255u8
+        }
+    }
+
+    let png = image.png_encode(image.Image { w: src_img.w, h: src_img.h, pixels: out_px.clone() }) catch {
+        _ => fail bloodshot.err(.Io, "png_encode failed for $out_path")
+    }
+    std.sys.Fs.write(out_path, png) catch {
+        _ => fail bloodshot.err(.Io, "failed writing $out_path")
+    }
+
+    if !crop_out_path.is_empty() && rw > 0 && rh > 0 {
+        let pad_x = std.num.max<i64>(48, (rw.to_f32() * 0.20 / scale_x).to_i64())
+        let pad_y = std.num.max<i64>(48, (rh.to_f32() * 0.30 / scale_y).to_i64())
+        let cx0 = std.num.max<i64>(0, (rx.to_f32() / scale_x).to_i64() - pad_x)
+        let cy0 = std.num.max<i64>(0, (ry.to_f32() / scale_y).to_i64() - pad_y)
+        let cx1 = std.num.min<i64>(iw, ((rx + rw).to_f32() / scale_x).to_i64() + pad_x)
+        let cy1 = std.num.min<i64>(ih, ((ry + rh).to_f32() / scale_y).to_i64() + pad_y)
+        let cw = (cx1 - cx0).to_u64()
+        let ch = (cy1 - cy0).to_u64()
+        let crop_px: Vec<u8> = Vec.filled<u8>(cw * ch * 4, 255u8)
+        for y in 0..ch {
+            let sy = (cy0.to_u64() + y) * iw.to_u64() + cx0.to_u64()
+            for x in 0..cw {
+                let sidx = (sy + x) * 4
+                let didx = (y * cw + x) * 4
+                crop_px[didx + 0] = out_px[sidx + 0]
+                crop_px[didx + 1] = out_px[sidx + 1]
+                crop_px[didx + 2] = out_px[sidx + 2]
+                crop_px[didx + 3] = 255u8
+            }
+        }
+        let cpng = image.png_encode(image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move crop_px }) catch {
+            _ => fail bloodshot.err(.Io, "png_encode failed for $crop_out_path")
+        }
+        std.sys.Fs.write(crop_out_path, cpng) catch {
+            _ => fail bloodshot.err(.Io, "failed writing $crop_out_path")
+        }
+    }
+
+    ArCheckReport {
+        source_frame
+        progress: prog
+        focus_sigma: blur_px
+        has_matte
+        occluded_px: occl_px
+        out_path: out_path.clone()
+        crop_path: crop_out_path.clone()
+    }
+}

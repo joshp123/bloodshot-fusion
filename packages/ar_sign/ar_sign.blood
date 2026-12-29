@@ -119,7 +119,7 @@ inline float sample_sdf(texture2d<half> model, float2 ref_p, float ref_w, float 
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
     float2 q = apply_crown(ref_p, box_l, box_r, crown_px);
     float2 uv = (q + 0.5f) / float2(ref_w, ref_h);
-    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return 64.0f;
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return 100000.0f;
     return float(model.sample(s, uv).x);
 }
 
