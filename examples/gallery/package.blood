@@ -1,0 +1,11 @@
+Package {
+    name: "gallery"
+    entry: "gallery.main"
+    deps: [
+        Dep { name: "design", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "tweet", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "bloodshot", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+    caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
+}

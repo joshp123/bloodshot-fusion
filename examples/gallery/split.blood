@@ -1,0 +1,28 @@
+namespace gallery
+
+priv fn split(f: f32) -> Shot needs { bloodshot.TextHost } {
+    let narrow = slide(f, 30.0, 88.0) - slide(f, 224.0, 286.0)
+    let width = 1150.0 - 618.0 * narrow
+    let quote = design.PassageCard {
+        quote_text: "The market accounts for 31 of the 85 shots."
+        source_title: "Edit log", highlight_phrase: "31 of the 85 shots"
+        box_width: width, text_size: 49.0
+        pos_x: (width - 1150.0) / 2.0, pos_y: -53.0
+    }
+    let bars = design.ChartCard {
+        title: "Shots by scene", data_spec: SHOTS
+        box_width: 584.0, max_height: 370.0, pos_x: 283.0, pos_y: -53.0
+        reveal: phase(f, 95.0, 148.0), focus: phase(f, 145.0, 172.0)
+    }
+    let opacity = phase(f, 87.0, 104.0) - phase(f, 205.0, 222.0)
+    let layers: Vec<design.GraphicRig> = []
+    if opacity > 0.0 { layers.push(.Chart { ready: bars.layout() }) }
+    layers.push(.Passage { ready: quote.layout() })
+    Shot {
+        layers, cover: 1.0 - opacity
+        meter: Meter {
+            name: "BF Passage  +  BF Chart", control: "Box Width"
+            value: "${(width + 0.5).to_i32()} px", part: 1.0 - narrow
+        }
+    }
+}

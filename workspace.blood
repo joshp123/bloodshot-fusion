@@ -24,5 +24,6 @@ Workspace {
         "packages/tweet",
         "packages/design",
         "packages/resolve_cli",
+        "examples/gallery",
     ]
 }

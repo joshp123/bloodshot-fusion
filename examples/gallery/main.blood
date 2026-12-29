@@ -1,0 +1,174 @@
+/// Shared canvas and animated control readout for the seven README examples.
+namespace gallery
+
+priv const INK: ui.Color = ui.Color.srgb(13, 17, 27, 1.0)
+priv const FG: ui.Color = ui.Color.srgb(250, 250, 246, 1.0)
+priv const DIM: ui.Color = ui.Color.srgb(183, 193, 207, 1.0)
+priv const LIME: ui.Color = ui.Color.srgb(202, 255, 56, 1.0)
+priv const RAIL: ui.Color = ui.Color.srgb(67, 78, 96, 1.0)
+priv const SHOTS: str = "Harbour:12;Market:31:focus;Rooftop:18;Station:24"
+
+priv const NO_IMAGE: tweet.MipSet = tweet.MipSet {
+    full: 0, half: 0, quarter: 0, native_w: 0.0, native_h: 0.0
+}
+
+// Frame numbers in the examples are on the same 50 fps clock.
+priv fn phase(f: f32, a: f32, b: f32) -> f32 {
+    std.num.clamp<f32>((f - a)/(b - a), 0.0, 1.0)
+}
+
+priv fn slide(f: f32, a: f32, b: f32) -> f32 {
+    bloodshot.ease_at(bloodshot.Ease.Bezier { x1: 0.40, y1: 0.0, x2: 0.24, y2: 1.0 }, phase(f, a, b))
+}
+
+priv fn scale_label(value: f32) -> str {
+    let n = (value * 100.0 + 0.5).to_i32()
+    "${n/100}.${(n/10)%10}${n%10}×"
+}
+
+priv fn pct(v: f32) -> str { "${(v * 100.0 + 0.5).to_i32()}%" }
+
+priv struct Meter {
+    name: str
+    control: str
+    value: str
+    part: f32
+}
+
+priv struct Shot {
+    meter: Meter
+    layers: Vec<design.GraphicRig> = []
+    card: Option<design.ReadyCard> = .None
+    icons: tweet.Icons = tweet.Icons { shapes: [] }
+    wipe: f32 = 0.0
+    highlight: ui.Color = LIME
+    cover: f32 = 0.0
+    photo: u32 = 0
+}
+
+priv fn title(mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, x: f32, y: f32, size: f32, ink: ui.Color) {
+    bloodshot.draw_text(mut v, mut stage, key, text, bloodshot.TextSpec { x, y, size_pt: size, face: design.DISPLAY_FONT, ink })
+}
+
+priv fn box(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, r: f32, col: ui.Color) {
+    let _ = bloodshot.draw_panel(mut v, key, ui.Rect.new(x, y, w, h), bloodshot.PanelSpec { radius: r, fill: col })
+}
+
+priv fn background(mut stage: bloodshot.Stage) {
+    let p = ui.Color.srgb(31, 39, 56, 1.0)
+    let q = ui.Color.srgb(48, 59, 81, 1.0)
+    stage.fill_quad_gradient([
+        ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(1920.0, 0.0),
+        ui.canvas.Pt.new(1920.0, 1080.0), ui.canvas.Pt.new(0.0, 1080.0),
+    ], [q, p, INK, p])
+}
+
+impl bloodshot.Painter for Shot {
+    fn draw(rig: Shot, _s: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let root = v.style(ui.Style { bg: .Some(INK) })
+        v.stack("frame", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if rig.photo > 0 {
+                stage.image(rig.photo, ui.Rect.new(240.0, -265.0, 1440.0, 1440.0), 1.0)
+            } else {
+                background(mut stage)
+            }
+            for i in 0..rig.layers.len() {
+                if i == 1 && rig.cover > 0.0 {
+                    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: rig.cover })
+                    background(mut stage)
+                    stage.layer_end(v)
+                }
+                match rig.layers[i] {
+                    .Picture { ready } => ready.draw(mut stage, mut v)
+                    .Chart { ready } => ready.draw(mut stage, mut v)
+                    .Passage { ready } => ready.draw(mut stage, mut v)
+                    .Speaker { ready } => ready.draw(mut stage, mut v)
+                    .Note { ready } => ready.draw(mut stage, mut v)
+                }
+            }
+            if rig.card is .Some(card) {
+                card.look.paint_card(mut stage, mut v, card.paper, 1.0, false, 0.0) { mut stage, mut v =>
+                    card.laid.draw(mut stage, mut v, rig.icons, "tweet", card.paper,
+                        0.0, card.scale, rig.wipe, rig.highlight)
+                }
+            }
+            let m = rig.meter
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+            box(mut v, "bottom", 0.0, 794.0, 1920.0, 286.0, 0.0, INK)
+            box(mut v, "rule", 0.0, 794.0, 1920.0, 1.0, 0.0, RAIL)
+            title(mut stage, mut v, "generator", m.name, 368.0, 829.0, 36.0, FG)
+            title(mut stage, mut v, "parameter", m.control, 862.0, 831.0, 32.0, DIM)
+            box(mut v, "rail", 1112.0, 843.0, 278.0, 8.0, 4.0, RAIL)
+            let w = 278.0 * m.part
+            if w > 0.1 { box(mut v, "fill", 1112.0, 843.0, w, 8.0, 4.0, LIME) }
+            box(mut v, "dot", 1101.0 + w, 836.0, 22.0, 22.0, 11.0, LIME)
+            title(mut stage, mut v, "reading", m.value, 1434.0, 830.0, 34.0, LIME)
+            stage.layer_end(v)
+        }
+    }
+}
+
+priv fn frame(kind: str, f: f32, image: tweet.MipSet, icons: tweet.Icons, mut shelf: tweet.PictureShelf) -> Shot
+    needs { bloodshot.TextHost, tweet.MipHost } {
+    if kind == "picture" { return picture(f, image) }
+    if kind == "spotlight" { return spotlight(f, image) }
+    if kind == "split" { return split(f) }
+    if kind == "chart" { return chart(f) }
+    if kind == "passage" { return passage(f) }
+    if kind == "overlays" { return overlays(f, image) }
+    post(f, icons, mut shelf)
+}
+
+priv fn play(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
+    let names: Vec<str> = ["split", "picture", "spotlight", "chart", "passage", "overlays", "tweet"]
+    if args.is_empty() || !names.contains(args[0]) {
+        fail bloodshot.err(.Cli, "choose one of: ${std.text.join(names, ", ")}")
+    }
+    let kind = args[0]
+    if kind == "tweet" {
+        for file in ["posts/nasa.jpg", "posts/apollo.jpg", "posts/artemis.jpg", "type/Chirp-Regular.woff2", "type/Chirp-Bold.woff2"] {
+            if !(std.sys.Fs.exists(file) ?? false) { fail bloodshot.err(.Io, "missing $file") }
+        }
+    }
+    let fonts = design.register_design_fonts(if kind == "tweet" { "type" } else { "assets" })
+    let shelf = tweet.PictureShelf { images: [] }
+    let image = if kind == "spotlight" {
+        shelf.mip_slot("docs/media/forecast.png")
+    } else if kind == "picture" || kind == "overlays" {
+        shelf.mip_slot("assets/earthrise.jpg")
+    } else {
+        NO_IMAGE
+    }
+    let icons = if kind == "tweet" { tweet.Icons.load("posts/icons")? } else { tweet.Icons { shapes: [] } }
+    let seed = frame(kind, 0.0, image, icons, mut shelf)
+    let spec = bloodshot.CanvasSpec {
+        width_px: bloodshot.EvenPx(3840), height_px: bloodshot.EvenPx(2160),
+        scale: bloodshot.BackingScale.Retina2x, fps: bloodshot.Fps(50),
+        shutter_samples: bloodshot.SubSamples(1), shutter_deg: bloodshot.ShutterDeg(0u16), deep: true
+    }
+    let seq = bloodshot.Seq.new()
+    seq.seek(bloodshot.sec(6.0))
+    let tl = seq.compile_timeline()?
+    let scene = bloodshot.Scene<Shot> {
+        title: "Bloodshot Fusion", duration_ns: bloodshot.sec(6.0), tl, spec, auto_glide: false,
+        audio: [], images: shelf.images.clone(), fonts, rig: seed
+    }
+    let reader = bloodshot.SceneReader.open(scene, spec)?
+    defer reader.close()
+    let buf: Vec<u8> = std.Vec.filled<u8>(spec.frame_bytes(), 0)
+    for f in 0..300u64 {
+        if args.len() > 1 && !args.contains("$f") { continue }
+        scene.rig = frame(kind, f.to_f32(), image, icons, mut shelf)
+        reader.read_bgra(scene, f, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1) } }, mut buf)?
+        try { std.sys.Stdio.write_out(buf.view_of())? } catch { _ => fail bloodshot.err(.Io, "write failed") }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        try {
+            play(std.os.args())?
+            0
+        } catch { e => { std.sys.Stdio.eprintln("gallery: ${e.detail}"); 1 } }
+    }
+}

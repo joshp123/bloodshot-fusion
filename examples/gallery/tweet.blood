@@ -1,0 +1,46 @@
+namespace gallery
+
+// NASA, 3 April 2026. Counts are a snapshot. The time is UTC.
+// https://x.com/NASA/status/2040175881360941184
+priv fn post(f: f32, icons: tweet.Icons, mut shelf: tweet.PictureShelf) -> Shot
+    needs { bloodshot.TextHost, tweet.MipHost } {
+    let source = tweet.Post {
+        name: "NASA"
+        handle: "@NASA"
+        avatar: "posts/nasa.jpg"
+        government: true
+        text: "1972 ➡️2026\nApollo 17 ➡️ Artemis II"
+        pair_photos: true
+        pictures: [
+            tweet.Picture { file: "posts/apollo.jpg", width: 1881.0, height: 1881.0 },
+            tweet.Picture { file: "posts/artemis.jpg", width: 1920.0, height: 1280.0 },
+        ]
+        day: "Apr 3,"
+        time: "9:13 PM"
+        views: "38.9M"
+        replies: "7.3K"
+        reposts: "102K"
+        likes: "659K"
+        bookmarks: "40K"
+    }
+    let wipe = phase(f, 12.0, 68.0) - phase(f, 234.0, 292.0)
+    let narrow = slide(f, 72.0, 144.0) - slide(f, 186.0, 262.0)
+    let width = (708.0 - 148.0 * narrow + 0.5).floor()
+    let card = design.TweetCard {
+        url: "https://x.com/NASA/status/2040175881360941184"
+        text_size: 24.0
+        box_width: width
+        max_height: 590.0
+        pos_y: -53.0
+        highlight_phrase: "Artemis II"
+        highlight_progress: wipe
+        highlight_accent: 1
+    }
+    Shot {
+        card: .Some(card.layout(source, mut shelf))
+        icons: icons.clone()
+        wipe
+        highlight: design.tweet_highlight_color(card.highlight_accent)
+        meter: Meter { name: "BF Tweet", control: "Box Width", value: "${width.to_i32()} px", part: 1.0 - narrow }
+    }
+}

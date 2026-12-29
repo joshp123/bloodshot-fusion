@@ -1,0 +1,16 @@
+namespace gallery
+
+priv fn picture(f: f32, earth: tweet.MipSet) -> Shot needs { bloodshot.TextHost } {
+    let push = slide(f, 25.0, 142.0) - slide(f, 202.0, 286.0)
+    let left = design.PictureCard {
+        box_width: 540.0, max_height: 540.0, pos_x: -285.0, pos_y: -53.0
+        theme: 2, corners: 19.0, pan_x: 0.567, pan_y: 0.59
+        highlight_on: true, highlight_style: 1, accent: 1
+        target_x: 0.567, target_y: 0.516, target_w: 0.21, target_h: 0.21
+    }
+    let right = design.PictureCard { pos_x: 285.0, zoom: 1.0 + push, ..left.clone() }
+    Shot {
+        layers: [.Picture { ready: left.layout(earth) }, .Picture { ready: right.layout(earth) }]
+        meter: Meter { name: "BF Picture", control: "Zoom", value: scale_label(right.zoom), part: push }
+    }
+}

@@ -1,0 +1,35 @@
+namespace gallery
+
+priv fn overlays(f: f32, earth: tweet.MipSet) -> Shot needs { bloodshot.TextHost } {
+    let label = design.NoteOverlay {
+        text: "Apollo 8", subtext: "24 Dec 1968", role: 3
+        text_size: 35.0, pos_x: -460.0, pos_y: -255.0
+        progress: phase(f, 4.0, 29.0) - phase(f, 256.0, 295.0)
+    }
+    let credit = design.SpeakerBadge {
+        name: "Bill Anders", handle: "Photographer, NASA"
+        text_size: 44.0, pos_x: -570.0, pos_y: 115.0
+        progress: phase(f, 38.0, 74.0) - phase(f, 163.0, 197.0)
+    }
+    let outline = design.NoteOverlay {
+        text: "Earth", role: 2, text_size: 38.0
+        box_width: 284.0, box_height: 202.0, corners: 24.0, pos_x: 97.0, pos_y: -62.0
+        progress: phase(f, 96.0, 132.0) - phase(f, 221.0, 253.0)
+    }
+    let (name, part) = if (f >= 36.0 && f < 92.0) || (f >= 158.0 && f < 208.0) {
+        ("BF Speaker", credit.progress)
+    } else if (f >= 92.0 && f < 158.0) || (f >= 208.0 && f < 254.0) {
+        ("BF Note  /  Highlight", outline.progress)
+    } else {
+        ("BF Note  /  Section", label.progress)
+    }
+    Shot {
+        photo: earth.full
+        layers: [
+            .Note { ready: label.layout() },
+            .Speaker { ready: credit.layout(NO_IMAGE) },
+            .Note { ready: outline.layout() },
+        ]
+        meter: Meter { name, control: "Reveal", value: pct(part), part }
+    }
+}

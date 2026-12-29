@@ -1,0 +1,22 @@
+namespace gallery
+
+priv fn scroll(f: f32) -> f32 {
+    slide(f, 91.0, 153.0) - slide(f, 210.0, 269.0)
+}
+
+priv fn passage(f: f32) -> Shot needs { bloodshot.TextHost } {
+    let card = design.PassageCard {
+        quote_text: "Drag a generator onto a track above your\nfootage. Each copy is a separate clip.\nTrim it on the timeline, keyframe its controls in the Inspector or open the group on the Fusion page."
+        source_title: "Bloodshot Fusion  /  Generators"
+        highlight_phrase: "keyframe its controls in the Inspector"
+        highlight_progress: phase(f, 12.0, 80.0) - phase(f, 248.0, 299.0)
+        box_width: 980.0, max_height: 400.0, pos_y: -53.0, text_size: 47.0
+        scroll: scroll(f), scroll_vel: scroll(f + 0.5) - scroll(f - 0.5)
+    }
+    let control = if f < 86.0 { "Highlight Wipe" } else { "Scroll" }
+    let part = if f < 86.0 { card.highlight_progress } else { card.scroll }
+    Shot {
+        layers: [.Passage { ready: card.layout() }]
+        meter: Meter { name: "BF Passage", control, value: pct(part), part }
+    }
+}

@@ -1,0 +1,19 @@
+namespace gallery
+
+priv fn chart(f: f32) -> Shot needs { bloodshot.TextHost } {
+    let vertical = f >= 150.0
+    let local = if vertical { f - 150.0 } else { f }
+    let card = design.ChartCard {
+        title: "Shots by scene", data_spec: SHOTS
+        orientation: if vertical { 1 } else { 0 }
+        box_width: 840.0, max_height: 514.0, pos_y: -53.0
+        reveal: phase(local, 4.0, 63.0), focus: phase(local, 71.0, 110.0)
+    }
+    let name = if vertical { "BF Chart  /  Columns" } else { "BF Chart  /  Bars" }
+    let control = if local < 68.0 { "Reveal" } else { "Focus" }
+    let part = if local < 68.0 { card.reveal } else { card.focus }
+    Shot {
+        layers: [.Chart { ready: card.layout() }]
+        meter: Meter { name, control, value: pct(part), part }
+    }
+}

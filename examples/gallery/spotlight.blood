@@ -1,0 +1,19 @@
+namespace gallery
+
+priv fn spotlight(f: f32, forecast: tweet.MipSet) -> Shot needs { bloodshot.TextHost } {
+    let push = slide(f, 49.0, 144.0) - slide(f, 211.0, 283.0)
+    let image = design.PictureCard {
+        box_width: 968.0, max_height: 552.0, pos_y: -53.0, corners: 20.0, theme: 2
+        zoom: 1.0 + 0.41 * push, pan_x: 0.6008, pan_y: 0.594
+        highlight_on: true, highlight_style: 2, accent: 0
+        target_x: 0.6008, target_y: 0.594, target_w: 0.094, target_h: 0.54
+        highlight_progress: phase(f, 12.0, 45.0) - phase(f, 260.0, 297.0)
+    }
+    Shot {
+        layers: [.Picture { ready: image.layout(forecast) }]
+        meter: Meter {
+            name: "BF Picture  /  Spotlight", control: "Zoom"
+            value: scale_label(image.zoom), part: push
+        }
+    }
+}

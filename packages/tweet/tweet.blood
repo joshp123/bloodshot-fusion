@@ -32,6 +32,9 @@ pub struct Post {
     pub handle: str
     pub avatar: str
     pub verified: bool = true
+    pub government: bool = false
+    /// Place two photos alongside one another at their original aspect ratios.
+    pub pair_photos: bool = false
     pub text: str
     pub day: str = ""
     pub time: str = ""
@@ -315,7 +318,8 @@ priv fn Tweet.line(mut t: Tweet, text: str, x: f32, y: f32, size: f32, face: u8,
 
 priv fn Tweet.badge(mut t: Tweet, post: Post, x: f32, y: f32) -> f32 {
     if !post.verified { return x }
-    t.marks.push(.Icon { icon: BADGE, rect: ui.Rect.new(x + 4.0, y + 2.0, 15.0, 15.0), ink: X_BLUE })
+    let ink = if post.government { ui.Color.srgb(130, 154, 171, 1.0) } else { X_BLUE }
+    t.marks.push(.Icon { icon: BADGE, rect: ui.Rect.new(x + 4.0, y + 2.0, 15.0, 15.0), ink })
     x + 19.0
 }
 
@@ -462,12 +466,26 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
 
     if include.picture && !post.pictures.is_empty() {
         let inner = col_w - 2.0 * PAD
-        for picture in post.pictures {
+        if post.pair_photos && post.pictures.len() == 2 {
+            let left = post.pictures[0]
+            let right = post.pictures[1]
+            let a = std.num.max<f32>(1.0, left.width) / std.num.max<f32>(1.0, left.height)
+            let b = std.num.max<f32>(1.0, right.width) / std.num.max<f32>(1.0, right.height)
+            let height = (inner - 2.0) / (a + b)
             y += 12.0
-            let height = inner * picture.height / std.num.max<f32>(1.0, picture.width)
-            t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect: ui.Rect.new(PAD, y, inner, height) })
-            t.marks.push(.Outline { rect: ui.Rect.new(PAD, y, inner, height), radius: 2.0 })
+            let x = PAD + height * a + 2.0
+            t.marks.push(.Image { mips: shelf.mip_slot(left.file), rect: ui.Rect.new(PAD, y, height * a, height) })
+            t.marks.push(.Image { mips: shelf.mip_slot(right.file), rect: ui.Rect.new(x, y, height * b, height) })
             y += height
+        } else {
+            for picture in post.pictures {
+                y += 12.0
+                let height = inner * picture.height / std.num.max<f32>(1.0, picture.width)
+                let rect = ui.Rect.new(PAD, y, inner, height)
+                t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect })
+                t.marks.push(.Outline { rect, radius: 2.0 })
+                y += height
+            }
         }
         t.picture_bottom = y + 12.0
     } else {
