@@ -95,16 +95,16 @@ priv fn ensure_mip_path(file: str, divisor: u32) -> (str, f32, f32) needs { MipH
     if n == 0 || n > out.len() {
         return (file.clone(), native_w, native_h)
     }
-    let slice: Vec<u8> = []
-    for i in 0..n { slice.push(out[i]) }
-    let resolved = std.text.from_utf8_slice(slice) catch { _ => file.clone() }
+    let resolved = std.text.from_utf8_slice(out.view_of()[0..n]) catch {
+        std.Malformed { .. } => file.clone()
+    }
     (resolved, native_w, native_h)
 }
 
 pub fn PictureShelf.mip_slot(mut shelf: PictureShelf, file: str) -> MipSet needs { MipHost } {
-    let full = shelf.slot(file.clone())
-    let (p2, native_w, native_h) = ensure_mip_path(file.clone(), 2u32)
-    let (p4, _, _) = ensure_mip_path(file.clone(), 4u32)
+    let full = shelf.slot(file)
+    let (p2, native_w, native_h) = ensure_mip_path(file, 2u32)
+    let (p4, _, _) = ensure_mip_path(file, 4u32)
     let half = shelf.slot(p2)
     let quarter = shelf.slot(p4)
     MipSet { full, half, quarter, native_w, native_h }
@@ -210,28 +210,15 @@ priv fn wrap_tracked(text: str, width: f32, size: f32) -> Vec<TrackedLine> needs
     lines
 }
 
-priv fn find_sub_byte(hay: str, needle: str) -> Option<u64> {
-    if needle.is_empty() || needle.len() > hay.len() { return .None }
-    let limit = hay.len() - needle.len() + 1
-    for i in 0..limit {
-        let ok = true
-        for j in 0..needle.len() {
-            if hay.byte(i + j) != needle.byte(j) {
-                ok = false
-                break
-            }
-        }
-        if ok { return .Some(i) }
-    }
-    .None
+pub fn find_sub_byte(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .None }
+    (try hay.find(needle)).ok()
 }
 
-priv fn slice_str(s: str, lo: u64, hi: u64) -> str {
+pub fn slice_str(s: str, lo: u64, hi: u64) -> str {
     let end = std.num.min<u64>(hi, s.len())
-    if lo >= end { return "" }
-    let bytes: Vec<u8> = []
-    for i in lo..end { bytes.push(s.byte(i)) }
-    std.text.from_utf8_slice(bytes) catch { _ => "" }
+    if lo >= end || !s.is_char_boundary(lo) || !s.is_char_boundary(end) { return "" }
+    s[lo..end].clone()
 }
 
 priv fn Tweet.emit_highlights(
@@ -340,7 +327,7 @@ priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, highlight_phrase: st
     let y0 = top + 40.0
     let lines = wrap_tracked(post.text, inner, 15.0)
     let shown = std.num.min<u64>(lines.len(), QUOTE_LINE_LIMIT)
-    t.emit_highlights(post.text, lines.clone(), shown, left, y0, 20.0, 15.0, highlight_phrase)
+    t.emit_highlights(post.text, lines, shown, left, y0, 20.0, 15.0, highlight_phrase)
     let y = y0
     for i in 0..shown {
         let cut = i + 1 == shown && lines.len() > shown
@@ -396,7 +383,7 @@ priv fn Tweet.community_note_box(mut t: Tweet, note: str, top: f32, highlight_ph
     t.marks.push(.Outline { rect, radius: 12.0 })
     let _ = t.line("Readers added context", left, top + 12.0, 15.0, CHIRP_BOLD, TEXT_INK)
     let y0 = top + 38.0
-    t.emit_highlights(note, lines.clone(), lines.len(), left, y0, 20.0, 15.0, highlight_phrase)
+    t.emit_highlights(note, lines, lines.len(), left, y0, 20.0, 15.0, highlight_phrase)
     let y = y0
     for ln in lines {
         t.styled_line(ln.text, left, y, 15.0)
@@ -452,7 +439,7 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
 
     let y0: f32 = 66.0
     let body_lines = wrap_tracked(post.text, col_w - 2.0 * PAD, X_BODY_PX)
-    t.emit_highlights(post.text, body_lines.clone(), body_lines.len(), PAD, y0, 24.0, X_BODY_PX, highlight_phrase)
+    t.emit_highlights(post.text, body_lines, body_lines.len(), PAD, y0, 24.0, X_BODY_PX, highlight_phrase)
     let y = y0
     for ln in body_lines {
         for word in ln.text.split(" ") {

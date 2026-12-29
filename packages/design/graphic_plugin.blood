@@ -75,7 +75,7 @@ priv fn open_graphic_session(
     fonts_dir: str,
     width_px: u32,
     height_px: u32,
-) -> GraphicSession needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
+) -> GraphicSession needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
     let fonts = register_design_fonts(fonts_dir)
     let shelf = tweet.PictureShelf { images: [] }
     let mips = if (kind == "picture" || kind == "speaker") && !asset_path.is_empty() {

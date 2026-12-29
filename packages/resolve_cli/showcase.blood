@@ -53,7 +53,7 @@ priv fn render_clip_sequence(
     out_mp4: str,
     total_frames: u64,
     frame_fn: (f32) -> (design.TweetCard, str),
-) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
+) needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
     let assets = design.Assets.load(posts_dir, fonts_dir)?
     let post = tweet.saved(posts_dir, url)?
     let shelf = tweet.PictureShelf { images: [] }
@@ -66,7 +66,7 @@ priv fn render_clip_sequence(
         include_community_note: true
         show_view_metrics: true
     }
-    let seed_ready = seed.layout(post.clone(), mut shelf)
+    let seed_ready = seed.layout(post, mut shelf)
     let spec = bloodshot.CanvasSpec {
         width_px: bloodshot.EvenPx(3840u32)
         height_px: bloodshot.EvenPx(2160u32)
@@ -115,7 +115,7 @@ priv fn render_clip_sequence(
         let scroll_vel = next_card.scroll - prev_card.scroll
 
         let s = tweet.PictureShelf { images: images.clone() }
-        let ready = card.layout(post.clone(), mut s)
+        let ready = card.layout(post, mut s)
         let scene = bloodshot.Scene<ShowcaseRig> {
             title: "Showcase"
             duration_ns: bloodshot.sec(1.0)
@@ -139,7 +139,7 @@ priv fn render_clip_sequence(
 }
 
 pub fn render_size_reflow_suite(posts_dir: str, fonts_dir: str, out_dir: str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
     try { std.sys.Fs.make_dir_all(out_dir)? } catch { _ => fail bloodshot.err(.Io, "mkdir failed") }
     let dots = "$posts_dir/dots.png"
 

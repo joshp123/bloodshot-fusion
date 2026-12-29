@@ -82,7 +82,7 @@ priv fn open_session(
     backdrop_image: str,
     width_px: u32,
     height_px: u32,
-) -> TweetSession needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
+) -> TweetSession needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
     let assets = Assets.load(posts_dir, fonts_dir)?
     let post = tweet.saved(posts_dir, url)?
     // Pre-register every image this post (and optional backdrop) can ever reference so `SceneReader`
@@ -97,7 +97,7 @@ priv fn open_session(
         include_community_note: true
         show_view_metrics: true
     }
-    let ready = full_card.layout(post.clone(), mut shelf)
+    let ready = full_card.layout(post, mut shelf)
     let spec = make_spec(width_px, height_px)?
     let seq = bloodshot.Seq.new()
     seq.seek(bloodshot.sec(1.0))
@@ -229,7 +229,7 @@ pub fn bf_tweet_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
                         backdrop_image: if q_card.backdrop_image.is_empty() { backdrop_image.clone() } else { q_card.backdrop_image.clone() }
                         ..q_card
                     }
-                    mut_ready = eff_card.layout(post.clone(), mut shelf)
+                    mut_ready = eff_card.layout(post, mut shelf)
                     mut_last = eff_card
                     if mut_size_changes >= 5u32 {
                         need_reopen = true

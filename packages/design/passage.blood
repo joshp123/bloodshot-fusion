@@ -90,30 +90,7 @@ priv fn wrap_tracked(text: str, width: f32, size: f32) -> Vec<WrappedLine> needs
     lines
 }
 
-priv fn find_sub_byte(hay: str, needle: str) -> Option<u64> {
-    if needle.is_empty() || needle.len() > hay.len() { return .None }
-    let limit = hay.len() - needle.len() + 1
-    for i in 0..limit {
-        let ok = true
-        for j in 0..needle.len() {
-            if hay.byte(i + j) != needle.byte(j) {
-                ok = false
-                break
-            }
-        }
-        if ok { return .Some(i) }
-    }
-    .None
-}
-
-priv fn slice_str(s: str, lo: u64, hi: u64) -> str {
-    let end = std.num.min<u64>(hi, s.len())
-    if lo >= end { return "" }
-    let bytes: Vec<u8> = []
-    for i in lo..end { bytes.push(s.byte(i)) }
-    std.text.from_utf8_slice(bytes) catch { _ => "" }
-}
-
+@derive(Copy)
 pub struct HighlightRect {
     pub x_rel: f32
     pub y_idx: u64
@@ -135,7 +112,7 @@ pub fn PassageCard.layout(pc: PassageCard) -> ReadyPassage needs { bloodshot.Tex
     let wrapped = wrap_tracked(clean_text, inner_w, pc.text_size)
     let lines: Vec<str> = []
     let highlights: Vec<HighlightRect> = []
-    let hl_range: Option<(u64, u64)> = match find_sub_byte(clean_text, pc.highlight_phrase) {
+    let hl_range: Option<(u64, u64)> = match tweet.find_sub_byte(clean_text, pc.highlight_phrase) {
         .Some(pos) => .Some((pos, pos + pc.highlight_phrase.len()))
         .None => .None
     }
@@ -147,8 +124,8 @@ pub fn PassageCard.layout(pc: PassageCard) -> ReadyPassage needs { bloodshot.Tex
             let ov0 = std.num.max<u64>(ln.start_off, h0)
             let ov1 = std.num.min<u64>(ln.end_off, h1)
             if ov1 > ov0 {
-                let pre = slice_str(ln.text, 0, ov0 - ln.start_off)
-                let mid = slice_str(ln.text, ov0 - ln.start_off, ov1 - ln.start_off)
+                let pre = tweet.slice_str(ln.text, 0, ov0 - ln.start_off)
+                let mid = tweet.slice_str(ln.text, ov0 - ln.start_off, ov1 - ln.start_off)
                 let x_rel = bloodshot.exact_advance(pre, pc.text_size, tweet.CHIRP) - 4.0
                 let w_full = bloodshot.exact_advance(mid, pc.text_size, tweet.CHIRP) + 8.0
                 let frac_lo = (ov0 - h0).to_f32() / total_hl

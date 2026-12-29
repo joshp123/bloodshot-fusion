@@ -29,11 +29,11 @@ priv fn has_flag(args: Vec<str>, flag: str) -> bool {
 }
 
 priv fn parse_i64_or(s: str, def: i64) -> i64 {
-    std.num.parse_i64(s) catch { _ => def }
+    std.num.parse_i64(s) ?? def
 }
 
 priv fn parse_f32_or(s: str, def: f32) -> f32 {
-    let v = std.num.parse_f64(s) catch { _ => def.to_f64() }
+    let v = std.num.parse_f64(s) ?? def.to_f64()
     v.to_f32()
 }
 
@@ -240,7 +240,7 @@ priv fn cmd_list() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Std
 }
 
 pub fn run(args: Vec<str>) -> u8 needs {
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio,
     ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost
 } {
     if args.len() < 1 {

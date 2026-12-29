@@ -128,7 +128,7 @@ priv fn parse_rows(spec: str) -> Vec<ChartRow> {
         let parts = trimmed.split(":")
         if parts.len() < 2 { continue }
         let label = parts[0].trim().clone()
-        let val_f64 = std.num.parse_f64(parts[1].trim()) catch { _ => 0.0 }
+        let val_f64 = std.num.parse_f64(parts[1].trim()) ?? 0.0
         let is_focus = parts.len() >= 3 && (parts[2].trim() == "focus" || parts[2].trim() == "1" || parts[2].trim() == "true")
         let verdict = if parts.len() >= 4 { parts[3].trim().clone() } else { "" }
         let custom_color: Option<ui.Color> = if parts.len() >= 5 { parse_hex_color(parts[4]) } else { .None }
@@ -207,7 +207,6 @@ pub fn ReadyChart.draw(
         if n == 0 { return }
 
         let base_bar = lerp_col(pal.ink, pal.paper, 0.58)
-        let muted_bar = lerp_col(pal.rule, pal.paper, 0.35)
 
         if cc.orientation == 0i32 {
             // Horizontal bar layout: label on left, animated bar across middle, value + locked verdict on right.
