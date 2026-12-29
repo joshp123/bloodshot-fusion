@@ -57,8 +57,12 @@ pub fn ChartCard.layout(cc: ChartCard) -> ReadyChart needs { bloodshot.TextHost 
 pub struct ChartCard {
     pub title: str = "Benchmark"
     pub subtitle: str = ""
+    pub axis_note: str = ""
+    pub footnote: str = ""
     pub unit: str = ""
     pub data_spec: str = "Alpha:42;Beta:68;Gamma:94:focus:Fastest;Delta:57"
+    /// Optional 0-based inclusive bar index range to circle with a callout ring (e.g. "0..2").
+    pub ring_range: str = ""
     /// 0 = Horizontal bars, 1 = Vertical columns
     pub orientation: i32 = 0i32
     pub box_width: f32 = 1360.0
@@ -75,8 +79,11 @@ pub struct ChartCard {
 pub fn parse_chart_controls(mut p: bloodshot.FilmParams) -> ChartCard fails { bloodshot.Error } {
     let title = p.text(bloodshot.TextParam { name: "title", initial: "Benchmark", max_bytes: 256 })?
     let subtitle = p.text(bloodshot.TextParam { name: "subtitle", initial: "", max_bytes: 256 })?
+    let axis_note = p.text(bloodshot.TextParam { name: "axis_note", initial: "", max_bytes: 256 })?
+    let footnote = p.text(bloodshot.TextParam { name: "footnote", initial: "", max_bytes: 512 })?
     let unit = p.text(bloodshot.TextParam { name: "unit", initial: "", max_bytes: 32 })?
     let data_spec = p.text(bloodshot.TextParam { name: "data_spec", initial: "Alpha:42;Beta:68;Gamma:94:focus:Fastest;Delta:57", max_bytes: 1024 })?
+    let ring_range = p.text(bloodshot.TextParam { name: "ring_range", initial: "", max_bytes: 32 })?
     let orientation = p.float(bloodshot.FloatParam { name: "orientation", domain: .Look, initial: 0.0, min: 0.0, max: 1.0 })?
     let box_width = p.float(bloodshot.FloatParam { name: "box_width", domain: .Look, initial: 1360.0, min: 480.0, max: 1840.0 })?
     let max_height = p.float(bloodshot.FloatParam { name: "max_height", domain: .Look, initial: 846.0, min: 320.0, max: 1020.0 })?
@@ -89,7 +96,7 @@ pub fn parse_chart_controls(mut p: bloodshot.FilmParams) -> ChartCard fails { bl
     let accent = p.float(bloodshot.FloatParam { name: "accent", domain: .Look, initial: 0.0, min: 0.0, max: 2.0 })?
 
     ChartCard {
-        title, subtitle, unit, data_spec
+        title, subtitle, axis_note, footnote, unit, data_spec, ring_range
         orientation: orientation.to_i32()
         box_width: box_width.to_f32()
         max_height: max_height.to_f32()
@@ -101,6 +108,17 @@ pub fn parse_chart_controls(mut p: bloodshot.FilmParams) -> ChartCard fails { bl
         theme: theme.to_i32()
         accent: accent.to_i32()
     }
+}
+
+priv fn parse_ring_range(spec: str, n: u64) -> Option<(u64, u64)> {
+    let s = spec.trim()
+    if s.is_empty() || n == 0 { return .None }
+    let parts = s.split("..")
+    if parts.len() != 2 { return .None }
+    let lo = std.num.parse_i64(parts[0].trim()) ?? -1
+    let hi = std.num.parse_i64(parts[1].trim()) ?? -1
+    if lo < 0 || hi < lo || hi.to_u64() >= n { return .None }
+    .Some((lo.to_u64(), hi.to_u64()))
 }
 
 priv fn hex_nibble(b: u8) -> i32 {
@@ -199,9 +217,29 @@ pub fn ReadyChart.draw(
             })
             mut_y += 38.0
         }
+        if !cc.axis_note.is_empty() {
+            bloodshot.draw_text(mut v, mut stage, "ch-axis-note", cc.axis_note, bloodshot.TextSpec {
+                x: card.x + pad_x
+                y: mut_y
+                size_pt: 20.0
+                face: DISPLAY_FONT
+                ink: pal.accent
+            })
+            mut_y += 30.0
+        }
         let _ = bloodshot.draw_panel(mut v, "ch-rule", ui.Rect.new(card.x + pad_x, mut_y + 4.0, card.w - 2.0 * pad_x, 3.0), bloodshot.PanelSpec { fill: pal.ink })
         let plot_top = mut_y + 32.0
-        let plot_bottom = card.y + card.h - 44.0
+        let foot_h: f32 = if cc.footnote.is_empty() { 0.0 } else { 38.0 }
+        let plot_bottom = card.y + card.h - 44.0 - foot_h
+        if !cc.footnote.is_empty() {
+            bloodshot.draw_text(mut v, mut stage, "ch-foot", cc.footnote, bloodshot.TextSpec {
+                x: card.x + pad_x
+                y: card.y + card.h - 38.0
+                size_pt: 19.0
+                face: tweet.CHIRP
+                ink: pal.quiet
+            })
+        }
         let plot_h = std.num.max<f32>(120.0, plot_bottom - plot_top)
         let n = rows.len()
         if n == 0 { return }
@@ -356,6 +394,24 @@ pub fn ReadyChart.draw(
                         })
                     }
                 }
+            }
+            // Optional callout ring circling a contiguous bar group (e.g. "0..2").
+            if parse_ring_range(cc.ring_range, n) is .Some((r0, r1)) && cc.reveal > 0.75 {
+                let x0 = plot_left + r0.to_f32() * slot_w + 4.0
+                let x1 = plot_left + (r1 + 1).to_f32() * slot_w - 4.0
+                let max_grp: f32 = 0.0
+                for k in r0..(r1 + 1) {
+                    max_grp = std.num.max<f32>(max_grp, rows[k].value)
+                }
+                let top_y = base_y - col_max_h * (max_grp / max_val) - 52.0
+                let ring_h = (base_y + 48.0) - top_y
+                let ring_r = ui.Rect.new(x0, top_y, x1 - x0, ring_h)
+                let _ = bloodshot.draw_panel(mut v, "ch-ring", ring_r, bloodshot.PanelSpec {
+                    radius: std.num.min<f32>(ring_r.w, ring_r.h) * 0.32
+                    fill: ui.Color { a: 0.06, ..pal.highlight }
+                    border: pal.highlight
+                    border_w: 5.0
+                })
             }
         }
     }

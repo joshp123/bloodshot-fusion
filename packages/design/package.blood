@@ -9,12 +9,14 @@ Package {
     caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
     ffi: Ffi {
         symbols: [
+            "bf_ofx_schema_json",
             "bf_tweet_open",
             "bf_tweet_render",
+            "bf_tweet_render_gpu",
             "bf_tweet_close",
-            "bf_tweet_info",
             "bf_graphic_open",
             "bf_graphic_render",
+            "bf_graphic_render_gpu",
             "bf_graphic_close",
         ]
     }

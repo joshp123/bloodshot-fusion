@@ -55,7 +55,7 @@ priv fn make_graphic_spec(width_px: u32, height_px: u32) -> bloodshot.CanvasSpec
     }
 }
 
-priv fn parse_graphic_params(controls_text: str) -> bloodshot.FilmParams needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+priv fn parse_graphic_params(controls_text: str) -> bloodshot.FilmParams fails { bloodshot.Error } {
     let args: Vec<str> = []
     for line in controls_text.lines() {
         let trimmed = line.trim()
@@ -65,7 +65,6 @@ priv fn parse_graphic_params(controls_text: str) -> bloodshot.FilmParams needs {
         }
     }
     let params = try { bloodshot.FilmParams.parse(args)? } catch { _ => fail bloodshot.err(.InvalidInput, "bad FilmParams") }
-    params.apply_cli_overrides()?
     params
 }
 
@@ -96,8 +95,10 @@ priv fn open_graphic_session(
         .Passage { ready: (PassageCard {}).layout() }
     } else if kind == "speaker" {
         .Speaker { ready: (SpeakerBadge { badge_image: asset_path.clone() }).layout(mips) }
-    } else {
+    } else if kind == "note" {
         .Note { ready: (NoteOverlay {}).layout() }
+    } else {
+        fail bloodshot.err(.InvalidInput, "unknown graphic kind: $kind")
     }
     let scene = bloodshot.Scene<GraphicRig> {
         title: "BF Graphic"
@@ -176,8 +177,10 @@ pub fn bf_graphic_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
                 .Passage { ready: parse_passage_controls(mut p)?.layout() }
             } else if kind == "speaker" {
                 .Speaker { ready: parse_speaker_controls(mut p)?.layout(mips) }
-            } else {
+            } else if kind == "note" {
                 .Note { ready: parse_note_controls(mut p)?.layout() }
+            } else {
+                fail bloodshot.err(.InvalidInput, "unknown graphic kind: $kind")
             }
             let scene = bloodshot.Scene<GraphicRig> {
                 title: "BF Graphic"
@@ -195,6 +198,67 @@ pub fn bf_graphic_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
         } catch {
             e => {
                 std.sys.Stdio.eprintln("bf_graphic_render ($kind): ${e.detail}")
+                2i32
+            }
+        }
+
+        let put_back = GraphicSession { reader: move reader, kind, spec, tl, fonts, images, mips }
+        match std.hot.try_box_put(handle, move put_back) {
+            .None => status
+            .Some(s) => {
+                let GraphicSession { reader: r, .. } = move s
+                r.close()
+                3i32
+            }
+        }
+    }
+}
+
+/// Zero-copy GPU-to-GPU render into caller-owned `dst_mtl_tex` (`id<MTLTexture>`, RGBA16Float linear).
+@export("bf_graphic_render_gpu")
+pub fn bf_graphic_render_gpu(handle: u64, controls: [u8], dst_mtl_tex: u64) -> i32 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        let taken = match std.hot.try_box_take<GraphicSession>(handle) {
+            .Some(s) => move s
+            .None => {
+                std.sys.Stdio.eprintln("bf_graphic_render_gpu: invalid handle")
+                return 1i32
+            }
+        }
+        let GraphicSession { reader, kind, spec, tl, fonts, images, mips } = move taken
+
+        let status: i32 = try {
+            let txt = std.text.from_utf8_slice(controls) catch { _ => fail bloodshot.err(.InvalidInput, "bad controls UTF-8") }
+            let p = parse_graphic_params(txt)?
+            let rig: GraphicRig = if kind == "picture" {
+                .Picture { ready: parse_picture_controls(mut p)?.layout(mips) }
+            } else if kind == "chart" {
+                .Chart { ready: parse_chart_controls(mut p)?.layout() }
+            } else if kind == "passage" {
+                .Passage { ready: parse_passage_controls(mut p)?.layout() }
+            } else if kind == "speaker" {
+                .Speaker { ready: parse_speaker_controls(mut p)?.layout(mips) }
+            } else if kind == "note" {
+                .Note { ready: parse_note_controls(mut p)?.layout() }
+            } else {
+                fail bloodshot.err(.InvalidInput, "unknown graphic kind: $kind")
+            }
+            let scene = bloodshot.Scene<GraphicRig> {
+                title: "BF Graphic"
+                duration_ns: bloodshot.sec(1.0)
+                tl: tl.clone()
+                spec
+                auto_glide: false
+                audio: []
+                images: images.clone()
+                fonts: fonts.clone()
+                rig
+            }
+            reader.render_mtl_texture(scene, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, dst_mtl_tex)?
+            0i32
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bf_graphic_render_gpu ($kind): ${e.detail}")
                 2i32
             }
         }

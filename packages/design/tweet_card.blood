@@ -20,6 +20,10 @@ pub struct TweetCard {
     pub backdrop_mode: BackdropMode = .Clear
     pub backdrop_image: str = ""
     pub include_quoted_tweet: bool = true
+    /// Show the complete quoted tweet without X's 5-line truncation.
+    pub full_quote: bool = false
+    /// Pin the author header at the top of the card while scrolling down.
+    pub pin_author: bool = false
     pub include_picture: bool = true
     pub include_community_note: bool = true
     pub show_view_metrics: bool = true
@@ -110,6 +114,7 @@ pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.Pict
 
     let inc = tweet.Include {
         quoted_tweet: card.include_quoted_tweet
+        full_quote: card.full_quote
         picture: card.include_picture
         community_note: card.include_community_note
         view_metrics: card.show_view_metrics
@@ -144,6 +149,7 @@ pub fn ReadyCard.draw(
     icons: tweet.Icons,
     scroll_frac: f32,
     scroll_vel: f32,
+    pin_author: bool,
     highlight_progress: f32,
     highlight_color: ui.Color,
     mut stage: bloodshot.Stage,
@@ -163,6 +169,15 @@ pub fn ReadyCard.draw(
     rc.look.paint_card(mut stage, mut v, rc.paper, 1.0, more_below, blur_px) { mut stage, mut v =>
         rc.laid.draw(mut stage, mut v, icons, "tweet", rc.paper, scroll_css, rc.scale, highlight_progress, highlight_color)
     }
+    // Optional pinned author header in a clean separate flat layer above the scrolling content.
+    if pin_author && scroll_css > 4.0 {
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+        stage.bleed_begin(v)
+        rc.laid.draw_pinned_header(mut stage, mut v, icons, "tweet", rc.paper, rc.scale)
+        stage.bleed_end(v)
+        stage.layer_effect(rc.look.rounded_mask(stage, rc.paper))
+        stage.layer_end(v)
+    }
 }
 
 /// Parse standard key=value control lines via Bloodshot `FilmParams`.
@@ -174,9 +189,11 @@ pub fn parse_controls(mut p: bloodshot.FilmParams) -> TweetCard fails { bloodsho
     let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: 0.0, min: -960.0, max: 960.0, unit: "px" })?
     let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: -90.0, min: -540.0, max: 540.0, unit: "px" })?
     let corners = p.float(bloodshot.FloatParam { name: "corners", domain: .Look, initial: 18.0, min: 0.0, max: 48.0, unit: "px" })?
-    let backdrop = p.choice(bloodshot.ChoiceParam { name: "backdrop", domain: .Look, initial: "clear", choices: ["clear", "color", "image"] })?
+    let backdrop = p.text(bloodshot.TextParam { name: "backdrop", initial: "clear", max_bytes: 32 })?
     let backdrop_image = p.text(bloodshot.TextParam { name: "backdrop_image", initial: "", max_bytes: 512 })?
     let quote = p.boolean(bloodshot.BoolParam { name: "include_quoted_tweet", initial: true })?
+    let full_quote = p.boolean(bloodshot.BoolParam { name: "full_quote", initial: false })?
+    let pin_author = p.boolean(bloodshot.BoolParam { name: "pin_author", initial: false })?
     let picture = p.boolean(bloodshot.BoolParam { name: "include_picture", initial: true })?
     let note = p.boolean(bloodshot.BoolParam { name: "include_community_note", initial: true })?
     let views = p.boolean(bloodshot.BoolParam { name: "show_view_metrics", initial: true })?
@@ -194,9 +211,11 @@ pub fn parse_controls(mut p: bloodshot.FilmParams) -> TweetCard fails { bloodsho
         pos_x: pos_x.to_f32()
         pos_y: pos_y.to_f32()
         corners: corners.to_f32()
-        backdrop_mode: if backdrop == "image" { .Image } else if backdrop == "color" { .Color } else { .Clear }
+        backdrop_mode: if backdrop == "image" || backdrop == "2" { .Image } else if backdrop == "color" || backdrop == "1" { .Color } else { .Clear }
         backdrop_image
         include_quoted_tweet: quote
+        full_quote
+        pin_author
         include_picture: picture
         include_community_note: note
         show_view_metrics: views

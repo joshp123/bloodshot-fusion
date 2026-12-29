@@ -9,6 +9,7 @@ pub struct CardRig {
     pub icons: tweet.Icons
     pub scroll: f32
     pub scroll_vel: f32
+    pub pin_author: bool
     pub highlight_progress: f32
     pub highlight_color: ui.Color
     pub ground: Option<ui.Color>
@@ -18,7 +19,7 @@ impl bloodshot.Painter for CardRig {
     fn draw(rig: CardRig, _sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         let root = v.style(ui.Style { bg: rig.ground })
         v.stack("frame", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            rig.ready.draw(rig.icons, rig.scroll, rig.scroll_vel, rig.highlight_progress, rig.highlight_color, mut stage, mut v)
+            rig.ready.draw(rig.icons, rig.scroll, rig.scroll_vel, rig.pin_author, rig.highlight_progress, rig.highlight_color, mut stage, mut v)
         }
     }
 }
@@ -61,7 +62,7 @@ priv fn text_of(bytes: [u8]) -> str fails { bloodshot.Error } {
     std.text.from_utf8_slice(bytes) catch { _ => fail bloodshot.err(.InvalidInput, "invalid UTF-8") }
 }
 
-priv fn parse_card_controls(controls_text: str) -> TweetCard needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+priv fn parse_card_controls(controls_text: str) -> TweetCard fails { bloodshot.Error } {
     let args: Vec<str> = []
     for line in controls_text.lines() {
         let trimmed = line.trim()
@@ -71,7 +72,6 @@ priv fn parse_card_controls(controls_text: str) -> TweetCard needs { std.sys.Env
         }
     }
     let params = try { bloodshot.FilmParams.parse(args)? } catch { _ => fail bloodshot.err(.InvalidInput, "bad FilmParams") }
-    params.apply_cli_overrides()?
     parse_controls(mut params)?
 }
 
@@ -113,7 +113,7 @@ priv fn open_session(
         audio: []
         images: images.clone()
         fonts: fonts.clone()
-        rig: CardRig { ready: ready.clone(), icons: assets.icons.clone(), scroll: 0.0, scroll_vel: 0.0, highlight_progress: 0.0, highlight_color: tweet_highlight_color(0i32), ground: .None }
+        rig: CardRig { ready: ready.clone(), icons: assets.icons.clone(), scroll: 0.0, scroll_vel: 0.0, pin_author: false, highlight_progress: 0.0, highlight_color: tweet_highlight_color(0i32), ground: .None }
     }
     let reader = bloodshot.SceneReader.open(scene, spec)?
     TweetSession {
@@ -142,6 +142,7 @@ priv fn card_layout_eq(a: TweetCard, b: TweetCard) -> bool {
         && a.backdrop_mode == b.backdrop_mode
         && a.backdrop_image == b.backdrop_image
         && a.include_quoted_tweet == b.include_quoted_tweet
+        && a.full_quote == b.full_quote
         && a.include_picture == b.include_picture
         && a.include_community_note == b.include_community_note
         && a.show_view_metrics == b.show_view_metrics
@@ -254,6 +255,7 @@ pub fn bf_tweet_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
                         icons: icons.clone()
                         scroll: q_card.scroll
                         scroll_vel: q_card.scroll_vel
+                        pin_author: q_card.pin_author
                         highlight_progress: q_card.highlight_progress
                         highlight_color: tweet_highlight_color(q_card.highlight_accent)
                         ground
@@ -288,6 +290,132 @@ pub fn bf_tweet_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
                         0i32
                     } catch {
                         e => { std.sys.Stdio.eprintln("bf_tweet_render: ${e.detail}"); 2i32 }
+                    }
+                }
+            }
+        }
+
+        let put_back = TweetSession {
+            reader: move mut_reader
+            spec, tl, fonts, images, post, icons, posts_dir, backdrop_image
+            last_card: move mut_last
+            ready: move mut_ready
+            size_changes: mut_size_changes
+        }
+        match std.hot.try_box_put(handle, move put_back) {
+            .None => status
+            .Some(s) => {
+                let TweetSession { reader: r, .. } = move s
+                r.close()
+                3i32
+            }
+        }
+    }
+}
+
+/// Zero-copy GPU-to-GPU render into caller-owned `dst_mtl_tex` (`id<MTLTexture>`, RGBA16Float linear).
+/// Never reads pixels back to CPU memory.
+@export("bf_tweet_render_gpu")
+pub fn bf_tweet_render_gpu(handle: u64, controls: [u8], dst_mtl_tex: u64) -> i32 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        let taken = match std.hot.try_box_take<TweetSession>(handle) {
+            .Some(s) => move s
+            .None => {
+                std.sys.Stdio.eprintln("bf_tweet_render_gpu: invalid or busy handle")
+                return 1i32
+            }
+        }
+        let TweetSession {
+            reader, spec, tl, fonts, images, post, icons, posts_dir, backdrop_image, last_card, ready, size_changes,
+        } = move taken
+
+        let mut_reader = move reader
+        let mut_last = move last_card
+        let mut_ready = move ready
+        let mut_size_changes = size_changes
+        let parsed: Result<TweetCard, str> = try {
+            .Ok(parse_card_controls(text_of(controls)?)?)
+        } catch {
+            e => .Err(e.detail)
+        }
+        let status: i32 = match parsed {
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bf_tweet_render_gpu: $msg")
+                2i32
+            }
+            .Ok(card) => {
+                let q_size = (card.text_size * 2.0 + 0.5).floor() * 0.5
+                let q_card = TweetCard { text_size: q_size, ..card }
+                let need_reopen = false
+                if !card_layout_eq(q_card, mut_last) {
+                    if q_card.text_size != mut_last.text_size {
+                        mut_size_changes += 1u32
+                    }
+                    let shelf = tweet.PictureShelf { images: images.clone() }
+                    let eff_card = TweetCard {
+                        backdrop_image: if q_card.backdrop_image.is_empty() { backdrop_image.clone() } else { q_card.backdrop_image.clone() }
+                        ..q_card
+                    }
+                    mut_ready = eff_card.layout(post, mut shelf)
+                    mut_last = eff_card
+                    if mut_size_changes >= 5u32 {
+                        need_reopen = true
+                        mut_size_changes = 0u32
+                    }
+                }
+                let ground: Option<ui.Color> = match mut_last.backdrop_mode {
+                    .Color => .Some(mut_ready.look.backdrop_color)
+                    _ => .None
+                }
+                let scene = bloodshot.Scene<CardRig> {
+                    title: "BF Tweet"
+                    duration_ns: bloodshot.sec(1.0)
+                    tl: tl.clone()
+                    spec
+                    auto_glide: false
+                    audio: []
+                    images: images.clone()
+                    fonts: fonts.clone()
+                    rig: CardRig {
+                        ready: mut_ready.clone()
+                        icons: icons.clone()
+                        scroll: q_card.scroll
+                        scroll_vel: q_card.scroll_vel
+                        pin_author: q_card.pin_author
+                        highlight_progress: q_card.highlight_progress
+                        highlight_color: tweet_highlight_color(q_card.highlight_accent)
+                        ground
+                    }
+                }
+                if need_reopen {
+                    let old_r = move mut_reader
+                    old_r.close()
+                    let reopened: Result<bloodshot.SceneReader, str> = try {
+                        .Ok(bloodshot.SceneReader.open(scene.clone(), spec)?)
+                    } catch {
+                        e => .Err(e.detail)
+                    }
+                    match move reopened {
+                        .Ok(nr) => {
+                            mut_reader = move nr
+                            try {
+                                mut_reader.render_mtl_texture(scene, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, dst_mtl_tex)?
+                                0i32
+                            } catch {
+                                e => { std.sys.Stdio.eprintln("bf_tweet_render_gpu: ${e.detail}"); 2i32 }
+                            }
+                        }
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("bf_tweet_render_gpu reopen failed: $msg")
+                            return 4i32
+                        }
+                    }
+                } else {
+                    try {
+                        mut_reader.render_mtl_texture(scene, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, dst_mtl_tex)?
+                        0i32
+                    } catch {
+                        e => { std.sys.Stdio.eprintln("bf_tweet_render_gpu: ${e.detail}"); 2i32 }
                     }
                 }
             }

@@ -52,6 +52,7 @@ pub struct Post {
 @derive(Copy)
 pub struct Include {
     pub quoted_tweet: bool = true
+    pub full_quote: bool = false
     pub picture: bool = true
     pub community_note: bool = true
     pub view_metrics: bool = true
@@ -172,14 +173,14 @@ priv fn Post.resolve_paths(mut post: Post, folder: str) needs { std.sys.Fs } {
     }
 }
 
-priv struct TrackedLine {
+pub struct TrackedLine {
     pub text: str
     pub start_off: u64
     pub end_off: u64
 }
 
 /// Greedy word wrap with exact byte offsets per line so phrase highlights track across wraps.
-priv fn wrap_tracked(text: str, width: f32, size: f32) -> Vec<TrackedLine> needs { bloodshot.TextHost } {
+pub fn wrap_tracked(text: str, width: f32, size: f32) -> Vec<TrackedLine> needs { bloodshot.TextHost } {
     let lines: Vec<TrackedLine> = []
     let cursor: u64 = 0
     for paragraph in text.split("\n") {
@@ -317,7 +318,7 @@ priv fn Tweet.byline(mut t: Tweet, post: Post, x: f32, y: f32) needs { bloodshot
     let _ = t.line(meta, after_badge + 4.0, y, 15.0, CHIRP, QUIET_INK)
 }
 
-priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, highlight_phrase: str, mut shelf: PictureShelf) -> f32 needs { bloodshot.TextHost, MipHost } {
+priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, highlight_phrase: str, full_quote: bool, mut shelf: PictureShelf) -> f32 needs { bloodshot.TextHost, MipHost } {
     let left = PAD + 12.0
     let inner = t.width - 2.0 * left
     if !post.avatar.is_empty() {
@@ -326,11 +327,11 @@ priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, highlight_phrase: st
     t.byline(post, left + 28.0, top + 14.0)
     let y0 = top + 40.0
     let lines = wrap_tracked(post.text, inner, 15.0)
-    let shown = std.num.min<u64>(lines.len(), QUOTE_LINE_LIMIT)
+    let shown = if full_quote { lines.len() } else { std.num.min<u64>(lines.len(), QUOTE_LINE_LIMIT) }
     t.emit_highlights(post.text, lines, shown, left, y0, 20.0, 15.0, highlight_phrase)
     let y = y0
     for i in 0..shown {
-        let cut = i + 1 == shown && lines.len() > shown
+        let cut = !full_quote && i + 1 == shown && lines.len() > shown
         let text = if cut { "${lines[i].text.trim()}…" } else { lines[i].text.clone() }
         t.styled_line(text, left, y, 15.0)
         y += 20.0
@@ -397,7 +398,9 @@ priv fn Tweet.metrics(mut t: Tweet, post: Post, top: f32) -> f32 needs { bloodsh
     if !post.time.is_empty() || !post.day.is_empty() || !post.views.is_empty() {
         let x = PAD
         if !post.time.is_empty() && !post.day.is_empty() {
-            x = t.line("${post.time} · ${post.day} 2026", x, y, 15.0, CHIRP, QUIET_INK)
+            let has_year = post.day.contains("202") || post.day.contains("201")
+            let date_str = if has_year { "${post.time} · ${post.day}" } else { "${post.time} · ${post.day} 2026" }
+            x = t.line(date_str, x, y, 15.0, CHIRP, QUIET_INK)
             if !post.views.is_empty() {
                 x = t.line(" · ", x, y, 15.0, CHIRP, QUIET_INK)
             }
@@ -482,7 +485,7 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
     t.quote_top = y + 12.0
     if include.quoted_tweet && !post.quoted.is_empty() {
         for quoted in post.quoted {
-            y = t.quote_box(quoted, y + 12.0, highlight_phrase, mut shelf)
+            y = t.quote_box(quoted, y + 12.0, highlight_phrase, include.full_quote, mut shelf)
         }
     }
 
@@ -493,6 +496,30 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
 
     t.height = if include.view_metrics { t.metrics(post, y + 14.0) } else { y + 16.0 }
     t
+}
+
+/// Draw a styled panel at signed coordinates (`r.x`, `r.y` may be negative when scrolled above the viewport).
+/// Unlike `bloodshot.draw_panel` (which uses `ui.Pad.ltrb` and clamps negative offsets to 0),
+/// `stage.place_at` preserves negative positions so scrolled quote borders and rules clip cleanly at the card edge.
+priv fn draw_signed_panel(
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    key: str,
+    r: ui.Rect,
+    spec: bloodshot.PanelSpec,
+) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let place = stage.place_at(mut v, "$key-at", r)
+    let st = v.style(ui.Style {
+        bg: if spec.fill.a > 0.0 { .Some(spec.fill) } else { .Some(ui.Color.clear()) }
+        radius: spec.radius
+        corners: .Squircle
+        border: if spec.border_w > 0.0 { .Some(spec.border) } else { .None }
+        border_w: spec.border_w
+    })
+    let body = v.open_stack(key, ui.Box { style: st, w: ui.Sizing.Fixed { pt: r.w }, h: ui.Sizing.Fixed { pt: r.h } })
+    v.end(move body)
+    v.end(move place)
 }
 
 /// Draw the visible portion of `t` inside `window`, scrolled down by `scroll_css` CSS px.
@@ -521,8 +548,8 @@ pub fn Tweet.draw(
                     let seg_p = std.num.clamp<f32>((hl_p - frac_lo) / span, 0.0, 1.0)
                     if seg_p > 0.005 {
                         let sweep = ui.Rect.new(rect.x, rect.y, rect.w * seg_p, rect.h)
-                        panel(mut stage, mut v, "$key-hl-$i", place.rect(sweep), ui.Style {
-                            radius: radius * scale, corners: .Squircle, bg: .Some(highlight_color)
+                        draw_signed_panel(mut stage, mut v, "$key-hl-$i", place.rect(sweep), bloodshot.PanelSpec {
+                            radius: radius * scale, fill: highlight_color
                         })
                     }
                 }
@@ -555,29 +582,29 @@ pub fn Tweet.draw(
             }
             .FillBox { rect, radius, ink } => {
                 if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
-                    panel(mut stage, mut v, "$key-$i", place.rect(rect), ui.Style {
-                        radius: radius * scale, corners: .Squircle, bg: .Some(ink)
+                    draw_signed_panel(mut stage, mut v, "$key-$i", place.rect(rect), bloodshot.PanelSpec {
+                        radius: radius * scale, fill: ink
                     })
                 }
             }
             .Outline { rect, radius } => {
                 if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
-                    panel(mut stage, mut v, "$key-$i", place.rect(rect), ui.Style {
-                        radius: radius * scale, corners: .Squircle, border_w: std.num.max<f32>(1.0, scale), bg: .Some(ui.Color.clear()), border: .Some(RULE_INK)
+                    draw_signed_panel(mut stage, mut v, "$key-$i", place.rect(rect), bloodshot.PanelSpec {
+                        radius: radius * scale, border: RULE_INK, border_w: std.num.max<f32>(1.0, scale)
                     })
                 }
             }
             .Bar { rect } => {
                 if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
-                    panel(mut stage, mut v, "$key-$i", place.rect(rect), ui.Style {
-                        radius: 1.5 * scale, corners: .Squircle, bg: .Some(RULE_INK)
+                    draw_signed_panel(mut stage, mut v, "$key-$i", place.rect(rect), bloodshot.PanelSpec {
+                        radius: 1.5 * scale, fill: RULE_INK
                     })
                 }
             }
             .Rule { rect } => {
                 if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
-                    panel(mut stage, mut v, "$key-$i", place.rect(rect), ui.Style {
-                        bg: .Some(RULE_INK)
+                    draw_signed_panel(mut stage, mut v, "$key-$i", place.rect(rect), bloodshot.PanelSpec {
+                        fill: RULE_INK
                     })
                 }
             }
@@ -590,12 +617,54 @@ pub fn Tweet.draw(
     }
 }
 
-priv fn panel(mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, rect: ui.Rect, look: ui.Style) {
-    let place = stage.place_at(mut v, "$key-at", rect)
-    let style = v.style(look)
-    let body = v.open_stack(key, ui.Box { style, w: ui.Sizing.Fixed { pt: rect.w }, h: ui.Sizing.Fixed { pt: rect.h } })
-    v.end(move body)
-    v.end(move place)
+/// Draw ONLY the author header marks (marks with `y < header_bottom`) pinned at the top of `window`.
+pub fn Tweet.draw_pinned_header(
+    t: Tweet,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    icons: Icons,
+    key: str,
+    window: ui.Rect,
+    scale: f32,
+) {
+    let place = Placement { x: window.x, y: window.y, scale }
+    let hdr_h = t.header_bottom * scale
+    let _ = bloodshot.draw_panel(mut v, "$key-pin-bg", ui.Rect.new(window.x, window.y, window.w, hdr_h), bloodshot.PanelSpec {
+        fill: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    })
+    let _ = bloodshot.draw_panel(mut v, "$key-pin-rule", ui.Rect.new(window.x, window.y + hdr_h - 1.5, window.w, 1.5), bloodshot.PanelSpec {
+        fill: RULE_INK
+    })
+    for i in 0..std.num.min<u64>(t.marks.len(), 6) {
+        match t.marks[i] {
+            .Line { text, x, y, size, face, ink } => {
+                if y < t.header_bottom - 4.0 && !text.is_empty() {
+                    bloodshot.draw_text(mut v, mut stage, "$key-pin-$i", text, bloodshot.TextSpec {
+                        x: place.x + x * scale
+                        y: place.y + y * scale
+                        size_pt: size * scale
+                        face
+                        ink
+                    })
+                }
+            }
+            .Image { mips, rect } => {
+                if rect.y < t.header_bottom - 4.0 {
+                    let dst = place.rect(rect)
+                    let px_scale = stage.output.scale.factor().to_f32()
+                    let dst_px = dst.w * px_scale
+                    let slot = if mips.native_w >= dst_px * 3.2 { mips.quarter } else if mips.native_w >= dst_px * 1.6 { mips.half } else { mips.full }
+                    stage.image(slot, dst, 1.0)
+                }
+            }
+            .Icon { icon, rect, ink } => {
+                if rect.y < t.header_bottom - 4.0 {
+                    icons.draw(mut stage, mut v, icon, place.rect(rect), ink)
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 @derive(Copy)

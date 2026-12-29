@@ -53,43 +53,6 @@ pub fn parse_passage_controls(mut p: bloodshot.FilmParams) -> PassageCard fails 
     }
 }
 
-priv struct WrappedLine {
-    pub text: str
-    pub start_off: u64
-    pub end_off: u64
-}
-
-priv fn wrap_tracked(text: str, width: f32, size: f32) -> Vec<WrappedLine> needs { bloodshot.TextHost } {
-    let lines: Vec<WrappedLine> = []
-    let cursor: u64 = 0
-    for para in text.split("\n") {
-        let line = ""
-        let line_start = cursor
-        let para_pos = cursor
-        let first = true
-        for word in para.split(" ") {
-            let word_len = word.len()
-            let longer = if first { word.clone() } else { "$line $word" }
-            if !first && bloodshot.exact_advance(longer, size, tweet.CHIRP) > width {
-                lines.push(WrappedLine { text: move line, start_off: line_start, end_off: para_pos })
-                line = word.clone()
-                line_start = para_pos + 1
-            } else {
-                line = move longer
-            }
-            if first {
-                para_pos += word_len
-                first = false
-            } else {
-                para_pos += 1 + word_len
-            }
-        }
-        lines.push(WrappedLine { text: move line, start_off: line_start, end_off: para_pos })
-        cursor = para_pos + 1
-    }
-    lines
-}
-
 @derive(Copy)
 pub struct HighlightRect {
     pub x_rel: f32
@@ -109,7 +72,7 @@ pub fn PassageCard.layout(pc: PassageCard) -> ReadyPassage needs { bloodshot.Tex
     let clean_text = pc.quote_text.replace("\\n", "\n")
     let pad_x: f32 = 64.0
     let inner_w = std.num.max<f32>(240.0, pc.box_width - 2.0 * pad_x)
-    let wrapped = wrap_tracked(clean_text, inner_w, pc.text_size)
+    let wrapped = tweet.wrap_tracked(clean_text, inner_w, pc.text_size)
     let lines: Vec<str> = []
     let highlights: Vec<HighlightRect> = []
     let hl_range: Option<(u64, u64)> = match tweet.find_sub_byte(clean_text, pc.highlight_phrase) {
@@ -135,6 +98,22 @@ pub fn PassageCard.layout(pc: PassageCard) -> ReadyPassage needs { bloodshot.Tex
         }
     }
     ReadyPassage { card: pc.clone(), lines, highlights }
+}
+
+priv fn draw_signed_rect(
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    key: str,
+    r: ui.Rect,
+    radius: f32,
+    fill: ui.Color,
+) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let place = stage.place_at(mut v, "$key-at", r)
+    let st = v.style(ui.Style { bg: .Some(fill), radius, corners: .Squircle })
+    let body = v.open_stack(key, ui.Box { style: st, w: ui.Sizing.Fixed { pt: r.w }, h: ui.Sizing.Fixed { pt: r.h } })
+    v.end(move body)
+    v.end(move place)
 }
 
 pub fn ReadyPassage.draw(
@@ -169,10 +148,7 @@ pub fn ReadyPassage.draw(
 
     look.paint_card(mut stage, mut v, card, 1.0, more_below, blur_px) { mut stage, mut v =>
         let base_y = card.y + pad_y - scroll_px
-        let _ = bloodshot.draw_panel(mut v, "ps-bar", ui.Rect.new(card.x + 34.0, base_y, 6.0, content_h - 2.0 * pad_y), bloodshot.PanelSpec {
-            radius: 3.0
-            fill: pal.accent
-        })
+        draw_signed_rect(mut stage, mut v, "ps-bar", ui.Rect.new(card.x + 34.0, base_y, 6.0, content_h - 2.0 * pad_y), 3.0, pal.accent)
         let mut_y = base_y
         if has_meta {
             let meta_line = if !pc.source_title.is_empty() && !pc.author.is_empty() {
@@ -201,10 +177,7 @@ pub fn ReadyPassage.draw(
                 if seg_p <= 0.005 { continue }
                 let ly = mut_y + h.y_idx.to_f32() * line_h
                 if ly + line_h < card.y - 40.0 || ly > card.y + card.h + 40.0 { continue }
-                let _ = bloodshot.draw_panel(mut v, "hl-$k", ui.Rect.new(card.x + pad_x + h.x_rel, ly - 2.0, h.w_full * seg_p, pc.text_size * 1.18), bloodshot.PanelSpec {
-                    radius: 6.0
-                    fill: ui.Color { a: 0.72, ..pal.highlight }
-                })
+                draw_signed_rect(mut stage, mut v, "hl-$k", ui.Rect.new(card.x + pad_x + h.x_rel, ly - 2.0, h.w_full * seg_p, pc.text_size * 1.18), 6.0, ui.Color { a: 0.72, ..pal.highlight })
             }
         }
 

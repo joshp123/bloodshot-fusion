@@ -1,13 +1,15 @@
-/// Bloodshot Fusion CLI (`bf`): compiled Blood binary interfacing directly with DaVinci Resolve.
+/// Bloodshot Fusion CLI (`bf`): compiled Blood binary interfacing directly with DaVinci Resolve
+/// via Blackmagic's native Lua engine (`fuscript -l lua`) — zero Python anywhere.
 /// Subcommands:
 ///   bf templates --out <dir> [--ofx-id <reg_id>]
 ///   bf sync --id <stable_id> --url <id> --posts <dir> --fonts <dir> [--after <id>] [--transition <name>] ...
+///   bf apply --spec <manifest.json>
 ///   bf inspect --id <stable_or_unique_id>
-///   bf patch --id <stable_or_unique_id> [--text-size N] [--box-width N] ...
+///   bf patch --id <stable_or_unique_id> [--set Key=Val ...] [--text-size N] [--box-width N] ...
 ///   bf list
 ///   bf render-tests --posts <dir> --fonts <dir> --out <dir>
-///   bf apply --spec <manifest.json>
-///   bf proof-taxes --posts <dir> --fonts <dir> --deliver <dir>
+///   bf proof-taxes --posts <dir> --fonts <dir> --deliver <dir> [--delete-after]
+///   bf proof-design-system --posts <dir> --fonts <dir> --deliver <dir> [--delete-after]
 namespace resolve_cli
 
 priv fn say(msg: str) needs { std.sys.Stdio } {
@@ -47,18 +49,16 @@ priv fn cmd_templates(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails 
         std.sys.Fs.make_dir_all(gen_dir)?
         std.sys.Fs.make_dir_all(fx_dir)?
         std.sys.Fs.make_dir_all(tr_dir)?
-        std.sys.write_text("$gen_dir/BF Tweet.setting", tweet_generator_setting(ofx_id))?
-        std.sys.write_text("$gen_dir/BF Picture.setting", picture_generator_setting())?
-        std.sys.write_text("$gen_dir/BF Chart.setting", chart_generator_setting())?
-        std.sys.write_text("$gen_dir/BF Passage.setting", passage_generator_setting())?
-        std.sys.write_text("$gen_dir/BF Speaker.setting", speaker_generator_setting())?
-        std.sys.write_text("$gen_dir/BF Note.setting", note_generator_setting())?
+        for pdef in design.ofx_plugins() {
+            let override_id: view str = if pdef.kind == "tweet" { ofx_id } else { "" }
+            std.sys.write_text("$gen_dir/${pdef.template_name}.setting", generator_setting_from_schema(pdef, override_id))?
+        }
         std.sys.write_text("$fx_dir/BF Tweet.setting", tweet_effect_setting(ofx_id))?
         std.sys.write_text("$tr_dir/BF Scroll Reveal.setting", scroll_reveal_transition_setting())?
     } catch {
         _ => fail bloodshot.err(.Io, "failed to write templates under $out_dir")
     }
-    say("Wrote all 6 Fusion Generators (Tweet, Picture, Chart, Passage, Speaker, Note) + Effect + Scroll Reveal Transition under $out_dir")
+    say("Wrote all 6 schema-driven Fusion Generators (Tweet, Picture, Chart, Passage, Speaker, Note) + Effect + Scroll Reveal Transition under $out_dir")
 }
 
 priv fn cmd_sync(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
@@ -89,10 +89,13 @@ priv fn cmd_sync(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.En
             corners: parse_f32_or(arg_value(args, "--corners", "18"), 18.0)
             backdrop_mode: .Clear
             include_quoted_tweet: arg_value(args, "--quote", "true") != "false"
+            full_quote: arg_value(args, "--full-quote", "false") == "true"
+            pin_author: arg_value(args, "--pin-author", "false") == "true"
             include_picture: arg_value(args, "--picture", "true") != "false"
             include_community_note: arg_value(args, "--note", "true") != "false"
             show_view_metrics: arg_value(args, "--views", "true") != "false"
             scroll: parse_f32_or(arg_value(args, "--scroll", "0"), 0.0)
+            highlight_phrase: arg_value(args, "--highlight", "")
         }
         track: parse_i64_or(arg_value(args, "--track", "2"), 2).to_u32()
         at_frame: parse_i64_or(arg_value(args, "--frame", "0"), 0)
@@ -109,129 +112,133 @@ priv fn cmd_sync(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.En
 priv fn cmd_inspect(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
     let target_id = arg_value(args, "--id", "")
     if target_id.is_empty() { fail bloodshot.err(.Cli, "inspect requires --id <stableId|uniqueId>") }
-    let script = """
-import json
-tl = project.GetCurrentTimeline()
-assert tl, "No active timeline"
-target = ${std.json.encode(target_id)}
-
-def find_tweet_clip(tid):
-    by_uid = tl.GetItemsByUniqueIds([tid]) or []
-    candidates = list(by_uid)
-    if not candidates:
-        for ti in range(1, tl.GetTrackCount("video") + 1):
-            candidates.extend(tl.GetItemListInTrack("video", ti) or [])
-    for clip in candidates:
-        comp = clip.GetFusionCompByIndex(1) if clip.GetFusionCompCount() > 0 else None
-        if comp is None:
-            fxs = clip.GetEffects("fusion") or []
-            comp = fxs[0].GetFusionComp() if fxs else None
-        if comp is None:
-            continue
-        node = next((t for t in comp.GetToolList(False).values() if t.Name.startswith("BFTweet")), None)
-        if node is None:
-            continue
-        if by_uid:
-            return clip, comp, node
-        raw = node.GetInput("Comments") or ""
-        if isinstance(raw, str) and raw.startswith("BF_SYNC:"):
-            try:
-                if json.loads(raw[len("BF_SYNC:"):]).get("id") == tid:
-                    return clip, comp, node
-            except Exception:
-                pass
-    return None, None, None
-
-clip, comp, node = find_tweet_clip(target)
-assert clip is not None, f"Tweet clip '{target}' not found"
-params = {}
-for k in ["InputTweetURL", "InputBoxWidth", "InputTextSize", "InputMaxHeight", "InputPosX", "InputPosY", "InputCorners", "InputScroll", "InputIncludeQuote", "InputIncludePicture", "InputIncludeNote", "InputShowViews", "InputBackdrop", "InputBackdropImage", "InputColorSpace", "InputCompositeOver"]:
-    params[k] = node.GetInput(k)
-result = {"uniqueId": clip.GetUniqueId(), "name": clip.GetName(), "start": clip.GetStart(), "end": clip.GetEnd(), "duration": clip.GetDuration(), "markers": clip.GetMarkers(), "params": params}
+    let lua = """
+local tl = project:GetCurrentTimeline()
+assert(tl, "No active timeline")
+local target = ${lua_quote(target_id)}
+local clip, comp, node, sync_meta = nil, nil, nil, nil
+for tr = 1, (tl:GetTrackCount("video") or 0) do
+  for _, it in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
+    for ci = 1, (it:GetFusionCompCount() or 0) do
+      local c = it:GetFusionCompByIndex(ci)
+      if c then
+        for _, t in pairs(c:GetToolList(false) or {}) do
+          if t.Name:sub(1, 2) == "BF" then
+            local cm = t:GetInput("Comments")
+            local meta = (type(cm) == "string" and cm:sub(1, 8) == "BF_SYNC:") and from_json(cm:sub(9)) or nil
+            if it:GetUniqueId() == target or (meta and meta.id == target) then
+              clip, comp, node, sync_meta = it, c, t, meta
+              break
+            end
+          end
+        end
+      end
+      if clip then break end
+    end
+    if clip then break end
+  end
+  if clip then break end
+end
+assert(clip and node, "Bloodshot generator clip '" .. target .. "' not found")
+local inputs = {}
+for k, inp in pairs(node:GetInputList() or {}) do
+  local attrs = inp:GetAttrs()
+  local iname = attrs and attrs.INPS_ID or tostring(k)
+  if iname:sub(1, 5) == "Input" then
+    inputs[iname] = node:GetInput(iname)
+  end
+end
+result = {
+  uniqueId = clip:GetUniqueId(), name = clip:GetName(), tool = node.Name,
+  syncId = sync_meta and sync_meta.id or nil,
+  start = clip:GetStart(), end_frame = clip:GetEnd(), duration = clip:GetDuration(),
+  inputs = inputs,
+}
 """
-    let out = run_resolve_script(script, false, 20u32)?
-    say(out)
+    say(run_resolve_lua(lua)?)
 }
 
 priv fn cmd_patch(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
     let target_id = arg_value(args, "--id", "")
     if target_id.is_empty() { fail bloodshot.err(.Cli, "patch requires --id <stableId|uniqueId>") }
-    let patch_lines: Vec<str> = []
-    let pairs: Vec<(str, str, str)> = [
-        ("--box-width", "InputBoxWidth", "float"),
-        ("--text-size", "InputTextSize", "float"),
-        ("--max-height", "InputMaxHeight", "float"),
-        ("--pos-x", "InputPosX", "float"),
-        ("--pos-y", "InputPosY", "float"),
-        ("--corners", "InputCorners", "float"),
-        ("--scroll", "InputScroll", "float"),
-        ("--quote", "InputIncludeQuote", "bool"),
-        ("--picture", "InputIncludePicture", "bool"),
-        ("--note", "InputIncludeNote", "bool"),
-        ("--views", "InputShowViews", "bool"),
-        ("--backdrop", "InputBackdrop", "int"),
+    let patches: Vec<str> = []
+    let num_flags: Vec<(str, str)> = [
+        ("--box-width", "InputBoxWidth"), ("--text-size", "InputTextSize"), ("--max-height", "InputMaxHeight"),
+        ("--pos-x", "InputPosX"), ("--pos-y", "InputPosY"), ("--corners", "InputCorners"),
+        ("--scroll", "InputScroll"), ("--zoom", "InputZoom"), ("--reveal", "InputReveal"), ("--focus", "InputFocus"),
     ]
-    for (flag, param, kind) in pairs {
+    for (flag, key) in num_flags {
         let v = arg_value(args, flag, "")
         if !v.is_empty() {
-            if kind == "bool" {
-                let b = if v == "true" || v == "1" { "1" } else { "0" }
-                patch_lines.push("    node.SetInput(\"$param\", $b)")
-            } else if kind == "int" {
-                patch_lines.push("    node.SetInput(\"$param\", int($v))")
-            } else {
-                patch_lines.push("    node.SetInput(\"$param\", float($v))")
-            }
+            let parsed = std.num.parse_f64(v) catch { _ => fail bloodshot.err(.Cli, "invalid numeric value for $flag: $v") }
+            patches.push("\"$key\":$parsed")
         }
     }
-    if patch_lines.is_empty() {
-        fail bloodshot.err(.Cli, "patch requires at least one parameter flag (e.g. --text-size 48 --views false)")
+    let bool_flags: Vec<(str, str)> = [
+        ("--quote", "InputIncludeQuote"), ("--full-quote", "InputFullQuote"), ("--pin-author", "InputPinAuthor"),
+        ("--picture", "InputIncludePicture"), ("--note", "InputIncludeNote"), ("--views", "InputShowViews"),
+    ]
+    for (flag, key) in bool_flags {
+        let v = arg_value(args, flag, "")
+        if !v.is_empty() {
+            let iv = if v == "true" || v == "1" { 1i32 } else { 0i32 }
+            patches.push("\"$key\":$iv")
+        }
     }
-    let body = join_lines(patch_lines)
-    let script = """
-import json
-tl = project.GetCurrentTimeline()
-assert tl, "No active timeline"
-target = ${std.json.encode(target_id)}
-
-clip = comp = node = None
-by_uid = tl.GetItemsByUniqueIds([target]) or []
-candidates = list(by_uid)
-if not candidates:
-    for ti in range(1, tl.GetTrackCount("video") + 1):
-        candidates.extend(tl.GetItemListInTrack("video", ti) or [])
-for cand in candidates:
-    c = cand.GetFusionCompByIndex(1) if cand.GetFusionCompCount() > 0 else None
-    if c is None:
-        fxs = cand.GetEffects("fusion") or []
-        c = fxs[0].GetFusionComp() if fxs else None
-    if c is None:
-        continue
-    n = next((t for t in c.GetToolList(False).values() if t.Name.startswith("BFTweet")), None)
-    if n is None:
-        continue
-    if by_uid:
-        clip, comp, node = cand, c, n
-        break
-    raw = n.GetInput("Comments") or ""
-    if isinstance(raw, str) and raw.startswith("BF_SYNC:"):
-        try:
-            if json.loads(raw[len("BF_SYNC:"):]).get("id") == target:
-                clip, comp, node = cand, c, n
-                break
-        except Exception:
-            pass
-
-assert clip is not None and comp is not None and node is not None, f"Tweet clip '{target}' not found"
-comp.Lock()
-try:
-$body
-finally:
-    comp.Unlock()
-result = {"uniqueId": clip.GetUniqueId(), "start": clip.GetStart(), "end": clip.GetEnd(), "duration": clip.GetDuration(), "textSize": node.GetInput("InputTextSize"), "boxWidth": node.GetInput("InputBoxWidth"), "showViews": node.GetInput("InputShowViews")}
+    let hl = arg_value(args, "--highlight", "")
+    if !hl.is_empty() {
+        patches.push("\"InputHighlightPhrase\":${std.json.encode(hl)}")
+    }
+    if patches.is_empty() { fail bloodshot.err(.Cli, "patch requires at least one parameter flag") }
+    let patch_json = "{${join_lines_comma(patches)}}"
+    let lua = """
+local tl = project:GetCurrentTimeline()
+assert(tl, "No active timeline")
+local target = ${lua_quote(target_id)}
+local patch = from_json(${lua_quote(patch_json)}) or {}
+local clip, comp, node = nil, nil, nil
+for tr = 1, (tl:GetTrackCount("video") or 0) do
+  for _, it in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
+    for ci = 1, (it:GetFusionCompCount() or 0) do
+      local c = it:GetFusionCompByIndex(ci)
+      if c then
+        for _, t in pairs(c:GetToolList(false) or {}) do
+          if t.Name:sub(1, 2) == "BF" then
+            local cm = t:GetInput("Comments")
+            local meta = (type(cm) == "string" and cm:sub(1, 8) == "BF_SYNC:") and from_json(cm:sub(9)) or nil
+            if it:GetUniqueId() == target or (meta and meta.id == target) then
+              clip, comp, node = it, c, t; break
+            end
+          end
+        end
+      end
+      if clip then break end
+    end
+    if clip then break end
+  end
+  if clip then break end
+end
+assert(clip and node, "Bloodshot generator clip '" .. target .. "' not found")
+comp:Lock()
+local ok, err = pcall(function()
+  for k, v in pairs(patch) do node:SetInput(k, v) end
+end)
+comp:Unlock()
+if not ok then error(err) end
+local readback = {}
+for k, _ in pairs(patch) do readback[k] = node:GetInput(k) end
+result = { uniqueId = clip:GetUniqueId(), tool = node.Name, patched = readback }
 """
-    let out = run_resolve_script(script, false, 20u32)?
-    say(out)
+    say(run_resolve_lua(lua)?)
+}
+
+priv fn join_lines_comma(items: Vec<str>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out = "$out," }
+        out = "$out${items[i]}"
+    }
+    out
 }
 
 priv fn cmd_list() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
@@ -244,7 +251,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
     ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost
 } {
     if args.len() < 1 {
-        say("usage: bf <templates|sync|inspect|patch|list|apply|render-tests|proof-taxes|proof-design-system> [flags]")
+        say("usage: bf <templates|sync|apply|inspect|patch|list|render-tests|proof-taxes|proof-design-system> [flags]")
         return 1u8
     }
     let sub = args[0]

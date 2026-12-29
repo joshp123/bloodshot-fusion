@@ -1,50 +1,45 @@
-/// Reusable Fusion Generator, Fusion Effect, and Fusion Transition templates generated from Bloodshot.
-/// Zero episode timestamps or URLs are baked in; every control is published in Resolve's Inspector.
+/// Reusable Fusion Generator, Fusion Effect, and Fusion Transition templates generated directly
+/// from `design.ofx_plugins()` (single Blood source of truth — zero drift between OpenFX and Fusion).
 namespace resolve_cli
 
-priv fn tweet_published_inputs() -> Vec<str> {
-    [
-        "        InputTweetURL = InstanceInput { SourceOp = \"TweetNode\", Source = \"TweetURL\", Name = \"Tweet URL / ID\", Page = \"Controls\" },",
-        "        InputPostsDir = InstanceInput { SourceOp = \"TweetNode\", Source = \"PostsDir\", Name = \"Posts Folder\", Page = \"Controls\" },",
-        "        InputFontsDir = InstanceInput { SourceOp = \"TweetNode\", Source = \"FontsDir\", Name = \"Fonts Folder\", Page = \"Controls\" },",
-        "        InputBoxWidth = InstanceInput { SourceOp = \"TweetNode\", Source = \"BoxWidth\", Name = \"Box Width (px)\", Page = \"Controls\", Default = 1360 },",
-        "        InputTextSize = InstanceInput { SourceOp = \"TweetNode\", Source = \"TextSize\", Name = \"Text Size (px)\", Page = \"Controls\", Default = 40 },",
-        "        InputMaxHeight = InstanceInput { SourceOp = \"TweetNode\", Source = \"MaxHeight\", Name = \"Max Height (px)\", Page = \"Controls\", Default = 846 },",
-        "        InputPosX = InstanceInput { SourceOp = \"TweetNode\", Source = \"PosX\", Name = \"Position X (px)\", Page = \"Controls\", Default = 0 },",
-        "        InputPosY = InstanceInput { SourceOp = \"TweetNode\", Source = \"PosY\", Name = \"Position Y (px)\", Page = \"Controls\", Default = -90 },",
-        "        InputCorners = InstanceInput { SourceOp = \"TweetNode\", Source = \"Corners\", Name = \"Corner Radius (px)\", Page = \"Controls\", Default = 18 },",
-        "        InputScroll = InstanceInput { SourceOp = \"TweetNode\", Source = \"Scroll\", Name = \"Scroll (0-1)\", Page = \"Controls\", Default = 0 },",
-        "        InputHighlightPhrase = InstanceInput { SourceOp = \"TweetNode\", Source = \"HighlightPhrase\", Name = \"Highlight Phrase\", Page = \"Controls\" },",
-        "        InputHighlightProgress = InstanceInput { SourceOp = \"TweetNode\", Source = \"HighlightProgress\", Name = \"Highlight Wipe (0-1)\", Page = \"Controls\", Default = 1 },",
-        "        InputHighlightAccent = InstanceInput { SourceOp = \"TweetNode\", Source = \"HighlightAccent\", Name = \"Highlight Colour\", Page = \"Controls\", Default = 0 },",
-        "        InputIncludeQuote = InstanceInput { SourceOp = \"TweetNode\", Source = \"IncludeQuote\", Name = \"Show Quoted Tweet\", Page = \"Controls\", Default = 1 },",
-        "        InputIncludePicture = InstanceInput { SourceOp = \"TweetNode\", Source = \"IncludePicture\", Name = \"Show Picture\", Page = \"Controls\", Default = 1 },",
-        "        InputIncludeNote = InstanceInput { SourceOp = \"TweetNode\", Source = \"IncludeNote\", Name = \"Show Community Note\", Page = \"Controls\", Default = 1 },",
-        "        InputShowViews = InstanceInput { SourceOp = \"TweetNode\", Source = \"ShowViews\", Name = \"Show Views & Metrics\", Page = \"Controls\", Default = 1 },",
-        "        InputBackdrop = InstanceInput { SourceOp = \"TweetNode\", Source = \"Backdrop\", Name = \"Backdrop\", Page = \"Controls\", Default = 0 },",
-        "        InputBackdropImage = InstanceInput { SourceOp = \"TweetNode\", Source = \"BackdropImage\", Name = \"Backdrop Image\", Page = \"Controls\" },",
-        "        InputColorSpace = InstanceInput { SourceOp = \"TweetNode\", Source = \"ColorSpace\", Name = \"Working Colour Space\", Page = \"Controls\", Default = 0 },",
-        "        InputCompositeOver = InstanceInput { SourceOp = \"TweetNode\", Source = \"CompositeOverInput\", Name = \"Composite Over Input Clip\", Page = \"Controls\", Default = 0 },",
-    ]
+priv fn format_lua_num(v: f64) -> str {
+    let whole = v.to_i64()
+    if (v - whole.to_f64()).abs() < 0.0001 {
+        "$whole"
+    } else {
+        "$v"
+    }
 }
 
-/// Native 0-input, 1-output Fusion Generator (`Edit/Generators/Bloodshot/BF Tweet.setting`).
-/// Uses `GroupOperator` (Resolve's "Save As Group" format) so it exposes every control in the
-/// Edit Inspector, opens cleanly in the Fusion page for custom node additions, outputs native
-/// transparent alpha over any lower video track, and trims/rolls/extends infinitely with zero
-/// Media Pool placeholder clutter.
-pub fn tweet_generator_setting(ofx_reg_id: str) -> str {
+priv fn published_inputs_for(pdef: design.OfxPluginDef, node_name: str, is_generator: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for pm in pdef.params {
+        if is_generator && pm.hide_in_generator { continue }
+        let def_clause = if pm.kind == "string" {
+            ""
+        } else {
+            ", Default = ${format_lua_num(pm.num_default)}"
+        }
+        out.push("        ${pm.fusion_input} = InstanceInput { SourceOp = \"$node_name\", Source = \"${pm.name}\", Name = \"${pm.label}\", Page = \"${pm.page}\"$def_clause },")
+    }
+    out
+}
+
+/// Generate a native 0-input, 1-output Fusion Generator (`GroupOperator`) directly from `OfxPluginDef`.
+pub fn generator_setting_from_schema(pdef: design.OfxPluginDef, ofx_reg_override: str) -> str {
+    let ofx_reg = if !ofx_reg_override.is_empty() { ofx_reg_override } else { "ofx.${pdef.id}" }
+    let node_name = if pdef.kind == "tweet" { "TweetNode" } else { "Node" }
     let lines: Vec<str> = [
         "{",
         "  Tools = ordered() {",
-        "    BFTweet = GroupOperator {",
+        "    ${pdef.group_name} = GroupOperator {",
         "      Inputs = ordered() {",
     ]
-    for l in tweet_published_inputs() { lines.push(l.clone()) }
+    for l in published_inputs_for(pdef, node_name, true) { lines.push(l.clone()) }
     for l in [
         "      },",
         "      Outputs = {",
-        "        MainOutput1 = InstanceOutput { SourceOp = \"TweetNode\", Source = \"Output\" },",
+        "        MainOutput1 = InstanceOutput { SourceOp = \"$node_name\", Source = \"Output\" },",
         "      },",
         "      ViewInfo = GroupInfo { Pos = { 0, 0 } },",
         "      Tools = ordered() {",
@@ -58,7 +53,7 @@ pub fn tweet_generator_setting(ofx_reg_id: str) -> str {
         "          },",
         "          ViewInfo = OperatorInfo { Pos = { -165, 0 } },",
         "        },",
-        "        TweetNode = $ofx_reg_id {",
+        "        $node_name = $ofx_reg {",
         "          CtrlWZoom = false,",
         "          Inputs = {",
         "            Source = Input { SourceOp = \"ClearCanvas\", Source = \"Output\" },",
@@ -68,162 +63,16 @@ pub fn tweet_generator_setting(ofx_reg_id: str) -> str {
         "      },",
         "    },",
         "  },",
-        "  ActiveTool = \"BFTweet\"",
+        "  ActiveTool = \"${pdef.group_name}\"",
         "}",
     ] { lines.push(l.clone()) }
     join_lines(lines)
 }
 
-priv fn generic_generator_setting(group_name: str, ofx_reg_id: str, inputs: Vec<str>) -> str {
-    let lines: Vec<str> = [
-        "{",
-        "  Tools = ordered() {",
-        "    $group_name = GroupOperator {",
-        "      Inputs = ordered() {",
-    ]
-    for l in inputs { lines.push(l.clone()) }
-    for l in [
-        "      },",
-        "      Outputs = {",
-        "        MainOutput1 = InstanceOutput { SourceOp = \"Node\", Source = \"Output\" },",
-        "      },",
-        "      ViewInfo = GroupInfo { Pos = { 0, 0 } },",
-        "      Tools = ordered() {",
-        "        ClearCanvas = Background {",
-        "          Inputs = {",
-        "            UseFrameFormatSettings = Input { Value = 1 },",
-        "            TopLeftRed = Input { Value = 0 },",
-        "            TopLeftGreen = Input { Value = 0 },",
-        "            TopLeftBlue = Input { Value = 0 },",
-        "            TopLeftAlpha = Input { Value = 0 },",
-        "          },",
-        "          ViewInfo = OperatorInfo { Pos = { -165, 0 } },",
-        "        },",
-        "        Node = $ofx_reg_id {",
-        "          CtrlWZoom = false,",
-        "          Inputs = {",
-        "            Source = Input { SourceOp = \"ClearCanvas\", Source = \"Output\" },",
-        "          },",
-        "          ViewInfo = OperatorInfo { Pos = { 55, 0 } },",
-        "        },",
-        "      },",
-        "    },",
-        "  },",
-        "  ActiveTool = \"$group_name\"",
-        "}",
-    ] { lines.push(l.clone()) }
-    join_lines(lines)
-}
-
-pub fn picture_generator_setting() -> str {
-    generic_generator_setting("BFPicture", "ofx.com.bloodshotfusion.BFPicture", [
-        "        InputImagePath = InstanceInput { SourceOp = \"Node\", Source = \"ImagePath\", Name = \"Image Path\", Page = \"Controls\" },",
-        "        InputFontsDir = InstanceInput { SourceOp = \"Node\", Source = \"FontsDir\", Name = \"Fonts Folder\", Page = \"Controls\" },",
-        "        InputBoxWidth = InstanceInput { SourceOp = \"Node\", Source = \"BoxWidth\", Name = \"Box Width (px)\", Page = \"Controls\", Default = 1360 },",
-        "        InputMaxHeight = InstanceInput { SourceOp = \"Node\", Source = \"MaxHeight\", Name = \"Max Height (px)\", Page = \"Controls\", Default = 846 },",
-        "        InputPosX = InstanceInput { SourceOp = \"Node\", Source = \"PosX\", Name = \"Position X (px)\", Page = \"Controls\", Default = 0 },",
-        "        InputPosY = InstanceInput { SourceOp = \"Node\", Source = \"PosY\", Name = \"Position Y (px)\", Page = \"Controls\", Default = -90 },",
-        "        InputCorners = InstanceInput { SourceOp = \"Node\", Source = \"Corners\", Name = \"Corner Radius (px)\", Page = \"Controls\", Default = 18 },",
-        "        InputZoom = InstanceInput { SourceOp = \"Node\", Source = \"Zoom\", Name = \"Zoom\", Page = \"Controls\", Default = 1 },",
-        "        InputPanX = InstanceInput { SourceOp = \"Node\", Source = \"PanX\", Name = \"Pan X (0-1)\", Page = \"Controls\", Default = 0.5 },",
-        "        InputPanY = InstanceInput { SourceOp = \"Node\", Source = \"PanY\", Name = \"Pan Y (0-1)\", Page = \"Controls\", Default = 0.5 },",
-        "        InputTitle = InstanceInput { SourceOp = \"Node\", Source = \"Title\", Name = \"Title\", Page = \"Controls\" },",
-        "        InputCredit = InstanceInput { SourceOp = \"Node\", Source = \"Credit\", Name = \"Credit\", Page = \"Controls\" },",
-        "        InputTheme = InstanceInput { SourceOp = \"Node\", Source = \"Theme\", Name = \"Theme\", Page = \"Controls\", Default = 0 },",
-        "        InputHighlightOn = InstanceInput { SourceOp = \"Node\", Source = \"HighlightOn\", Name = \"Show Highlight\", Page = \"Highlight\", Default = 0 },",
-        "        InputHighlightStyle = InstanceInput { SourceOp = \"Node\", Source = \"HighlightStyle\", Name = \"Highlight Style\", Page = \"Highlight\", Default = 0 },",
-        "        InputTargetX = InstanceInput { SourceOp = \"Node\", Source = \"TargetX\", Name = \"Target X (0-1)\", Page = \"Highlight\", Default = 0.5 },",
-        "        InputTargetY = InstanceInput { SourceOp = \"Node\", Source = \"TargetY\", Name = \"Target Y (0-1)\", Page = \"Highlight\", Default = 0.5 },",
-        "        InputTargetW = InstanceInput { SourceOp = \"Node\", Source = \"TargetW\", Name = \"Target Width (0-1)\", Page = \"Highlight\", Default = 0.24 },",
-        "        InputTargetH = InstanceInput { SourceOp = \"Node\", Source = \"TargetH\", Name = \"Target Height (0-1)\", Page = \"Highlight\", Default = 0.16 },",
-        "        InputHighlightLabel = InstanceInput { SourceOp = \"Node\", Source = \"HighlightLabel\", Name = \"Highlight Label\", Page = \"Highlight\" },",
-        "        InputHighlightProgress = InstanceInput { SourceOp = \"Node\", Source = \"HighlightProgress\", Name = \"Highlight Reveal (0-1)\", Page = \"Highlight\", Default = 1 },",
-        "        InputAccent = InstanceInput { SourceOp = \"Node\", Source = \"Accent\", Name = \"Accent\", Page = \"Highlight\", Default = 2 },",
-        "        InputColorSpace = InstanceInput { SourceOp = \"Node\", Source = \"ColorSpace\", Name = \"Working Colour Space\", Page = \"Controls\", Default = 0 },",
-    ])
-}
-
-pub fn chart_generator_setting() -> str {
-    generic_generator_setting("BFChart", "ofx.com.bloodshotfusion.BFChart", [
-        "        InputFontsDir = InstanceInput { SourceOp = \"Node\", Source = \"FontsDir\", Name = \"Fonts Folder\", Page = \"Controls\" },",
-        "        InputTitle = InstanceInput { SourceOp = \"Node\", Source = \"Title\", Name = \"Title\", Page = \"Controls\" },",
-        "        InputSubtitle = InstanceInput { SourceOp = \"Node\", Source = \"Subtitle\", Name = \"Subtitle\", Page = \"Controls\" },",
-        "        InputUnit = InstanceInput { SourceOp = \"Node\", Source = \"Unit\", Name = \"Unit\", Page = \"Controls\" },",
-        "        InputDataSpec = InstanceInput { SourceOp = \"Node\", Source = \"DataSpec\", Name = \"Data\", Page = \"Controls\" },",
-        "        InputOrientation = InstanceInput { SourceOp = \"Node\", Source = \"Orientation\", Name = \"Orientation\", Page = \"Controls\", Default = 0 },",
-        "        InputBoxWidth = InstanceInput { SourceOp = \"Node\", Source = \"BoxWidth\", Name = \"Box Width (px)\", Page = \"Controls\", Default = 1360 },",
-        "        InputMaxHeight = InstanceInput { SourceOp = \"Node\", Source = \"MaxHeight\", Name = \"Max Height (px)\", Page = \"Controls\", Default = 846 },",
-        "        InputPosX = InstanceInput { SourceOp = \"Node\", Source = \"PosX\", Name = \"Position X (px)\", Page = \"Controls\", Default = 0 },",
-        "        InputPosY = InstanceInput { SourceOp = \"Node\", Source = \"PosY\", Name = \"Position Y (px)\", Page = \"Controls\", Default = -90 },",
-        "        InputCorners = InstanceInput { SourceOp = \"Node\", Source = \"Corners\", Name = \"Corner Radius (px)\", Page = \"Controls\", Default = 18 },",
-        "        InputReveal = InstanceInput { SourceOp = \"Node\", Source = \"Reveal\", Name = \"Reveal (0-1)\", Page = \"Controls\", Default = 1 },",
-        "        InputFocus = InstanceInput { SourceOp = \"Node\", Source = \"Focus\", Name = \"Focus (0-1)\", Page = \"Controls\", Default = 0 },",
-        "        InputTheme = InstanceInput { SourceOp = \"Node\", Source = \"Theme\", Name = \"Theme\", Page = \"Controls\", Default = 1 },",
-        "        InputAccent = InstanceInput { SourceOp = \"Node\", Source = \"Accent\", Name = \"Accent\", Page = \"Controls\", Default = 0 },",
-        "        InputColorSpace = InstanceInput { SourceOp = \"Node\", Source = \"ColorSpace\", Name = \"Working Colour Space\", Page = \"Controls\", Default = 0 },",
-    ])
-}
-
-pub fn passage_generator_setting() -> str {
-    generic_generator_setting("BFPassage", "ofx.com.bloodshotfusion.BFPassage", [
-        "        InputFontsDir = InstanceInput { SourceOp = \"Node\", Source = \"FontsDir\", Name = \"Fonts Folder\", Page = \"Controls\" },",
-        "        InputQuoteText = InstanceInput { SourceOp = \"Node\", Source = \"QuoteText\", Name = \"Passage Text\", Page = \"Controls\" },",
-        "        InputSourceTitle = InstanceInput { SourceOp = \"Node\", Source = \"SourceTitle\", Name = \"Source\", Page = \"Controls\" },",
-        "        InputAuthor = InstanceInput { SourceOp = \"Node\", Source = \"Author\", Name = \"Author\", Page = \"Controls\" },",
-        "        InputHighlightPhrase = InstanceInput { SourceOp = \"Node\", Source = \"HighlightPhrase\", Name = \"Highlight Phrase\", Page = \"Controls\" },",
-        "        InputHighlightProgress = InstanceInput { SourceOp = \"Node\", Source = \"HighlightProgress\", Name = \"Highlight Wipe (0-1)\", Page = \"Controls\", Default = 1 },",
-        "        InputBoxWidth = InstanceInput { SourceOp = \"Node\", Source = \"BoxWidth\", Name = \"Box Width (px)\", Page = \"Controls\", Default = 1360 },",
-        "        InputTextSize = InstanceInput { SourceOp = \"Node\", Source = \"TextSize\", Name = \"Text Size (px)\", Page = \"Controls\", Default = 42 },",
-        "        InputMaxHeight = InstanceInput { SourceOp = \"Node\", Source = \"MaxHeight\", Name = \"Max Height (px)\", Page = \"Controls\", Default = 846 },",
-        "        InputPosX = InstanceInput { SourceOp = \"Node\", Source = \"PosX\", Name = \"Position X (px)\", Page = \"Controls\", Default = 0 },",
-        "        InputPosY = InstanceInput { SourceOp = \"Node\", Source = \"PosY\", Name = \"Position Y (px)\", Page = \"Controls\", Default = -90 },",
-        "        InputCorners = InstanceInput { SourceOp = \"Node\", Source = \"Corners\", Name = \"Corner Radius (px)\", Page = \"Controls\", Default = 18 },",
-        "        InputScroll = InstanceInput { SourceOp = \"Node\", Source = \"Scroll\", Name = \"Scroll (0-1)\", Page = \"Controls\", Default = 0 },",
-        "        InputTheme = InstanceInput { SourceOp = \"Node\", Source = \"Theme\", Name = \"Theme\", Page = \"Controls\", Default = 1 },",
-        "        InputColorSpace = InstanceInput { SourceOp = \"Node\", Source = \"ColorSpace\", Name = \"Working Colour Space\", Page = \"Controls\", Default = 0 },",
-    ])
-}
-
-pub fn speaker_generator_setting() -> str {
-    generic_generator_setting("BFSpeaker", "ofx.com.bloodshotfusion.BFSpeaker", [
-        "        InputFontsDir = InstanceInput { SourceOp = \"Node\", Source = \"FontsDir\", Name = \"Fonts Folder\", Page = \"Controls\" },",
-        "        InputName = InstanceInput { SourceOp = \"Node\", Source = \"Name\", Name = \"Name\", Page = \"Controls\" },",
-        "        InputHandle = InstanceInput { SourceOp = \"Node\", Source = \"Handle\", Name = \"Handle / Role\", Page = \"Controls\" },",
-        "        InputBadgeImage = InstanceInput { SourceOp = \"Node\", Source = \"BadgeImage\", Name = \"Sticker Badge PNG\", Page = \"Controls\" },",
-        "        InputSide = InstanceInput { SourceOp = \"Node\", Source = \"Side\", Name = \"Anchor Side\", Page = \"Controls\", Default = 0 },",
-        "        InputPosX = InstanceInput { SourceOp = \"Node\", Source = \"PosX\", Name = \"Position X (px)\", Page = \"Controls\", Default = -680 },",
-        "        InputPosY = InstanceInput { SourceOp = \"Node\", Source = \"PosY\", Name = \"Position Y (px)\", Page = \"Controls\", Default = 340 },",
-        "        InputTextSize = InstanceInput { SourceOp = \"Node\", Source = \"TextSize\", Name = \"Text Size (px)\", Page = \"Controls\", Default = 40 },",
-        "        InputCorners = InstanceInput { SourceOp = \"Node\", Source = \"Corners\", Name = \"Corner Radius (px)\", Page = \"Controls\", Default = 16 },",
-        "        InputTiltDeg = InstanceInput { SourceOp = \"Node\", Source = \"TiltDeg\", Name = \"Tilt Angle (deg)\", Page = \"Controls\", Default = 0 },",
-        "        InputTheme = InstanceInput { SourceOp = \"Node\", Source = \"Theme\", Name = \"Theme\", Page = \"Controls\", Default = 1 },",
-        "        InputProgress = InstanceInput { SourceOp = \"Node\", Source = \"Progress\", Name = \"Reveal (0-1)\", Page = \"Controls\", Default = 1 },",
-        "        InputColorSpace = InstanceInput { SourceOp = \"Node\", Source = \"ColorSpace\", Name = \"Working Colour Space\", Page = \"Controls\", Default = 0 },",
-    ])
-}
-
-pub fn note_generator_setting() -> str {
-    generic_generator_setting("BFNote", "ofx.com.bloodshotfusion.BFNote", [
-        "        InputFontsDir = InstanceInput { SourceOp = \"Node\", Source = \"FontsDir\", Name = \"Fonts Folder\", Page = \"Controls\" },",
-        "        InputText = InstanceInput { SourceOp = \"Node\", Source = \"Text\", Name = \"Text\", Page = \"Controls\" },",
-        "        InputSubtext = InstanceInput { SourceOp = \"Node\", Source = \"Subtext\", Name = \"Subtext\", Page = \"Controls\" },",
-        "        InputRole = InstanceInput { SourceOp = \"Node\", Source = \"Role\", Name = \"Role\", Page = \"Controls\", Default = 0 },",
-        "        InputPosX = InstanceInput { SourceOp = \"Node\", Source = \"PosX\", Name = \"Position X (px)\", Page = \"Controls\", Default = 0 },",
-        "        InputPosY = InstanceInput { SourceOp = \"Node\", Source = \"PosY\", Name = \"Position Y (px)\", Page = \"Controls\", Default = -360 },",
-        "        InputBoxWidth = InstanceInput { SourceOp = \"Node\", Source = \"BoxWidth\", Name = \"Box Width (px)\", Page = \"Controls\", Default = 520 },",
-        "        InputBoxHeight = InstanceInput { SourceOp = \"Node\", Source = \"BoxHeight\", Name = \"Box Height (px)\", Page = \"Controls\", Default = 220 },",
-        "        InputTextSize = InstanceInput { SourceOp = \"Node\", Source = \"TextSize\", Name = \"Text Size (px)\", Page = \"Controls\", Default = 56 },",
-        "        InputCorners = InstanceInput { SourceOp = \"Node\", Source = \"Corners\", Name = \"Corner Radius (px)\", Page = \"Controls\", Default = 18 },",
-        "        InputTiltDeg = InstanceInput { SourceOp = \"Node\", Source = \"TiltDeg\", Name = \"Tilt Angle (deg)\", Page = \"Controls\", Default = -2 },",
-        "        InputTheme = InstanceInput { SourceOp = \"Node\", Source = \"Theme\", Name = \"Theme\", Page = \"Controls\", Default = 3 },",
-        "        InputProgress = InstanceInput { SourceOp = \"Node\", Source = \"Progress\", Name = \"Reveal (0-1)\", Page = \"Controls\", Default = 1 },",
-        "        InputColorSpace = InstanceInput { SourceOp = \"Node\", Source = \"ColorSpace\", Name = \"Working Colour Space\", Page = \"Controls\", Default = 0 },",
-    ])
-}
-
-/// 1-input, 1-output Fusion Effect (`Edit/Effects/Bloodshot/BF Tweet.setting`) for optional
-/// direct application onto an existing clip when single-track compositing is wanted.
+/// 1-input, 1-output Fusion Effect (`Edit/Effects/Bloodshot/BF Tweet.setting`) derived from schema.
 pub fn tweet_effect_setting(ofx_reg_id: str) -> str {
+    let plugins = design.ofx_plugins()
+    let tweet_def = plugins[0]
     let lines: Vec<str> = [
         "{",
         "  Tools = ordered() {",
@@ -231,7 +80,7 @@ pub fn tweet_effect_setting(ofx_reg_id: str) -> str {
         "      Inputs = ordered() {",
         "        MainInput1 = InstanceInput { SourceOp = \"TweetNode\", Source = \"Source\", Name = \"Input\" },",
     ]
-    for l in tweet_published_inputs() { lines.push(l.clone()) }
+    for l in published_inputs_for(tweet_def, "TweetNode", false) { lines.push(l.clone()) }
     for l in [
         "      },",
         "      Outputs = {",
@@ -271,6 +120,9 @@ pub fn scroll_reveal_transition_setting() -> str {
         "        MainInput2 = InstanceInput { SourceOp = \"InCrop\", Source = \"Foreground\", Name = \"Foreground\" },",
         "        InputCardHeight = InstanceInput { SourceOp = \"MergeOut\", Source = \"CardHeight\", Name = \"Card Height (1080p px)\", Page = \"Controls\", Default = 846 },",
         "        InputCardPosY = InstanceInput { SourceOp = \"MergeOut\", Source = \"CardPosY\", Name = \"Card Pos Y (1080p px)\", Page = \"Controls\", Default = -90 },",
+        "        InputPaperR = InstanceInput { SourceOp = \"WhitePaper\", Source = \"TopLeftRed\", Name = \"Paper Red\", Page = \"Style\", Default = 1 },",
+        "        InputPaperG = InstanceInput { SourceOp = \"WhitePaper\", Source = \"TopLeftGreen\", Name = \"Paper Green\", Page = \"Style\", Default = 1 },",
+        "        InputPaperB = InstanceInput { SourceOp = \"WhitePaper\", Source = \"TopLeftBlue\", Name = \"Paper Blue\", Page = \"Style\", Default = 1 },",
         "      },",
         "      Outputs = {",
         "        MainOutput1 = InstanceOutput { SourceOp = \"MergeOut\", Source = \"Output\" },",

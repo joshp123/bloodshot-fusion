@@ -1,0 +1,300 @@
+/// Single source of truth in pure Blood for all 6 OpenFX Metal plugins and Fusion Generators.
+/// Drives:
+///   1. OpenFX 1.4 C ABI registration & Inspector parameter definitions (`bf_ofx_schema_json`)
+///   2. Fusion Generator & Effect `.setting` template generation (`packages/resolve_cli/templates.blood`)
+///   3. Bloodshot `FilmParams` key names (zero drift across OpenFX, Blood, and Fusion!)
+namespace design
+
+@derive(std.Json)
+pub struct OfxParamDef {
+    /// OpenFX parameter ID (e.g. "BoxWidth")
+    pub name: str
+    /// Blood `FilmParams` key (empty for host-only params like PostsDir/FontsDir/ColorSpace)
+    pub key: str = ""
+    /// Human label in Resolve Inspector
+    pub label: str
+    /// "string" | "double" | "bool" | "choice"
+    pub kind: str
+    /// Inspector page ("Controls" | "Highlight")
+    pub page: str = "Controls"
+    /// Fusion published input name (e.g. "InputBoxWidth")
+    pub fusion_input: str
+    /// String default (when kind == "string")
+    pub str_default: str = ""
+    /// Numeric / bool / choice default
+    pub num_default: f64 = 0.0
+    pub min_val: f64 = 0.0
+    pub max_val: f64 = 1.0
+    /// Choices when kind == "choice"
+    pub choices: Vec<str> = []
+    /// Emit central-difference velocity as `<key>_vel` when true (e.g. Scroll)
+    pub velocity: bool = false
+    /// Omit from Fusion Generator published inputs when true
+    pub hide_in_generator: bool = false
+}
+
+@derive(std.Json)
+pub struct OfxPluginDef {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub kind: str
+    pub group_name: str
+    pub template_name: str
+    /// Parameter name holding asset/url path for session key
+    pub asset_param: str = ""
+    /// Parameter name holding posts directory (tweet only)
+    pub posts_param: str = ""
+    /// Parameter name holding backdrop image (tweet only)
+    pub backdrop_param: str = ""
+    pub params: Vec<OfxParamDef>
+}
+
+priv fn p_str(name: str, key: str, label: str, fusion_input: str, def: str, page: str) -> OfxParamDef {
+    OfxParamDef { name: name.clone(), key: key.clone(), label: label.clone(), kind: "string", page: page.clone(), fusion_input: fusion_input.clone(), str_default: def.clone() }
+}
+
+priv fn p_dbl(name: str, key: str, label: str, fusion_input: str, def: f64, lo: f64, hi: f64, page: str) -> OfxParamDef {
+    OfxParamDef { name: name.clone(), key: key.clone(), label: label.clone(), kind: "double", page: page.clone(), fusion_input: fusion_input.clone(), num_default: def, min_val: lo, max_val: hi }
+}
+
+priv fn p_dbl_vel(name: str, key: str, label: str, fusion_input: str, def: f64, lo: f64, hi: f64, page: str) -> OfxParamDef {
+    OfxParamDef { name: name.clone(), key: key.clone(), label: label.clone(), kind: "double", page: page.clone(), fusion_input: fusion_input.clone(), num_default: def, min_val: lo, max_val: hi, velocity: true }
+}
+
+priv fn p_bool(name: str, key: str, label: str, fusion_input: str, def: bool, page: str) -> OfxParamDef {
+    OfxParamDef { name: name.clone(), key: key.clone(), label: label.clone(), kind: "bool", page: page.clone(), fusion_input: fusion_input.clone(), num_default: if def { 1.0 } else { 0.0 } }
+}
+
+priv fn p_choice(name: str, key: str, label: str, fusion_input: str, def: i32, choices: Vec<str>, page: str) -> OfxParamDef {
+    OfxParamDef { name: name.clone(), key: key.clone(), label: label.clone(), kind: "choice", page: page.clone(), fusion_input: fusion_input.clone(), num_default: def.to_f64(), choices: choices.clone() }
+}
+
+priv fn theme_param(def: i32) -> OfxParamDef {
+    p_choice("Theme", "theme", "Theme", "InputTheme", def,
+        ["White Paper", "Editorial Cream", "Dark Slate", "Electric Lime", "Cobalt Blue"], "Controls")
+}
+
+priv fn accent_param(def: i32, page: str) -> OfxParamDef {
+    p_choice("Accent", "accent", "Accent", "InputAccent", def,
+        ["Cobalt Blue", "Electric Lime", "Coral Red"], page)
+}
+
+priv fn color_space_param() -> OfxParamDef {
+    p_choice("ColorSpace", "", "Working Colour Space", "InputColorSpace", 0i32,
+        ["DaVinci Wide Gamut (Linear)", "Rec.709 (Linear)", "sRGB (Direct)"], "Controls")
+}
+
+priv fn composite_over_param(hide_in_gen: bool) -> OfxParamDef {
+    OfxParamDef {
+        name: "CompositeOverInput", key: "", label: "Composite Over Input Clip",
+        kind: "bool", page: "Controls", fusion_input: "InputCompositeOver",
+        num_default: 0.0, hide_in_generator: hide_in_gen,
+    }
+}
+
+pub fn ofx_plugins() -> Vec<OfxPluginDef> {
+    [
+        // 0: BF Tweet
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFTweet"
+            name: "BF Bloodshot Tweet"
+            description: "Native Bloodshot X/Tweet renderer with live Chirp reflow, phrase highlighter, and zero-copy Metal compositing"
+            kind: "tweet"
+            group_name: "BFTweet"
+            template_name: "BF Tweet"
+            asset_param: "TweetURL"
+            posts_param: "PostsDir"
+            backdrop_param: "BackdropImage"
+            params: [
+                p_str("TweetURL", "url", "Tweet URL / ID", "InputTweetURL", "", "Controls"),
+                p_str("PostsDir", "", "Posts Folder", "InputPostsDir", "", "Controls"),
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 360.0, 1900.0, "Controls"),
+                p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 40.0, 18.0, 80.0, "Controls"),
+                p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 846.0, 180.0, 1060.0, "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -90.0, -540.0, 540.0, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
+                p_dbl_vel("Scroll", "scroll", "Scroll (0-1)", "InputScroll", 0.0, 0.0, 1.0, "Controls"),
+                p_str("HighlightPhrase", "highlight_phrase", "Highlight Phrase", "InputHighlightPhrase", "", "Controls"),
+                p_dbl("HighlightProgress", "highlight_progress", "Highlight Wipe (0-1)", "InputHighlightProgress", 1.0, 0.0, 1.0, "Controls"),
+                p_choice("HighlightAccent", "highlight_accent", "Highlight Colour", "InputHighlightAccent", 0i32,
+                    ["Electric Lime", "Amber Yellow", "Soft Blue", "Coral"], "Controls"),
+                p_bool("IncludeQuote", "include_quoted_tweet", "Show Quoted Tweet", "InputIncludeQuote", true, "Controls"),
+                p_bool("FullQuote", "full_quote", "Full Quoted Text", "InputFullQuote", false, "Controls"),
+                p_bool("PinAuthor", "pin_author", "Pin Author Header", "InputPinAuthor", false, "Controls"),
+                p_bool("IncludePicture", "include_picture", "Show Picture", "InputIncludePicture", true, "Controls"),
+                p_bool("IncludeNote", "include_community_note", "Show Community Note", "InputIncludeNote", true, "Controls"),
+                p_bool("ShowViews", "show_view_metrics", "Show Views & Metrics", "InputShowViews", true, "Controls"),
+                p_choice("Backdrop", "backdrop", "Backdrop", "InputBackdrop", 0i32,
+                    ["Clear (Transparent)", "Solid Colour", "Image"], "Controls"),
+                p_str("BackdropImage", "backdrop_image", "Backdrop Image", "InputBackdropImage", "", "Controls"),
+                color_space_param(),
+                composite_over_param(false),
+            ]
+        },
+        // 1: BF Picture
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFPicture"
+            name: "BF Bloodshot Picture"
+            description: "Native Bloodshot picture/screenshot card with Lanczos5 mipmaps, pan/zoom, and image-locked highlights"
+            kind: "picture"
+            group_name: "BFPicture"
+            template_name: "BF Picture"
+            asset_param: "ImagePath"
+            params: [
+                p_str("ImagePath", "image_path", "Image Path", "InputImagePath", "", "Controls"),
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
+                p_choice("FitMode", "fit_mode", "Fit Mode", "InputFitMode", 0i32, ["Fit Card", "Fill Screen"], "Controls"),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 320.0, 1920.0, "Controls"),
+                p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 846.0, 180.0, 1080.0, "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -90.0, -540.0, 540.0, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
+                p_dbl("Zoom", "zoom", "Zoom", "InputZoom", 1.0, 1.0, 5.0, "Controls"),
+                p_dbl("PanX", "pan_x", "Pan X (0-1)", "InputPanX", 0.5, 0.0, 1.0, "Controls"),
+                p_dbl("PanY", "pan_y", "Pan Y (0-1)", "InputPanY", 0.5, 0.0, 1.0, "Controls"),
+                p_str("Title", "title", "Title", "InputTitle", "", "Controls"),
+                p_str("Credit", "credit", "Credit", "InputCredit", "", "Controls"),
+                theme_param(0i32),
+                p_bool("HighlightOn", "highlight_on", "Show Highlight", "InputHighlightOn", false, "Highlight"),
+                p_choice("HighlightStyle", "highlight_style", "Highlight Style", "InputHighlightStyle", 0i32,
+                    ["Rounded Box", "Ring / Pill", "Dim Spotlight"], "Highlight"),
+                p_dbl("TargetX", "target_x", "Target X (0-1)", "InputTargetX", 0.5, 0.0, 1.0, "Highlight"),
+                p_dbl("TargetY", "target_y", "Target Y (0-1)", "InputTargetY", 0.5, 0.0, 1.0, "Highlight"),
+                p_dbl("TargetW", "target_w", "Target Width (0-1)", "InputTargetW", 0.24, 0.02, 1.0, "Highlight"),
+                p_dbl("TargetH", "target_h", "Target Height (0-1)", "InputTargetH", 0.16, 0.02, 1.0, "Highlight"),
+                p_str("HighlightLabel", "highlight_label", "Highlight Label", "InputHighlightLabel", "", "Highlight"),
+                p_dbl("HighlightProgress", "highlight_progress", "Highlight Reveal (0-1)", "InputHighlightProgress", 1.0, 0.0, 1.0, "Highlight"),
+                accent_param(2i32, "Highlight"),
+                color_space_param(),
+                composite_over_param(true),
+            ]
+        },
+        // 2: BF Chart
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFChart"
+            name: "BF Bloodshot Chart"
+            description: "Native Bloodshot animated data chart with focus dimming, callout rings, and bar-locked verdicts"
+            kind: "chart"
+            group_name: "BFChart"
+            template_name: "BF Chart"
+            params: [
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
+                p_str("Title", "title", "Title", "InputTitle", "Benchmark", "Controls"),
+                p_str("Subtitle", "subtitle", "Subtitle", "InputSubtitle", "", "Controls"),
+                p_str("AxisNote", "axis_note", "Direction / Axis Note", "InputAxisNote", "", "Controls"),
+                p_str("Footnote", "footnote", "Source / Caveat Footnote", "InputFootnote", "", "Controls"),
+                p_str("Unit", "unit", "Unit", "InputUnit", "", "Controls"),
+                p_str("DataSpec", "data_spec", "Data", "InputDataSpec", "Alpha:42;Beta:68;Gamma:94:focus:Fastest;Delta:57", "Controls"),
+                p_str("RingRange", "ring_range", "Highlight Ring Range", "InputRingRange", "", "Controls"),
+                p_choice("Orientation", "orientation", "Orientation", "InputOrientation", 0i32,
+                    ["Horizontal Bars", "Vertical Columns"], "Controls"),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 480.0, 1840.0, "Controls"),
+                p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 846.0, 320.0, 1020.0, "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -90.0, -540.0, 540.0, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
+                p_dbl("Reveal", "reveal", "Reveal (0-1)", "InputReveal", 1.0, 0.0, 1.0, "Controls"),
+                p_dbl("Focus", "focus", "Focus (0-1)", "InputFocus", 0.0, 0.0, 1.0, "Controls"),
+                theme_param(1i32),
+                accent_param(0i32, "Controls"),
+                color_space_param(),
+                composite_over_param(true),
+            ]
+        },
+        // 3: BF Passage
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFPassage"
+            name: "BF Bloodshot Passage"
+            description: "Native Bloodshot typographic passage card with live reflow and phrase highlighter"
+            kind: "passage"
+            group_name: "BFPassage"
+            template_name: "BF Passage"
+            params: [
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
+                p_str("QuoteText", "quote_text", "Passage Text", "InputQuoteText", "", "Controls"),
+                p_str("SourceTitle", "source_title", "Source", "InputSourceTitle", "", "Controls"),
+                p_str("Author", "author", "Author", "InputAuthor", "", "Controls"),
+                p_str("HighlightPhrase", "highlight_phrase", "Highlight Phrase", "InputHighlightPhrase", "", "Controls"),
+                p_dbl("HighlightProgress", "highlight_progress", "Highlight Wipe (0-1)", "InputHighlightProgress", 1.0, 0.0, 1.0, "Controls"),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 420.0, 1840.0, "Controls"),
+                p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 42.0, 22.0, 76.0, "Controls"),
+                p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 846.0, 220.0, 1020.0, "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -90.0, -540.0, 540.0, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
+                p_dbl_vel("Scroll", "scroll", "Scroll (0-1)", "InputScroll", 0.0, 0.0, 1.0, "Controls"),
+                theme_param(1i32),
+                color_space_param(),
+                composite_over_param(true),
+            ]
+        },
+        // 4: BF Speaker
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFSpeaker"
+            name: "BF Bloodshot Speaker"
+            description: "Native Bloodshot lower-third speaker badge with optional custom sticker art"
+            kind: "speaker"
+            group_name: "BFSpeaker"
+            template_name: "BF Speaker"
+            asset_param: "BadgeImage"
+            params: [
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
+                p_str("Name", "name", "Name", "InputName", "Speaker", "Controls"),
+                p_str("Handle", "handle", "Handle / Role", "InputHandle", "@handle", "Controls"),
+                p_str("BadgeImage", "badge_image", "Sticker Badge PNG", "InputBadgeImage", "", "Controls"),
+                p_choice("Side", "side", "Anchor Side", "InputSide", 0i32, ["Left", "Right"], "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", -680.0, -920.0, 920.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", 340.0, -500.0, 500.0, "Controls"),
+                p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 40.0, 20.0, 96.0, "Controls"),
+                p_dbl("BadgeScale", "badge_scale", "Whole Badge Scale", "InputBadgeScale", 1.0, 0.4, 1.5, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 16.0, 0.0, 40.0, "Controls"),
+                p_dbl("TiltDeg", "tilt_deg", "Tilt Angle (deg)", "InputTiltDeg", 3.0, -15.0, 15.0, "Controls"),
+                theme_param(1i32),
+                p_dbl("Progress", "progress", "Reveal (0-1)", "InputProgress", 1.0, 0.0, 1.0, "Controls"),
+                color_space_param(),
+                composite_over_param(true),
+            ]
+        },
+        // 5: BF Note
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFNote"
+            name: "BF Bloodshot Note"
+            description: "Native Bloodshot editorial sticker aside, label, camera box, ring, or pill card"
+            kind: "note"
+            group_name: "BFNote"
+            template_name: "BF Note"
+            params: [
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
+                p_str("Text", "text", "Text", "InputText", "Key takeaway", "Controls"),
+                p_str("Subtext", "subtext", "Subtext", "InputSubtext", "", "Controls"),
+                p_choice("Role", "role", "Role", "InputRole", 0i32,
+                    ["Sticker Aside", "Sticker Label", "Camera Highlight Box", "Solid Pill Card", "Camera Ring / Oval"], "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -220.0, -540.0, 540.0, "Controls"),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 520.0, 80.0, 1840.0, "Controls"),
+                p_dbl("BoxHeight", "box_height", "Box Height (px)", "InputBoxHeight", 220.0, 60.0, 1020.0, "Controls"),
+                p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 56.0, 18.0, 120.0, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 60.0, "Controls"),
+                p_dbl("TiltDeg", "tilt_deg", "Tilt Angle (deg)", "InputTiltDeg", -2.0, -15.0, 15.0, "Controls"),
+                theme_param(3i32),
+                p_dbl("Progress", "progress", "Reveal (0-1)", "InputProgress", 1.0, 0.0, 1.0, "Controls"),
+                color_space_param(),
+                composite_over_param(true),
+            ]
+        },
+    ]
+}
+
+/// Export the JSON schema of all 6 plugins for the thin C/Metal OpenFX loader (zero C++ duplication).
+@export("bf_ofx_schema_json")
+pub fn bf_ofx_schema_json(mut out: [u8]) -> u64 {
+    let encoded = std.json.encode(ofx_plugins())
+    let bytes = std.bytes.of_str(encoded)
+    if out.len() == 0 { return bytes.len() }
+    let n = std.num.min<u64>(bytes.len(), out.len())
+    for i in 0..n { out[i] = bytes[i] }
+    bytes.len()
+}

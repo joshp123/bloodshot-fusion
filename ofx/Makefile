@@ -1,38 +1,23 @@
-RESOLVE_OFX := /Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/OpenFX
-CXX := /usr/bin/clang++
-ARCH := -arch arm64
-CXXFLAGS := -O2 -std=c++17 -fvisibility=hidden $(ARCH) -I"$(RESOLVE_OFX)/OpenFX-1.4/include" -I"$(RESOLVE_OFX)/Support/include"
-LDFLAGS := -bundle -fvisibility=hidden $(ARCH) -F/Library/Frameworks -framework Metal -framework Foundation -framework AppKit
+# Pure C/ObjC Metal OpenFX 1.4 bundle build (zero C++, zero Blackmagic C++ SDK wrappers).
+OFX_INC := /Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/OpenFX/OpenFX-1.4/include
+BUILD_DIR := ../build/ofx
+BUNDLE_DIR := ../build/BFTweet.ofx.bundle
+MACOS_DIR := $(BUNDLE_DIR)/Contents/MacOS
+DYLIB := ../build/libbf_tweet.dylib
 
-SUPPORT_NAMES := ofxsCore ofxsImageEffect ofxsInteract ofxsLog ofxsMultiThread ofxsParams ofxsProperty ofxsPropertyValidation
-BUNDLE := ../build/BFTweet.ofx.bundle
+all: $(MACOS_DIR)/BFTweet.ofx
 
-all: $(BUNDLE)/Contents/MacOS/BFTweet.ofx
+$(BUILD_DIR)/bf_ofx_metal.o: bf_ofx_metal.m
+	mkdir -p $(BUILD_DIR)
+	/usr/bin/clang -c bf_ofx_metal.m -o $@ -O2 -fobjc-arc -fvisibility=hidden -arch arm64 -I"$(OFX_INC)"
 
-../build/ofx:
-	mkdir -p ../build/ofx
-
-../build/ofx/BFTweetOFX.o: BFTweetOFX.cpp | ../build/ofx
-	$(CXX) -c "$<" -o "$@" $(CXXFLAGS)
-
-../build/ofx/BFGraphicsOFX.o: BFGraphicsOFX.cpp | ../build/ofx
-	$(CXX) -c "$<" -o "$@" $(CXXFLAGS)
-
-../build/ofx/BFTweetMetal.o: BFTweetMetal.mm | ../build/ofx
-	$(CXX) -c "$<" -o "$@" $(CXXFLAGS)
-
-$(BUNDLE)/Contents/MacOS/BFTweet.ofx: ../build/ofx/BFTweetOFX.o ../build/ofx/BFGraphicsOFX.o ../build/ofx/BFTweetMetal.o Info.plist ../build/libbf_tweet.dylib | ../build/ofx
-	for n in $(SUPPORT_NAMES); do \
-		if [ ! -f "../build/ofx/$$n.o" ]; then \
-			$(CXX) -c "$(RESOLVE_OFX)/Support/Library/$$n.cpp" -o "../build/ofx/$$n.o" $(CXXFLAGS) || exit 1; \
-		fi; \
-	done
-	mkdir -p $(BUNDLE)/Contents/MacOS
-	$(CXX) ../build/ofx/BFTweetOFX.o ../build/ofx/BFGraphicsOFX.o ../build/ofx/BFTweetMetal.o $(patsubst %,../build/ofx/%.o,$(SUPPORT_NAMES)) -o $(BUNDLE)/Contents/MacOS/BFTweet.ofx $(LDFLAGS)
-	cp Info.plist $(BUNDLE)/Contents/Info.plist
-	cp ../build/libbf_tweet.dylib $(BUNDLE)/Contents/MacOS/libbf_tweet.dylib
-	codesign --force --sign - $(BUNDLE)/Contents/MacOS/libbf_tweet.dylib
-	codesign --force --sign - $(BUNDLE)/Contents/MacOS/BFTweet.ofx
+$(MACOS_DIR)/BFTweet.ofx: $(BUILD_DIR)/bf_ofx_metal.o $(DYLIB) Info.plist
+	mkdir -p $(MACOS_DIR)
+	/usr/bin/clang $(BUILD_DIR)/bf_ofx_metal.o -o $@ -bundle -fobjc-arc -fvisibility=hidden -arch arm64 -framework Metal -framework Foundation
+	cp Info.plist $(BUNDLE_DIR)/Contents/Info.plist
+	cp $(DYLIB) $(MACOS_DIR)/libbf_tweet.dylib
+	codesign --force --sign - $(MACOS_DIR)/libbf_tweet.dylib
+	codesign --force --sign - $@
 
 clean:
-	rm -rf ../build/ofx $(BUNDLE)
+	rm -rf $(BUILD_DIR) $(BUNDLE_DIR)

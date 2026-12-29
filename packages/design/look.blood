@@ -147,15 +147,10 @@ pub enum BackdropMode {
 pub struct Look {
     pub backdrop_mode: BackdropMode = .Clear
     pub backdrop_image: str = ""
-    pub backdrop_color: ui.Color = ui.Color.srgb(44u8, 61u8, 207u8, 1.0)
+    pub backdrop_color: ui.Color = ui.Color.srgb(34u8, 64u8, 220u8, 1.0)
     pub card_paper: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
     pub corners: f32 = 18.0
     pub shadow_radius: f32 = 18.0
-    pub scroll_ms: u64 = 900
-    pub reading_wps: f64 = 4.5
-    pub max_reading_wps: f64 = 9.0
-    pub min_clip_s: f64 = 3.0
-    pub max_clip_s: f64 = 15.0
 }
 
 pub fn Look.paint_card(

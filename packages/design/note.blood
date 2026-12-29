@@ -9,7 +9,7 @@ namespace design
 pub struct NoteOverlay {
     pub text: str = "Key takeaway"
     pub subtext: str = ""
-    /// 0 = Sticker Aside, 1 = Sticker Label, 2 = Camera Callout Box, 3 = Solid Pill Card
+    /// 0 = Sticker Aside, 1 = Sticker Label, 2 = Camera Callout Box, 3 = Solid Pill Card, 4 = Camera Ring / Oval
     pub role: i32 = 0i32
     pub pos_x: f32 = 0.0
     pub pos_y: f32 = -220.0
@@ -25,7 +25,7 @@ pub struct NoteOverlay {
 pub fn parse_note_controls(mut p: bloodshot.FilmParams) -> NoteOverlay fails { bloodshot.Error } {
     let text = p.text(bloodshot.TextParam { name: "text", initial: "Key takeaway", max_bytes: 256 })?
     let subtext = p.text(bloodshot.TextParam { name: "subtext", initial: "", max_bytes: 256 })?
-    let role = p.float(bloodshot.FloatParam { name: "role", domain: .Look, initial: 0.0, min: 0.0, max: 3.0 })?
+    let role = p.float(bloodshot.FloatParam { name: "role", domain: .Look, initial: 0.0, min: 0.0, max: 4.0 })?
     let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: 0.0, min: -960.0, max: 960.0 })?
     let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: -220.0, min: -540.0, max: 540.0 })?
     let box_width = p.float(bloodshot.FloatParam { name: "box_width", domain: .Look, initial: 520.0, min: 80.0, max: 1840.0 })?
@@ -143,12 +143,13 @@ pub fn ReadyNote.draw(
         return
     }
 
-    if no.role == 2i32 {
-        // Role 2: Camera highlight outline box + optional floating label above it.
+    if no.role == 2i32 || no.role == 4i32 {
+        // Role 2: Camera highlight outline box; Role 4: Camera Ring / Oval + optional floating tag.
         let rect = ui.Rect.new(cx - no.box_width * 0.5, cy - no.box_height * 0.5, no.box_width, no.box_height)
+        let rad = if no.role == 4i32 { std.num.min<f32>(no.box_width, no.box_height) * 0.5 } else { no.corners }
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: p })
         let _ = bloodshot.draw_panel(mut v, "nt-box", rect, bloodshot.PanelSpec {
-            radius: no.corners
+            radius: rad
             fill: ui.Color { a: 0.06, ..pal.paper }
             border: pal.paper
             border_w: 6.0
@@ -170,35 +171,42 @@ pub fn ReadyNote.draw(
         return
     }
 
-    // Role 3: Solid Pill Card
+    // Role 3: Solid Pill Card (multi-line safe)
     let sub_size = no.text_size * 0.58
     let tw = rn.text_w
     let sw = rn.sub_w
+    let line_h = no.text_size * 1.15
+    let lines_h = std.num.max<u64>(1, rn.lines.len()).to_f32() * line_h
     let pad_x: f32 = 40.0
     let pad_y: f32 = 20.0
     let w = std.num.max<f32>(tw, sw) + 2.0 * pad_x
     let h = if no.subtext.is_empty() {
-        no.text_size + 2.0 * pad_y
+        lines_h + 2.0 * pad_y
     } else {
-        no.text_size + sub_size + 10.0 + 2.0 * pad_y
+        lines_h + sub_size + 10.0 + 2.0 * pad_y
     }
     let rise = (1.0 - p) * 28.0
     let rect = ui.Rect.new(cx - w * 0.5, cy - h * 0.5 + rise, w, h)
-    let rad = h * 0.5
+    let rad = if rn.lines.len() <= 1 { h * 0.5 } else { no.corners }
 
     let look = Look { card_paper: pal.paper, corners: rad, shadow_radius: 16.0 }
     look.paint_card(mut stage, mut v, rect, p, false, 0.0) { mut stage, mut v =>
-        bloodshot.draw_text(mut v, mut stage, "nt-txt", no.text, bloodshot.TextSpec {
-            x: rect.x + (rect.w - tw) * 0.5
-            y: rect.y + pad_y
-            size_pt: no.text_size
-            face: DISPLAY_FONT
-            ink: pal.ink
-        })
+        for i in 0..rn.lines.len() {
+            let ln = rn.lines[i]
+            if !ln.is_empty() {
+                bloodshot.draw_text(mut v, mut stage, "nt-txt-$i", ln, bloodshot.TextSpec {
+                    x: rect.x + (rect.w - rn.line_ws[i]) * 0.5
+                    y: rect.y + pad_y + i.to_f32() * line_h
+                    size_pt: no.text_size
+                    face: DISPLAY_FONT
+                    ink: pal.ink
+                })
+            }
+        }
         if !no.subtext.is_empty() {
             bloodshot.draw_text(mut v, mut stage, "nt-sub", no.subtext, bloodshot.TextSpec {
                 x: rect.x + (rect.w - sw) * 0.5
-                y: rect.y + pad_y + no.text_size + 8.0
+                y: rect.y + pad_y + lines_h + 6.0
                 size_pt: sub_size
                 face: tweet.CHIRP
                 ink: pal.quiet

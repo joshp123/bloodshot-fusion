@@ -9,6 +9,8 @@ namespace design
 
 pub struct PictureCard {
     pub image_path: str = ""
+    /// 0 = Fit Card, 1 = Fill Screen (edge-to-edge full-bleed)
+    pub fit_mode: i32 = 0i32
     pub box_width: f32 = 1360.0
     pub max_height: f32 = 846.0
     pub pos_x: f32 = 0.0
@@ -35,6 +37,7 @@ pub struct PictureCard {
 
 pub fn parse_picture_controls(mut p: bloodshot.FilmParams) -> PictureCard fails { bloodshot.Error } {
     let image_path = p.text(bloodshot.TextParam { name: "image_path", initial: "", max_bytes: 512 })?
+    let fit_mode = p.float(bloodshot.FloatParam { name: "fit_mode", domain: .Look, initial: 0.0, min: 0.0, max: 1.0 })?
     let box_width = p.float(bloodshot.FloatParam { name: "box_width", domain: .Look, initial: 1360.0, min: 320.0, max: 1920.0 })?
     let max_height = p.float(bloodshot.FloatParam { name: "max_height", domain: .Look, initial: 846.0, min: 180.0, max: 1080.0 })?
     let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: 0.0, min: -960.0, max: 960.0 })?
@@ -58,6 +61,7 @@ pub fn parse_picture_controls(mut p: bloodshot.FilmParams) -> PictureCard fails 
 
     PictureCard {
         image_path
+        fit_mode: fit_mode.to_i32()
         box_width: box_width.to_f32()
         max_height: max_height.to_f32()
         pos_x: pos_x.to_f32()
@@ -105,7 +109,8 @@ pub fn ReadyPicture.draw(
     let mips = rp.mips
     let pal = palette_by_index(pc.theme)
     let (acc_col, acc_ink) = accent_by_index(pc.accent)
-    let has_header = !pc.title.is_empty() || !pc.credit.is_empty()
+    let full_bleed = pc.fit_mode == 1i32
+    let has_header = !full_bleed && (!pc.title.is_empty() || !pc.credit.is_empty())
     let nat_w = std.num.max<f32>(1.0, mips.native_w)
     let nat_h = std.num.max<f32>(1.0, mips.native_h)
     let est_avail_h = std.num.max<f32>(120.0, pc.max_height - if has_header { 66.0 } else { 0.0 })
@@ -113,17 +118,25 @@ pub fn ReadyPicture.draw(
     let stack_header = !pc.title.is_empty() && !pc.credit.is_empty() && est_w < rp.title_w + rp.credit_w + 84.0
     let header_h: f32 = if !has_header { 0.0 } else if stack_header { 94.0 } else { 66.0 }
 
-    let avail_h = std.num.max<f32>(120.0, pc.max_height - header_h)
-    let fit_scale = std.num.min<f32>(pc.box_width / nat_w, avail_h / nat_h)
+    let avail_h = if full_bleed { FRAME_H } else { std.num.max<f32>(120.0, pc.max_height - header_h) }
+    let fit_scale = if full_bleed {
+        std.num.max<f32>(FRAME_W / nat_w, FRAME_H / nat_h)
+    } else {
+        std.num.min<f32>(pc.box_width / nat_w, avail_h / nat_h)
+    }
     let img_fit_w = nat_w * fit_scale
     let img_fit_h = nat_h * fit_scale
 
-    let card_w = std.num.max<f32>(img_fit_w, if has_header { std.num.min<f32>(pc.box_width, 520.0) } else { img_fit_w })
-    let card_h = img_fit_h + header_h
-    let cx = FRAME_W * 0.5 + pc.pos_x
-    let cy = FRAME_H * 0.5 + pc.pos_y
-    let card = ui.Rect.new(cx - card_w * 0.5, cy - card_h * 0.5, card_w, card_h)
-    let view_rect = ui.Rect.new(card.x, card.y + header_h, card.w, img_fit_h)
+    let card = if full_bleed {
+        ui.Rect.new(0.0, 0.0, FRAME_W, FRAME_H)
+    } else {
+        let card_w = std.num.max<f32>(img_fit_w, if has_header { std.num.min<f32>(pc.box_width, 520.0) } else { img_fit_w })
+        let card_h = img_fit_h + header_h
+        let cx = FRAME_W * 0.5 + pc.pos_x
+        let cy = FRAME_H * 0.5 + pc.pos_y
+        ui.Rect.new(cx - card_w * 0.5, cy - card_h * 0.5, card_w, card_h)
+    }
+    let view_rect = ui.Rect.new(card.x, card.y + header_h, card.w, card.h - header_h)
 
     let z = std.num.max<f32>(1.0, pc.zoom)
     let draw_w = img_fit_w * z
@@ -143,7 +156,7 @@ pub fn ReadyPicture.draw(
     }
     let img_rect = ui.Rect.new(img_x, img_y, draw_w, draw_h)
 
-    let look = Look { card_paper: pal.paper, corners: pc.corners }
+    let look = Look { card_paper: pal.paper, corners: if full_bleed { 0.0 } else { pc.corners }, shadow_radius: if full_bleed { 0.0 } else { 18.0 } }
 
     // Layer 1: Drop shadow behind card.
     if look.shadow_radius > 0.0 {
