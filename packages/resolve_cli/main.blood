@@ -6,6 +6,7 @@
 ///   bf patch --id <stable_or_unique_id> [--text-size N] [--box-width N] ...
 ///   bf list
 ///   bf render-tests --posts <dir> --fonts <dir> --out <dir>
+///   bf apply --spec <manifest.json>
 ///   bf proof-taxes --posts <dir> --fonts <dir> --deliver <dir>
 namespace resolve_cli
 
@@ -243,7 +244,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
     ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost
 } {
     if args.len() < 1 {
-        say("usage: bf <templates|sync|inspect|patch|list|render-tests|proof-taxes> [flags]")
+        say("usage: bf <templates|sync|inspect|patch|list|apply|render-tests|proof-taxes|proof-design-system> [flags]")
         return 1u8
     }
     let sub = args[0]
@@ -259,7 +260,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
             if posts.is_empty() || fonts.is_empty() {
                 fail bloodshot.err(.Cli, "proof-taxes requires --posts and --fonts")
             }
-            run_resolve_taxes_proof(posts, fonts, deliver)?
+            run_resolve_taxes_proof(posts, fonts, deliver, has_flag(args, "--delete-after"))?
         } else if sub == "apply" {
             let spec = arg_value(args, "--spec", "")
             if spec.is_empty() {
@@ -273,7 +274,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
             if posts.is_empty() || fonts.is_empty() {
                 fail bloodshot.err(.Cli, "proof-design-system requires --posts and --fonts")
             }
-            run_design_system_proof(posts, fonts, deliver)?
+            run_design_system_proof(posts, fonts, deliver, has_flag(args, "--delete-after"))?
         } else if sub == "inspect" {
             cmd_inspect(args)?
         } else if sub == "patch" {

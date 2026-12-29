@@ -49,6 +49,16 @@ pub fn sync_clip(
     fonts_dir: str,
     force: bool,
 ) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
+    sync_clip_on("tl = project.GetCurrentTimeline()", spec, posts_dir, fonts_dir, force)?
+}
+
+priv fn sync_clip_on(
+    guard: str,
+    spec: ClipSpec,
+    posts_dir: str,
+    fonts_dir: str,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
     let has_cue = match spec.scroll_cue { .Some(_) => true, .None => false }
     let (cue_s0, cue_s1, cue_from, cue_to): (i64, i64, f32, f32) = match spec.scroll_cue {
         .Some(c) => (c.start_frame, c.end_frame, c.from, c.to)
@@ -81,7 +91,7 @@ pub fn sync_clip(
 
     let script = """
 import json
-tl = project.GetCurrentTimeline()
+$guard
 assert tl, "No active timeline"
 start0 = tl.GetStartFrame()
 fps = float(tl.GetSetting("timelineFrameRate") or 25)
@@ -234,27 +244,16 @@ else:
 /// sync all 3 native Fusion Generator tweet clips using `sync_clip` (real Blood library!),
 /// verify idempotent re-sync preserves a manual Inspector edit, verify Speed-Editor roll,
 /// and deliver the finished 4K UHD H.264 proof MP4.
-pub fn run_resolve_taxes_proof(posts_dir: str, fonts_dir: str, deliver_dir: str)
+pub fn run_resolve_taxes_proof(posts_dir: str, fonts_dir: str, deliver_dir: str, delete_after: bool)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
     say("1/5 Creating clean 4K 25fps DaVinci Wide Gamut timeline + continuous V1 blue dots...")
+    let m = proof_project("BF_Gate2_Proof", "Taxes_Exchange_4K", deliver_dir, delete_after)
+    let target = begin_edit(m)?
+    let guard = target.guard()
+    let cleanup = cleanup_after_render(m, target)
     let setup_script = """
-pm = resolve.GetProjectManager()
-pm.DeleteProject("BF_Gate2_Proof")
-proj = pm.CreateProject("BF_Gate2_Proof")
-assert proj, "CreateProject failed"
-proj.SetSettings({
-    "timelineResolutionWidth": "3840",
-    "timelineResolutionHeight": "2160",
-    "timelineFrameRate": "25",
-    "colorScienceMode": "davinciYRGBColorManagedv2",
-    "rcmPresetMode": "Custom",
-    "colorSpaceTimeline": "DaVinci WG/Intermediate",
-    "colorSpaceOutput": "Rec.709-A",
-})
+$guard
 mp = proj.GetMediaPool()
-tl = mp.CreateEmptyTimeline("Taxes_Exchange_4K")
-assert tl, "CreateEmptyTimeline failed"
-tl.AddTrack("video")
 start0 = tl.GetStartFrame()
 dots = mp.ImportMedia([${std.json.encode("$posts_dir/dots.png")}])
 assert dots and len(dots) > 0, "Failed to import dots.png"
@@ -283,7 +282,7 @@ result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd(), bg.GetDuration()]
         duration_frames: 170
         scroll_cue: .Some(ScrollCue { start_frame: 32, end_frame: 138, from: 0.0, to: 1.0 })
     }
-    say(sync_clip(dwarkesh, posts_dir, fonts_dir, false)?)
+    say(sync_clip_on(guard, dwarkesh, posts_dir, fonts_dir, false)?)
 
     let reply = ClipSpec {
         id: "exchange.reply"
@@ -304,7 +303,7 @@ result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd(), bg.GetDuration()]
         transition_frames: 20
         scroll_cue: .Some(ScrollCue { start_frame: 42, end_frame: 136, from: 0.0, to: 1.0 })
     }
-    say(sync_clip(reply.clone(), posts_dir, fonts_dir, false)?)
+    say(sync_clip_on(guard, reply.clone(), posts_dir, fonts_dir, false)?)
 
     let deezel = ClipSpec {
         id: "exchange.photo"
@@ -322,11 +321,11 @@ result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd(), bg.GetDuration()]
         after_id: "exchange.reply"
         duration_frames: 110
     }
-    say(sync_clip(deezel, posts_dir, fonts_dir, false)?)
+    say(sync_clip_on(guard, deezel, posts_dir, fonts_dir, false)?)
 
     say("3/5 Proving idempotent 3-way-diff re-sync preserves manual Inspector toggle while updating Blood text_size...")
     let manual_tweak = """
-tl = project.GetCurrentTimeline()
+$guard
 v2 = tl.GetItemListInTrack("video", 2)
 c2 = next(c for c in v2 if c.GetName() == "Reply Quoting Original")
 comp = c2.GetFusionCompByIndex(1)
@@ -342,16 +341,14 @@ result = {"manualShowViews": node.GetInput("InputShowViews")}
         card: design.TweetCard { text_size: 42.0, ..reply.card }
         ..reply
     }
-    say(sync_clip(reply_updated, posts_dir, fonts_dir, false)?)
+    say(sync_clip_on(guard, reply_updated, posts_dir, fonts_dir, false)?)
     // Restore views=1 and text_size=40 for the clean proof render
-    say(sync_clip(reply_base, posts_dir, fonts_dir, true)?)
+    say(sync_clip_on(guard, reply_base, posts_dir, fonts_dir, true)?)
 
     say("4/5 Delivering 18.0s 4K UHD H.264 MP4 inside DaVinci Resolve...")
     let deliver_script = """
 import time
-pm = resolve.GetProjectManager()
-proj = pm.GetCurrentProject()
-tl = proj.GetCurrentTimeline()
+$guard
 mp = proj.GetMediaPool()
 start0 = tl.GetStartFrame()
 v2 = tl.GetItemListInTrack("video", 2)
@@ -373,7 +370,8 @@ proj.SetRenderSettings({
 t0 = time.time()
 job_id = proj.AddRenderJob()
 assert job_id, "AddRenderJob failed"
-proj.StartRendering([job_id])
+if not proj.StartRendering([job_id]):
+    raise RuntimeError("Could not start render")
 while proj.IsRenderingInProgress():
     time.sleep(0.5)
 render_s = round(time.time() - t0, 2)
@@ -385,7 +383,7 @@ r2 = c2.SetStart(start0 + 185)
 post_roll = [[c.GetName(), c.GetStart(), c.GetEnd(), c.GetDuration()] for c in tl.GetItemListInTrack("video", 2)]
 media_pool = [c.GetName() for c in mp.GetRootFolder().GetClipList()]
 
-pm.DeleteProject("BF_Gate2_Proof")
+$cleanup
 result = {
     "render_seconds": render_s,
     "render_status": status,
@@ -413,10 +411,26 @@ pub fn sync_generator(
     splines_json: str,
     force: bool,
 ) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
+    sync_generator_on("tl = project.GetCurrentTimeline()", stable_id, clip_name, generator_name, tool_prefix, track, at_frame, duration_frames, inputs_json, splines_json, force)?
+}
+
+priv fn sync_generator_on(
+    guard: str,
+    stable_id: str,
+    clip_name: str,
+    generator_name: str,
+    tool_prefix: str,
+    track: u32,
+    at_frame: i64,
+    duration_frames: i64,
+    inputs_json: str,
+    splines_json: str,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
     let force_py = if force { "True" } else { "False" }
     let script = """
 import json
-tl = project.GetCurrentTimeline()
+$guard
 assert tl, "No active timeline"
 start0 = tl.GetStartFrame()
 fps = float(tl.GetSetting("timelineFrameRate") or 25)
@@ -512,21 +526,16 @@ else:
 
 /// Real DaVinci Resolve 4K proof showcasing all 5 new native Fusion Generator primitives
 /// (`BF Picture`, `BF Chart`, `BF Passage`, `BF Speaker`, `BF Note`) over continuous V1 backdrop.
-pub fn run_design_system_proof(posts_dir: str, fonts_dir: str, deliver_dir: str)
+pub fn run_design_system_proof(posts_dir: str, fonts_dir: str, deliver_dir: str, delete_after: bool)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
     say("1/4 Creating 4K 25fps DaVinci Wide Gamut timeline + continuous V1 blue dots...")
+    let m = proof_project("BF_DesignSystem_Proof", "DesignSystem_4K", deliver_dir, delete_after)
+    let target = begin_edit(m)?
+    let guard = target.guard()
+    let cleanup = cleanup_after_render(m, target)
     let setup = """
-pm = resolve.GetProjectManager()
-pm.DeleteProject("BF_DesignSystem_Proof")
-proj = pm.CreateProject("BF_DesignSystem_Proof")
-proj.SetSettings({
-    "timelineResolutionWidth": "3840", "timelineResolutionHeight": "2160", "timelineFrameRate": "25",
-    "colorScienceMode": "davinciYRGBColorManagedv2", "rcmPresetMode": "Custom",
-    "colorSpaceTimeline": "DaVinci WG/Intermediate", "colorSpaceOutput": "Rec.709-A",
-})
+$guard
 mp = proj.GetMediaPool()
-tl = mp.CreateEmptyTimeline("DesignSystem_4K")
-tl.AddTrack("video"); tl.AddTrack("video"); tl.AddTrack("video")
 start0 = tl.GetStartFrame()
 dots = mp.ImportMedia([${std.json.encode("$posts_dir/dots.png")}])
 bg = mp.AppendToTimeline([{"mediaPoolItem": dots[0], "startFrame": 0, "endFrame": 124, "trackIndex": 1, "recordFrame": start0, "mediaType": 1}])[0]
@@ -549,7 +558,7 @@ result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd()]}
         "}",
     ])
     let pic_sp = "{\"InputZoom\":[[0,1.0,null,null],[24,1.0,22.0,null],[82,1.85,null,-22.0],[119,1.85,null,null]],\"InputPanX\":[[0,0.5,null,null],[24,0.5,22.0,null],[82,0.405,null,-22.0],[119,0.405,null,null]],\"InputPanY\":[[0,0.5,null,null],[24,0.5,22.0,null],[82,0.478,null,-22.0],[119,0.478,null,null]],\"InputHighlightProgress\":[[0,0.0,null,null],[18,0.0,8.0,null],[34,1.0,null,-8.0],[119,1.0,null,null]]}"
-    say(sync_generator("ds.picture", "BF Picture Demo", "BF Picture", "BFPicture", 2u32, 0, 120, pic_in, pic_sp, false)?)
+    say(sync_generator_on(guard, "ds.picture", "BF Picture Demo", "BF Picture", "BFPicture", 2u32, 0, 120, pic_in, pic_sp, false)?)
 
     // 120..240 (4.8s - 9.6s): BF Chart — horizontal bar chart with staggered reveal + focus dimming + bar-locked verdict
     let ch_in = join_lines([
@@ -562,7 +571,7 @@ result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd()]}
         "}",
     ])
     let ch_sp = "{\"InputReveal\":[[0,0.0,16.0,null],[42,1.0,null,-16.0],[119,1.0,null,null]],\"InputFocus\":[[0,0.0,null,null],[56,0.0,12.0,null],[80,1.0,null,-12.0],[119,1.0,null,null]]}"
-    say(sync_generator("ds.chart", "BF Chart Demo", "BF Chart", "BFChart", 2u32, 120, 120, ch_in, ch_sp, false)?)
+    say(sync_generator_on(guard, "ds.chart", "BF Chart Demo", "BF Chart", "BFChart", 2u32, 120, 120, ch_in, ch_sp, false)?)
 
     // 240..360 (9.6s - 14.4s): BF Passage — editorial quote with live reflow + word-locked animated highlighter
     let ps_in = join_lines([
@@ -575,7 +584,7 @@ result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd()]}
         "}",
     ])
     let ps_sp = "{\"InputHighlightProgress\":[[0,0.0,null,null],[18,0.0,16.0,null],[62,1.0,null,-16.0],[119,1.0,null,null]]}"
-    say(sync_generator("ds.passage", "BF Passage Demo", "BF Passage", "BFPassage", 2u32, 240, 120, ps_in, ps_sp, false)?)
+    say(sync_generator_on(guard, "ds.passage", "BF Passage Demo", "BF Passage", "BFPassage", 2u32, 240, 120, ps_in, ps_sp, false)?)
 
     // 360..450 (14.4s - 18.0s): BF Speaker (V2) + BF Note Aside Pill (V3) + BF Note Camera Box (V4)
     let sp_in = join_lines([
@@ -586,7 +595,7 @@ result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd()]}
         "}",
     ])
     let sp_sp = "{\"InputProgress\":[[0,0.0,8.0,null],[18,1.0,null,-8.0],[89,1.0,null,null]]}"
-    say(sync_generator("ds.speaker", "BF Speaker Demo", "BF Speaker", "BFSpeaker", 2u32, 360, 90, sp_in, sp_sp, false)?)
+    say(sync_generator_on(guard, "ds.speaker", "BF Speaker Demo", "BF Speaker", "BFSpeaker", 2u32, 360, 90, sp_in, sp_sp, false)?)
 
     let nt_in = join_lines([
         "{",
@@ -596,7 +605,7 @@ result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd()]}
         "}",
     ])
     let nt_sp = "{\"InputProgress\":[[0,0.0,null,null],[10,0.0,8.0,null],[26,1.0,null,-8.0],[89,1.0,null,null]]}"
-    say(sync_generator("ds.note", "BF Note Aside Demo", "BF Note", "BFNote", 3u32, 360, 90, nt_in, nt_sp, false)?)
+    say(sync_generator_on(guard, "ds.note", "BF Note Aside Demo", "BF Note", "BFNote", 3u32, 360, 90, nt_in, nt_sp, false)?)
 
     let box_in = join_lines([
         "{",
@@ -606,14 +615,12 @@ result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd()]}
         "}",
     ])
     let box_sp = "{\"InputProgress\":[[0,0.0,null,null],[20,0.0,8.0,null],[36,1.0,null,-8.0],[89,1.0,null,null]]}"
-    say(sync_generator("ds.box", "BF Note Box Demo", "BF Note", "BFNote", 4u32, 360, 90, box_in, box_sp, false)?)
+    say(sync_generator_on(guard, "ds.box", "BF Note Box Demo", "BF Note", "BFNote", 4u32, 360, 90, box_in, box_sp, false)?)
 
     say("3/4 Delivering 18.0s 4K Design System proof MP4 inside DaVinci Resolve...")
     let deliver = """
 import time
-pm = resolve.GetProjectManager()
-proj = pm.GetCurrentProject()
-tl = proj.GetCurrentTimeline()
+$guard
 mp = proj.GetMediaPool()
 start0 = tl.GetStartFrame()
 proj.SetCurrentRenderFormatAndCodec("mp4", "H264")
@@ -625,19 +632,20 @@ proj.SetRenderSettings({
 })
 t0 = time.time()
 job = proj.AddRenderJob()
-proj.StartRendering([job])
+if not job or not proj.StartRendering([job]):
+    raise RuntimeError("Could not start render")
 while proj.IsRenderingInProgress(): time.sleep(0.5)
 render_s = round(time.time() - t0, 2)
 status = proj.GetRenderJobStatus(job)
 pool = [c.GetName() for c in mp.GetRootFolder().GetClipList()]
-pm.DeleteProject("BF_DesignSystem_Proof")
+$cleanup
 result = {"render_seconds": render_s, "render_status": status, "media_pool_clips": pool}
 """
     say(run_resolve_script(deliver, false, 120u32)?)
     say("4/4 Done.")
 }
 
-/// Generic declarative timeline manifest applied idempotently via compiled Blood (`bf apply --spec`).
+/// Declarative timeline manifest for `bf apply --spec`. Generator IDs persist across runs.
 /// Allows any private show repo or episode script to drive Resolve without baking show assets into `bloodshot-fusion`.
 @derive(std.Json)
 pub struct MediaClipSpec {
@@ -678,13 +686,117 @@ pub struct TimelineManifest {
     pub height: i64 = 2160
     pub fps: i64 = 25
     pub total_frames: i64 = 250
-    pub create_fresh: bool = true
+    pub create_fresh: bool = false
     pub delete_after: bool = false
     pub deliver_dir: str = ""
     pub deliver_name: str = ""
     pub media_clips: Vec<MediaClipSpec> = []
     pub generators: Vec<GeneratorSpec> = []
     pub transitions: Vec<TransitionSpec> = []
+}
+
+// Bind a multi-call edit to the exact objects seen at setup. Resolve's active
+// project and timeline can change between calls, including during delivery.
+@derive(std.Json)
+priv struct EditTarget {
+    project_id: str
+    timeline_id: str
+}
+
+priv fn EditTarget.guard(t: EditTarget) -> str {
+    """
+pm = resolve.GetProjectManager()
+proj = pm.GetCurrentProject()
+if not proj or proj.GetUniqueId() != ${std.json.encode(t.project_id)}:
+    raise RuntimeError("The active Resolve project changed")
+tl = proj.GetCurrentTimeline()
+if not tl or tl.GetUniqueId() != ${std.json.encode(t.timeline_id)}:
+    raise RuntimeError("The active Resolve timeline changed")
+"""
+}
+
+priv fn validate_manifest(m: TimelineManifest) fails { bloodshot.Error } {
+    if m.project.trim().is_empty() || m.timeline.trim().is_empty() {
+        fail bloodshot.err(.InvalidInput, "expected a project and timeline name")
+    }
+    if m.delete_after && (!m.create_fresh || m.deliver_dir.trim().is_empty() || m.deliver_name.trim().is_empty()) {
+        fail bloodshot.err(.InvalidInput, "delete_after requires a new project and a render destination")
+    }
+}
+
+priv fn begin_edit(m: TimelineManifest) -> EditTarget needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
+    validate_manifest(m)?
+    let name = std.json.encode(m.project)
+    let timeline = std.json.encode(m.timeline)
+    let setup = if m.create_fresh {
+        say("Creating a new Resolve project '${m.project}' with timeline '${m.timeline}'...")
+        """
+pm = resolve.GetProjectManager()
+proj = pm.CreateProject($name)
+if not proj:
+    raise RuntimeError("Cannot create project. Use a new, unused project name.")
+proj.SetSettings({
+    "timelineResolutionWidth": "${m.width}", "timelineResolutionHeight": "${m.height}", "timelineFrameRate": "${m.fps}",
+    "colorScienceMode": "davinciYRGBColorManagedv2", "rcmPresetMode": "Custom",
+    "colorSpaceTimeline": "DaVinci WG/Intermediate", "colorSpaceOutput": "Rec.709-A",
+})
+tl = proj.GetMediaPool().CreateEmptyTimeline($timeline)
+if not tl:
+    raise RuntimeError("Cannot create timeline")
+for _ in range(4): tl.AddTrack("video")
+"""
+    } else {
+        say("Checking active project '${m.project}' and timeline '${m.timeline}'...")
+        """
+proj = resolve.GetProjectManager().GetCurrentProject()
+if not proj or proj.GetName() != $name:
+    raise RuntimeError("Open the project named in the manifest before applying it")
+tl = proj.GetCurrentTimeline()
+if not tl or tl.GetName() != $timeline:
+    raise RuntimeError("Open the timeline named in the manifest before applying it")
+"""
+    }
+    let ids = "result = {\"project_id\": proj.GetUniqueId(), \"timeline_id\": tl.GetUniqueId()}"
+    let reply = run_resolve_script("$setup\n$ids", false, 30u32)?
+    let payload = script_result(reply)?
+    let target = try {
+        std.json.Cursor.new(payload).field("result")?.decode<EditTarget>()?
+    } catch { _ => fail bloodshot.err(.Host, "Resolve did not identify the target project and timeline") }
+    if target.project_id.is_empty() || target.timeline_id.is_empty() {
+        fail bloodshot.err(.Host, "Resolve returned empty project or timeline IDs")
+    }
+    target
+}
+
+priv fn proof_project(prefix: str, timeline: str, deliver_dir: str, delete_after: bool) -> TimelineManifest needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bf-proof")
+    TimelineManifest {
+        project: "$prefix-${pid}-${nonce}"
+        timeline: timeline.clone()
+        create_fresh: true
+        delete_after
+        deliver_dir: deliver_dir.clone()
+        deliver_name: prefix.clone()
+    }
+}
+
+// Delete only a project this run created and successfully rendered. Resolve
+// deletes by name in the current folder and cannot delete an open project.
+priv fn cleanup_after_render(m: TimelineManifest, target: EditTarget) -> str {
+    if !m.create_fresh || !m.delete_after { return "" }
+    let guard = target.guard()
+    let name = std.json.encode(m.project)
+    """
+if not status or status.get("JobStatus") != "Complete":
+    raise RuntimeError("Render incomplete. Project kept.")
+$guard
+if proj.GetName() != $name:
+    raise RuntimeError("Project renamed. Project kept.")
+if not pm.CloseProject(proj):
+    raise RuntimeError("Could not close the new project. Project kept.")
+if not pm.DeleteProject($name):
+    raise RuntimeError("Could not remove the new project.")
+"""
 }
 
 pub fn apply_manifest(spec_path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
@@ -695,29 +807,11 @@ pub fn apply_manifest(spec_path: str) needs { std.sys.Fs, std.sys.Process, std.s
         _ => fail bloodshot.err(.InvalidInput, "invalid TimelineManifest JSON at $spec_path")
     }
 
-    if m.create_fresh {
-        say("1/4 Creating ${m.width}x${m.height} @ ${m.fps}fps DWG timeline '${m.timeline}'...")
-        let setup = """
-pm = resolve.GetProjectManager()
-pm.DeleteProject(${std.json.encode(m.project)})
-proj = pm.CreateProject(${std.json.encode(m.project)})
-proj.SetSettings({
-    "timelineResolutionWidth": "${m.width}", "timelineResolutionHeight": "${m.height}", "timelineFrameRate": "${m.fps}",
-    "colorScienceMode": "davinciYRGBColorManagedv2", "rcmPresetMode": "Custom",
-    "colorSpaceTimeline": "DaVinci WG/Intermediate", "colorSpaceOutput": "Rec.709-A",
-})
-mp = proj.GetMediaPool()
-tl = mp.CreateEmptyTimeline(${std.json.encode(m.timeline)})
-for _ in range(4): tl.AddTrack("video")
-result = {"start0": tl.GetStartFrame(), "project": ${std.json.encode(m.project)}}
-"""
-        say(run_resolve_script(setup, false, 30u32)?)
-    }
-
+    let target = begin_edit(m)?
+    let guard = target.guard()
     for mc in m.media_clips {
         let place_media = """
-proj = resolve.GetProjectManager().GetCurrentProject()
-tl = proj.GetCurrentTimeline()
+$guard
 mp = proj.GetMediaPool()
 start0 = tl.GetStartFrame()
 imported = mp.ImportMedia([${std.json.encode(mc.path)}])
@@ -732,13 +826,13 @@ result = {"media": imported[0].GetName(), "start": clip.GetStart(), "end": clip.
 
     say("2/4 Syncing ${m.generators.len()} native Fusion Generators via Blood sync_generator()...")
     for g in m.generators {
-        say(sync_generator(g.id, g.name, g.generator, g.tool_prefix, g.track, g.at_frame, g.duration_frames, g.inputs_json, g.splines_json, false)?)
+        say(sync_generator_on(guard, g.id, g.name, g.generator, g.tool_prefix, g.track, g.at_frame, g.duration_frames, g.inputs_json, g.splines_json, false)?)
     }
 
     for tr in m.transitions {
         let add_tr = """
 import json
-tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
+$guard
 target_id = ${std.json.encode(tr.right_clip_id)}
 right = None
 for it in (tl.GetItemListInTrack("video", ${tr.track}) or []):
@@ -762,12 +856,10 @@ result = {"transition": ${std.json.encode(tr.name)}, "ok": bool(tr), "target": t
 
     if !m.deliver_dir.is_empty() && !m.deliver_name.is_empty() {
         say("3/4 Delivering ${m.deliver_name}.mp4 (${m.total_frames} frames @ ${m.width}x${m.height})...")
-        let del_flag = if m.delete_after { "True" } else { "False" }
+        let cleanup = cleanup_after_render(m, target)
         let deliver = """
 import time
-pm = resolve.GetProjectManager()
-proj = pm.GetCurrentProject()
-tl = proj.GetCurrentTimeline()
+$guard
 mp = proj.GetMediaPool()
 start0 = tl.GetStartFrame()
 proj.SetCurrentRenderFormatAndCodec("mp4", "H264")
@@ -779,13 +871,13 @@ proj.SetRenderSettings({
 })
 t0 = time.time()
 job = proj.AddRenderJob()
-proj.StartRendering([job])
+if not job or not proj.StartRendering([job]):
+    raise RuntimeError("Could not start render")
 while proj.IsRenderingInProgress(): time.sleep(0.5)
 render_s = round(time.time() - t0, 2)
 status = proj.GetRenderJobStatus(job)
 pool = [c.GetName() for c in mp.GetRootFolder().GetClipList()]
-if $del_flag:
-    pm.DeleteProject(${std.json.encode(m.project)})
+$cleanup
 result = {"render_seconds": render_s, "render_status": status, "media_pool_clips": pool}
 """
         say(run_resolve_script(deliver, false, 180u32)?)

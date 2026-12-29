@@ -4,6 +4,7 @@ Workspace {
     toolchain: "0.0.26"
     members: [
         "bloodshot/pkg/abi",
+        "bloodshot/pkg/verify",
         "bloodshot/pkg/gpu",
         "bloodshot/pkg/ui/authority",
         "bloodshot/pkg/ui/doc",

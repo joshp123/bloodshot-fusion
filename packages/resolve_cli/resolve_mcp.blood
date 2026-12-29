@@ -42,16 +42,38 @@ pub fn call_mcp(tool_name: str, args_json: str) -> str needs { std.sys.Process, 
         let t = line.trim()
         if !t.is_empty() { last_line = t.clone() }
     }
-    if last_line.is_empty() {
-        fail bloodshot.err(.Host, "empty response from ResolveMCP (stderr: ${out.stderr})")
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) || last_line.is_empty() {
+        fail bloodshot.err(.Host, "failed or empty response from ResolveMCP (stderr: ${out.stderr})")
     }
     last_line
+}
+
+// Resolve reports script exceptions inside the first text block, even on exit 0.
+priv fn script_result(reply: str) -> str fails { bloodshot.Error } {
+    let rpc = std.json.Cursor.new(reply)
+    let text = try {
+        if rpc.field("id")?.as_u64()? != 2 {
+            fail bloodshot.err(.Host, "missing ResolveMCP tool response")
+        }
+        let result = rpc.field("result")?
+        let body = result.field("content")?.index(0)?.field("text")?.as_str()?
+        if result.bool_or("isError", false)? { fail bloodshot.err(.Host, body) }
+        body
+    } catch { std.json.Bad { .. } => fail bloodshot.err(.Host, "invalid ResolveMCP response: $reply"), _ => ? }
+    let payload = std.json.Cursor.new(text)
+    try {
+        if payload.opt_str("error")? is .Some(message) { fail bloodshot.err(.Host, message) }
+        let _ = payload.field("result")?
+    } catch { std.json.Bad { .. } => fail bloodshot.err(.Host, "invalid Resolve script result: $text"), _ => ? }
+    text
 }
 
 pub fn run_resolve_script(script: str, unsafe_os: bool, timeout_s: u32) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
     let tool = if unsafe_os { "run_script_unsafe" } else { "run_script" }
     let args = "{\"script\":${std.json.encode(script)},\"timeout\":$timeout_s}"
-    call_mcp(tool, args)?
+    let reply = call_mcp(tool, args)?
+    let _ = script_result(reply)?
+    reply
 }
 
 pub fn describe_timeline() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
