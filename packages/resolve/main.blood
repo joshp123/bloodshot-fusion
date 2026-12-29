@@ -190,7 +190,7 @@ priv fn cmd_sync_tweet(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.
     for l in lines { say(l) }
 }
 
-priv fn cmd_ar_preview(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
+priv fn cmd_ar_preview(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
     let spec_path = arg_value(args, "--spec", "")
     let out_path = arg_value(args, "--out", "")
     let text_ov = arg_value(args, "--text", "")
@@ -217,11 +217,25 @@ priv fn cmd_ar_preview(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.
     say("Rendered ${out_paths.len()} AR sign preview(s)")
 }
 
+priv fn cmd_sync_signs(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
+    let manifest_path = arg_value(args, "--manifest", "")
+    if manifest_path.is_empty() {
+        fail bloodshot.err(.Cli, "usage: bf sync-signs --manifest <ar_review.json> [--create-fresh]")
+    }
+    let raw = try { std.sys.Fs.read_text(manifest_path)? } catch {
+        _ => fail bloodshot.err(.Io, "cannot read manifest $manifest_path")
+    }
+    let manifest = try { std.json.decode<ArReviewManifest>(raw)? } catch {
+        _ => fail bloodshot.err(.InvalidInput, "invalid ArReviewManifest JSON at $manifest_path")
+    }
+    say(sync_ar_signs(manifest, has_flag(args, "--create-fresh"))?)
+}
+
 pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost
 } {
     if args.is_empty() {
-        say("usage: bf <templates|fetch|list|inspect|patch|sync-tweet|ar-preview> [flags]")
+        say("usage: bf <templates|fetch|list|inspect|patch|markers|sync-tweet|sync-signs|ar-preview> [flags]")
         return 1u8
     }
     let sub = args[0]
@@ -236,8 +250,12 @@ pub fn run(args: Vec<str>) -> u8 needs {
             cmd_inspect(args)?
         } else if sub == "patch" {
             cmd_patch(args)?
+        } else if sub == "markers" {
+            say(read_timeline_markers()?)
         } else if sub == "sync-tweet" {
             cmd_sync_tweet(args)?
+        } else if sub == "sync-signs" {
+            cmd_sync_signs(args)?
         } else if sub == "ar-preview" {
             cmd_ar_preview(args)?
         } else {

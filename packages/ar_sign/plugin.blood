@@ -320,9 +320,9 @@ pub fn render_sign_spec_pngs(
                 let a = bgra[i * 4 + 3]
                 if a > 0u8 && a < 255u8 {
                     let af = a.to_f32() / 255.0
-                    rgba[i * 4 + 0] = std.f32.min(255.0, r.to_f32() / af + 0.5).to_u8()
-                    rgba[i * 4 + 1] = std.f32.min(255.0, g.to_f32() / af + 0.5).to_u8()
-                    rgba[i * 4 + 2] = std.f32.min(255.0, b.to_f32() / af + 0.5).to_u8()
+                    rgba[i * 4 + 0] = unpremul_srgb_linear(r, af)
+                    rgba[i * 4 + 1] = unpremul_srgb_linear(g, af)
+                    rgba[i * 4 + 2] = unpremul_srgb_linear(b, af)
                     rgba[i * 4 + 3] = a
                 } else {
                     rgba[i * 4 + 0] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = b; rgba[i * 4 + 3] = a
@@ -343,4 +343,12 @@ pub fn render_sign_spec_pngs(
     }
     reader.close()
     if err_opt is .Some(e) { fail e }
+}
+
+priv fn unpremul_srgb_linear(c: u8, alpha: f32) -> u8 {
+    let s = c.to_f32() / 255.0
+    let lin = if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+    let straight = std.f32.clamp(lin / alpha, 0.0, 1.0)
+    let out_s = if straight <= 0.0031308 { straight * 12.92 } else { 1.055 * std.f32.pow(straight, 1.0 / 2.4) - 0.055 }
+    std.f32.clamp(out_s * 255.0 + 0.5, 0.0, 255.0).to_u8()
 }

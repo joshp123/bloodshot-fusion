@@ -345,10 +345,10 @@ kernel void ar_sign_view(
         }
     }
 
-    // Write premultiplied sRGB BGRA8 into Bloodshot's display ink layer (bypasses AgX highlight crushing!)
+    // Bloodshot's display ink layer encodes premultiplied linear RGB directly via `bm_to_srgb(comp_rgb)`
+    // (see `bloodshot/src/shading/stamps/shader_gfx.blood`). Never unpremultiply and re-multiply in gamma space.
     float out_a = clamp(comp_a, 0.0f, 1.0f);
-    float3 out_srgb = (out_a > 1e-5f) ? bm_to_srgb(comp_rgb / out_a) : float3(0.0f);
-    float3 out_premul = clamp(out_srgb * out_a, 0.0f, 1.0f);
+    float3 out_premul = bm_to_srgb(clamp(comp_rgb, 0.0f, 1.0f));
 
     img[idx] = uchar4(
         uchar(out_premul.z * 255.0f + 0.5f),

@@ -22,6 +22,9 @@ Package {
             "bf_graphic_render",
             "bf_graphic_render_gpu",
             "bf_graphic_close",
+            "bf_ar_sign_open",
+            "bf_ar_sign_render_gpu",
+            "bf_ar_sign_close",
             "bf_bsoc_decode_tile",
         ]
     }

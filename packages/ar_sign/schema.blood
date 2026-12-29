@@ -23,6 +23,7 @@ pub fn ar_sign_plugin_def() -> design.OfxPluginDef {
             design.p_dbl("SourceOffset", "", "Trim / Roll Offset", "InputSourceOffset", 0.0, -100000.0, 100000.0, "Controls"),
             design.p_dbl("ProgressOverride", "", "Manual Progress (-1 = auto)", "InputProgressOverride", -1.0, -1.0, 1.0, "Controls"),
             design.p_dbl("OcclusionStrength", "", "Occlusion Strength", "InputOcclusionStrength", 1.0, 0.0, 1.0, "Style"),
+            design.p_dbl("FocusMatch", "", "Focus Softness Match", "InputFocusMatch", 1.0, 0.0, 2.0, "Style"),
             design.p_dbl("DepthScale", "depth_scale", "3D Depth Scale", "InputDepthScale", 1.0, 0.0, 3.0, "Style"),
             design.p_dbl("EmissionScale", "emission_scale", "Emission Scale", "InputEmissionScale", 1.0, 0.0, 3.0, "Style"),
             design.p_dbl("GlowScale", "glow_scale", "Board Spill Scale", "InputGlowScale", 1.0, 0.0, 3.0, "Style"),

@@ -1,0 +1,336 @@
+/// Zero-render DaVinci Resolve AR sign sync + Speed Editor review marker readback.
+/// Places live `BF AR Sign` OpenFX chains directly on footage clips with `-MediaIn1.GlobalIn`
+/// trim-locking, idempotent `SetData("BF_SYNC_AR", ...)` preservation, and Cyan reveal markers
+/// so Josh can scrub sign-to-sign with the Speed Editor and zero video rendering.
+namespace resolve
+
+@derive(std.Json)
+pub struct ArSignItem {
+    pub id: str
+    pub name: str
+    pub spec_path: str
+    pub bsoc_path: str
+    /// Offset in frames from the clip's timeline start where the Cyan review marker lands
+    pub cue_offset_f: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ArClipGroup {
+    pub clip_path: str
+    /// Optional source in/out trim in frames (`end_frame < 0` = full clip)
+    pub start_frame: i64 = 0
+    pub end_frame: i64 = -1
+    pub signs: Vec<ArSignItem> = []
+}
+
+@derive(std.Json)
+pub struct ArReviewManifest {
+    pub project: str
+    pub timeline: str = "AR_Sign_Review"
+    pub fps: u32 = 50u32
+    pub width: i64 = 3840
+    pub height: i64 = 2160
+    /// Enable Resolve Timeline Proxy Half mode for smooth zero-render 50p review
+    pub proxy_half: bool = false
+    pub clips: Vec<ArClipGroup> = []
+}
+
+/// Read all timeline and clip Speed Editor markers from the active DaVinci Resolve timeline as JSON.
+pub fn read_timeline_markers() -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    let lua = """
+local pm = resolve:GetProjectManager()
+local proj = pm:GetCurrentProject()
+assert(proj, "No open Resolve project")
+local tl = proj:GetCurrentTimeline()
+assert(tl, "No active Resolve timeline")
+local start0 = tl:GetStartFrame()
+local fps = tonumber(tl:GetSetting("timelineFrameRate") or proj:GetSetting("timelineFrameRate") or "50") or 50
+local tl_markers = {}
+for frame, m in pairs(tl:GetMarkers() or {}) do
+  tl_markers[#tl_markers + 1] = {
+    frame = frame,
+    timeline_frame = start0 + frame,
+    sec = math.floor((frame / fps) * 100 + 0.5) / 100,
+    color = m.color or "",
+    name = m.name or "",
+    note = m.note or "",
+    duration = m.duration or 1,
+  }
+end
+table.sort(tl_markers, function(a, b) return a.frame < b.frame end)
+local clip_markers = {}
+local ntr = tl:GetTrackCount("video") or 0
+for tr = 1, ntr do
+  for _, it in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
+    local cm = it:GetMarkers() or {}
+    for frame, m in pairs(cm) do
+      clip_markers[#clip_markers + 1] = {
+        track = tr,
+        clip = it:GetName() or "",
+        clip_start = it:GetStart() - start0,
+        frame = frame,
+        color = m.color or "",
+        name = m.name or "",
+        note = m.note or "",
+      }
+    end
+  end
+end
+result = {
+  project = proj:GetName(),
+  timeline = tl:GetName(),
+  fps = fps,
+  timeline_markers = tl_markers,
+  clip_markers = clip_markers,
+}
+"""
+    run_resolve_lua(lua)?
+}
+
+/// Declaratively place or update a batch of live `BF AR Sign` clip effects and Cyan jump markers
+/// onto a DaVinci Resolve timeline without touching existing editorial cuts or user markers.
+pub fn sync_ar_signs(manifest: ArReviewManifest, create_fresh: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    if manifest.project.trim().is_empty() || manifest.timeline.trim().is_empty() {
+        fail bloodshot.err(.InvalidInput, "ArReviewManifest requires non-empty project and timeline")
+    }
+    let pname = lua_quote(manifest.project)
+    let tname = lua_quote(manifest.timeline)
+    let setup = if create_fresh {
+        """
+local pm = resolve:GetProjectManager()
+local proj = pm:CreateProject($pname)
+assert(proj, "Project '" .. $pname .. "' already exists or could not be created; pick a fresh name or omit --create-fresh")
+proj:SetSetting("timelineResolutionWidth", "${manifest.width}")
+proj:SetSetting("timelineResolutionHeight", "${manifest.height}")
+proj:SetSetting("timelineFrameRate", "${manifest.fps}")
+proj:SetSetting("timelinePlaybackFrameRate", "${manifest.fps}")
+proj:SetSetting("colorScienceMode", "davinciYRGBColorManagedv2")
+proj:SetSetting("rcmPresetMode", "Custom")
+proj:SetSetting("separateColorSpaceAndGamma", "0")
+proj:SetSetting("colorSpaceTimeline", "DaVinci WG/Intermediate")
+proj:SetSetting("colorSpaceOutput", "Rec.709 Gamma 2.4")
+proj:SetSetting("inputDRT", "DaVinci")
+proj:SetSetting("outputDRT", "DaVinci")
+proj:SetSetting("useInverseDRT", "1")
+proj:SetSetting("perfRenderCacheMode", "none")
+local mp = proj:GetMediaPool()
+local tl = mp:CreateEmptyTimeline($tname)
+assert(tl, "Cannot create timeline " .. $tname)
+proj:SetCurrentTimeline(tl)
+"""
+    } else {
+        """
+local pm = resolve:GetProjectManager()
+local proj = pm:GetCurrentProject()
+assert(proj and proj:GetName() == $pname, "Open project '" .. $pname .. "' in Resolve before syncing (or pass --create-fresh)")
+local mp = proj:GetMediaPool()
+local tl = nil
+for i = 1, (proj:GetTimelineCount() or 0) do
+  local cand = proj:GetTimelineByIndex(i)
+  if cand and cand:GetName() == $tname then tl = cand; break end
+end
+if not tl then
+  tl = mp:CreateEmptyTimeline($tname)
+  assert(tl, "Cannot create timeline " .. $tname)
+end
+proj:SetCurrentTimeline(tl)
+"""
+    }
+
+    let clips_lua: Vec<str> = []
+    for cg in manifest.clips {
+        let signs_lua: Vec<str> = []
+        for sg in cg.signs {
+            signs_lua.push(
+                "{ id = ${lua_quote(sg.id)}, name = ${lua_quote(sg.name)}, spec = ${lua_quote(sg.spec_path)}, bsoc = ${lua_quote(sg.bsoc_path)}, cue = ${sg.cue_offset_f} }"
+            )
+        }
+        let sjoin = join_csv(signs_lua)
+        clips_lua.push(
+            "{ path = ${lua_quote(cg.clip_path)}, start_f = ${cg.start_frame}, end_f = ${cg.end_frame}, signs = { $sjoin } }"
+        )
+    }
+    let cjoin = join_csv(clips_lua)
+    let proxy_lua = if manifest.proxy_half {
+        "pcall(function() proj:SetSetting(\"perfProxyMediaMode\", \"1\"); proj:SetSetting(\"perfProxyResolutionRatio\", \"half\") end)"
+    } else {
+        ""
+    }
+
+    let lua = """
+$setup
+$proxy_lua
+local start0 = tl:GetStartFrame()
+local plan_clips = { $cjoin }
+
+local function find_or_import_mpi(path)
+  local root = mp:GetRootFolder()
+  for _, item in ipairs(root:GetClipList() or {}) do
+    local fp = item:GetClipProperty("File Path") or ""
+    if fp == path then return item end
+  end
+  local imp = mp:ImportMedia({ path })
+  assert(imp and imp[1], "ImportMedia failed for " .. path)
+  return imp[1]
+end
+
+local function find_timeline_item(path, start_f, first_sign_id)
+  local items = tl:GetItemListInTrack("video", 1) or {}
+  if first_sign_id then
+    for _, it in ipairs(items) do
+      local c = it:GetFusionCompByIndex(1)
+      if c then
+        for _, tool in pairs(c:GetToolList(false) or {}) do
+          local meta = tool:GetData("BF_SYNC_AR")
+          if type(meta) == "table" and meta.id == first_sign_id then return it end
+        end
+      end
+    end
+  end
+  for _, it in ipairs(items) do
+    local mpi = it:GetMediaPoolItem()
+    local fp = mpi and (mpi:GetClipProperty("File Path") or "") or ""
+    if fp == path and (it:GetLeftOffset() or 0) == start_f then
+      return it
+    end
+  end
+  return nil
+end
+
+local function tc_for_abs(f_abs)
+  local fps = ${manifest.fps}
+  local ff = f_abs % fps
+  local tot_s = math.floor(f_abs / fps)
+  return string.format("%02d:%02d:%02d:%02d", math.floor(tot_s / 3600), math.floor(tot_s / 60) % 60, tot_s % 60, ff)
+end
+
+local summary = {}
+local existing_markers = tl:GetMarkers() or {}
+local function find_marker_frame(sid)
+  local needle = "id=" .. sid
+  for mf, m in pairs(existing_markers) do
+    if (m.note or ""):find(needle, 1, true) then return mf end
+  end
+  return nil
+end
+
+for _, cg in ipairs(plan_clips) do
+  local mpi = find_or_import_mpi(cg.path)
+  local first_id = cg.signs[1] and cg.signs[1].id or nil
+  local titem = find_timeline_item(cg.path, cg.start_f, first_id)
+  if not titem then
+    local spec = { mediaPoolItem = mpi }
+    if cg.end_f >= cg.start_f then
+      spec.startFrame = cg.start_f
+      spec.endFrame = cg.end_f
+    end
+    local added = mp:AppendToTimeline({ spec })
+    assert(added and added[1], "AppendToTimeline failed for " .. cg.path)
+    titem = added[1]
+  end
+
+  local clip_start_abs = titem:GetStart()
+  local clip_offset_tl = clip_start_abs - start0
+  tl:SetCurrentTimecode(tc_for_abs(clip_start_abs + 1))
+  resolve:OpenPage("fusion")
+  os.execute("sleep 0.5")
+  local comp = titem:GetFusionCompByIndex(1) or titem:AddFusionComp()
+  assert(comp, "Fusion comp unavailable for " .. cg.path)
+  local mi = comp:FindTool("MediaIn1")
+  local mo = comp:FindTool("MediaOut1")
+  assert(mi and mo, "MediaIn1/MediaOut1 missing")
+
+  -- Index existing synced AR sign nodes by BF_SYNC_AR.id
+  local by_id = {}
+  for _, tool in pairs(comp:GetToolList(false) or {}) do
+    local meta = tool:GetData("BF_SYNC_AR")
+    if type(meta) == "table" and meta.id then by_id[meta.id] = tool end
+  end
+
+  local prev = mi
+  local placed_n, updated_n = 0, 0
+  for idx, sg in ipairs(cg.signs) do
+    local node = by_id[sg.id]
+    local is_new = false
+    if not node then
+      node = comp:AddTool("ofx.com.bloodshotfusion.BFARSign", idx, 0)
+      assert(node, "Failed to add BFARSign — check BloodshotFusion.ofx.bundle")
+      node:SetAttrs({ TOOLS_Name = "AR_" .. sg.id })
+      node:SetInput("SpecPath", sg.spec)
+      node:SetInput("BsocPath", sg.bsoc)
+      node:SetInput("ColorSpace", 0)
+      node:SetInput("FocusMatch", 1.0)
+      node.SourceOffset:SetExpression("-MediaIn1.GlobalIn")
+      node:SetData("BF_SYNC_AR", { id = sg.id, spec = sg.spec, bsoc = sg.bsoc })
+      placed_n = placed_n + 1
+      is_new = true
+    else
+      local meta = node:GetData("BF_SYNC_AR") or {}
+      if meta.spec ~= sg.spec then node:SetInput("SpecPath", sg.spec); meta.spec = sg.spec end
+      if meta.bsoc ~= sg.bsoc then node:SetInput("BsocPath", sg.bsoc); meta.bsoc = sg.bsoc end
+      node:SetData("BF_SYNC_AR", meta)
+      updated_n = updated_n + 1
+    end
+    if is_new then
+      assert(node:ConnectInput("Source", prev:FindMainOutput(1)), "ConnectInput Source failed on " .. sg.id)
+    end
+    prev = node
+
+    local want_mf = clip_offset_tl + sg.cue
+    local old_mf = find_marker_frame(sg.id)
+    if old_mf ~= want_mf then
+      if old_mf then
+        tl:DeleteMarkerAtFrame(old_mf)
+        existing_markers[old_mf] = nil
+      end
+      tl:AddMarker(want_mf, "Cyan", "AR: " .. sg.name, "id=" .. sg.id .. " spec=" .. sg.spec, 1)
+      existing_markers[want_mf] = { note = "id=" .. sg.id }
+    end
+  end
+  if placed_n > 0 and #cg.signs > 0 then
+    assert(mo:ConnectInput("Input", prev:FindMainOutput(1)), "ConnectInput MediaOut1 failed")
+  end
+  summary[#summary + 1] = { clip = titem:GetName(), placed = placed_n, updated = updated_n, signs = #cg.signs }
+end
+
+resolve:OpenPage("edit")
+os.execute("sleep 0.3")
+pm:SaveProject()
+result = { project = proj:GetName(), timeline = tl:GetName(), clips = summary }
+"""
+    run_resolve_lua(lua)?
+}
+
+priv fn join_csv(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(", ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+test "ArReviewManifest JSON round-trip" {
+    let m = ArReviewManifest {
+        project: "AR_Review_Demo"
+        timeline: "Sign_Review"
+        proxy_half: true
+        clips: [
+            ArClipGroup {
+                clip_path: "clip_a.mp4"
+                start_frame: 0
+                end_frame: 289
+                signs: [
+                    ArSignItem { id: "s1", name: "Noodle Shop", spec_path: "s1.json", bsoc_path: "s1.bsoc", cue_offset_f: 12 }
+                ]
+            }
+        ]
+    }
+    let enc = std.json.encode(m)
+    let dec = (try std.json.decode<ArReviewManifest>(enc)).ok() ?? ArReviewManifest { project: "" }
+    assert(dec.project == "AR_Review_Demo" && dec.proxy_half && dec.clips.len() == 1 && dec.clips[0].signs[0].cue_offset_f == 12)
+}

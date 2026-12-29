@@ -111,12 +111,83 @@ static const char *kBFLinearKernelSrc =
 "    float h20, h21, h22;\n"
 "    int rx, ry, rw, rh;\n"
 "    int hasMatte;\n"
-"    float occlStrength, parallaxSplitV, subShiftU;\n"
+"    float occlStrength, parallaxSplitV, subShiftU, focusMatch;\n"
+"    float scaleX, scaleY;\n"
 "};\n"
+"inline float bfPerceptualLuma(const device float* p_Input, int srcOffX, int srcOffY, int srcRowFloats, int texOffX, int texOffY, int texHeight, int rwW, int rwH, int fx, int fy) {\n"
+"    int ix = clamp(fx - texOffX, 0, rwW - 1);\n"
+"    int iy = clamp((texHeight - 1 - fy) - texOffY, 0, rwH - 1);\n"
+"    int idx = (srcOffY + iy) * srcRowFloats + (srcOffX + ix) * 4;\n"
+"    float lum = max(0.0f, 0.2126f * p_Input[idx] + 0.7152f * p_Input[idx + 1] + 0.0722f * p_Input[idx + 2]);\n"
+"    return pow(clamp(lum, 0.0f, 2.0f), 0.45f);\n"
+"}\n"
+"kernel void BFArFocusKernel(\n"
+"    constant BFArUniforms& u           [[buffer(11)]],\n"
+"    const device float* p_Input        [[buffer(0)]],\n"
+"    device float* p_FocusOut           [[buffer(12)]],\n"
+"    texture2d<float, access::sample> p_W [[texture(1)]],\n"
+"    uint tid                           [[thread_index_in_threadgroup]])\n"
+"{\n"
+"    threadgroup float tg1[256];\n"
+"    threadgroup float tg4[256];\n"
+"    float sg1 = 0.0f, sg4 = 0.0f;\n"
+"    if (u.focusMatch > 0.01f && u.rw > 16 && u.rh > 16) {\n"
+"        constexpr sampler sw(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+"        uint gx = tid & 15u;\n"
+"        uint gy = tid >> 4u;\n"
+"        for (uint sy = gy; sy < 48u; sy += 16u) {\n"
+"            float fy_src = float(u.ry + 6) + (float(sy) / 48.0f) * float(max(1, u.rh - 12));\n"
+"            int fy = int(round((fy_src + 0.5f) / max(u.scaleY, 0.25f) - 0.5f));\n"
+"            for (uint sx = gx; sx < 48u; sx += 16u) {\n"
+"                float fx_src = float(u.rx + 6) + (float(sx) / 48.0f) * float(max(1, u.rw - 12));\n"
+"                int fx = int(round((fx_src + 0.5f) / max(u.scaleX, 0.25f) - 0.5f));\n"
+"                if (u.hasMatte != 0) {\n"
+"                    float2 muv = float2((fx_src - float(u.rx) + 0.5f) / float(u.rw), (fy_src - float(u.ry) + 0.5f) / float(u.rh));\n"
+"                    if (p_W.sample(sw, muv).r < 0.8f) continue;\n"
+"                }\n"
+"                float lxP4 = bfPerceptualLuma(p_Input, u.srcOffX, u.srcOffY, u.srcRowFloats, u.texOffX, u.texOffY, u.texHeight, u.rwWidth, u.rwHeight, fx + 4, fy);\n"
+"                float lxM4 = bfPerceptualLuma(p_Input, u.srcOffX, u.srcOffY, u.srcRowFloats, u.texOffX, u.texOffY, u.texHeight, u.rwWidth, u.rwHeight, fx - 4, fy);\n"
+"                float lyP4 = bfPerceptualLuma(p_Input, u.srcOffX, u.srcOffY, u.srcRowFloats, u.texOffX, u.texOffY, u.texHeight, u.rwWidth, u.rwHeight, fx, fy + 4);\n"
+"                float lyM4 = bfPerceptualLuma(p_Input, u.srcOffX, u.srcOffY, u.srcRowFloats, u.texOffX, u.texOffY, u.texHeight, u.rwWidth, u.rwHeight, fx, fy - 4);\n"
+"                float g4 = sqrt((lxP4 - lxM4) * (lxP4 - lxM4) + (lyP4 - lyM4) * (lyP4 - lyM4));\n"
+"                if (g4 > 0.14f) {\n"
+"                    float lxP1 = bfPerceptualLuma(p_Input, u.srcOffX, u.srcOffY, u.srcRowFloats, u.texOffX, u.texOffY, u.texHeight, u.rwWidth, u.rwHeight, fx + 1, fy);\n"
+"                    float lxM1 = bfPerceptualLuma(p_Input, u.srcOffX, u.srcOffY, u.srcRowFloats, u.texOffX, u.texOffY, u.texHeight, u.rwWidth, u.rwHeight, fx - 1, fy);\n"
+"                    float lyP1 = bfPerceptualLuma(p_Input, u.srcOffX, u.srcOffY, u.srcRowFloats, u.texOffX, u.texOffY, u.texHeight, u.rwWidth, u.rwHeight, fx, fy + 1);\n"
+"                    float lyM1 = bfPerceptualLuma(p_Input, u.srcOffX, u.srcOffY, u.srcRowFloats, u.texOffX, u.texOffY, u.texHeight, u.rwWidth, u.rwHeight, fx, fy - 1);\n"
+"                    float g1 = sqrt((lxP1 - lxM1) * (lxP1 - lxM1) + (lyP1 - lyM1) * (lyP1 - lyM1));\n"
+"                    if (g1 > 0.15f * g4) {\n"
+"                        sg1 += g1 * g1;\n"
+"                        sg4 += g4 * g4;\n"
+"                    }\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    tg1[tid] = sg1;\n"
+"    tg4[tid] = sg4;\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    for (uint s = 128u; s > 0u; s >>= 1u) {\n"
+"        if (tid < s) { tg1[tid] += tg1[tid + s]; tg4[tid] += tg4[tid + s]; }\n"
+"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    }\n"
+"    if (tid == 0u) {\n"
+"        float sigma = 0.0f;\n"
+"        if (u.focusMatch > 0.01f && tg4[0] > 1e-4f) {\n"
+"            float r_rms = sqrt(tg1[0] / tg4[0]);\n"
+"            if (r_rms < 0.58f) {\n"
+"                float ratio = 0.58f / max(r_rms, 0.14f);\n"
+"                sigma = min(5.2f, 2.75f * sqrt(max(0.0f, ratio * ratio - 1.0f))) * u.focusMatch * 0.5f * (u.scaleX + u.scaleY);\n"
+"            }\n"
+"        }\n"
+"        p_FocusOut[0] = sigma;\n"
+"    }\n"
+"}\n"
 "kernel void BFArWarpOccludeKernel(\n"
 "    constant BFArUniforms& u                [[buffer(11)]],\n"
 "    const device float* p_Input             [[buffer(0)]],\n"
 "    device float* p_Output                  [[buffer(8)]],\n"
+"    const device float* p_Focus             [[buffer(12)]],\n"
 "    texture2d<float, access::sample> p_Sign [[texture(0)]],\n"
 "    texture2d<float, access::sample> p_W    [[texture(1)]],\n"
 "    texture2d<float, access::sample> p_F    [[texture(2)]],\n"
@@ -126,8 +197,8 @@ static const char *kBFLinearKernelSrc =
 "    const int outIdx = (u.dstOffY + int(id.y)) * u.dstRowFloats + (u.dstOffX + int(id.x)) * 4;\n"
 "    const int inIdx  = (u.srcOffY + int(id.y)) * u.srcRowFloats + (u.srcOffX + int(id.x)) * 4;\n"
 "    const float4 bg = float4(p_Input[inIdx], p_Input[inIdx + 1], p_Input[inIdx + 2], p_Input[inIdx + 3]);\n"
-"    const float fx = float(u.texOffX + int(id.x));\n"
-"    const float fy = float((u.texHeight - 1) - (u.texOffY + int(id.y)));\n"
+"    const float fx = (float(u.texOffX + int(id.x)) + 0.5f) * u.scaleX - 0.5f;\n"
+"    const float fy = (float((u.texHeight - 1) - (u.texOffY + int(id.y))) + 0.5f) * u.scaleY - 0.5f;\n"
 "    const float pw = u.h20 * fx + u.h21 * fy + u.h22;\n"
 "    if (fabs(pw) < 1e-6f) {\n"
 "        p_Output[outIdx] = bg.x; p_Output[outIdx+1] = bg.y; p_Output[outIdx+2] = bg.z; p_Output[outIdx+3] = bg.w;\n"
@@ -136,12 +207,27 @@ static const char *kBFLinearKernelSrc =
 "    float su = (u.h00 * fx + u.h01 * fy + u.h02) / pw;\n"
 "    const float sv = (u.h10 * fx + u.h11 * fy + u.h12) / pw;\n"
 "    if (u.parallaxSplitV > 0.001f && sv > u.parallaxSplitV) su -= u.subShiftU;\n"
-"    if (su < 0.0f || su > 1.0f || sv < 0.0f || sv > 1.0f) {\n"
+"    if (su < -0.02f || su > 1.02f || sv < -0.02f || sv > 1.02f) {\n"
 "        p_Output[outIdx] = bg.x; p_Output[outIdx+1] = bg.y; p_Output[outIdx+2] = bg.z; p_Output[outIdx+3] = bg.w;\n"
 "        return;\n"
 "    }\n"
 "    constexpr sampler s(coord::normalized, address::clamp_to_zero, filter::linear);\n"
-"    const float4 px = p_Sign.sample(s, float2(su, sv));\n"
+"    const float blurPx = (u.focusMatch > 0.01f) ? p_Focus[0] : 0.0f;\n"
+"    float4 px;\n"
+"    if (blurPx <= 0.18f) {\n"
+"        px = (su >= 0.0f && su <= 1.0f && sv >= 0.0f && sv <= 1.0f) ? p_Sign.sample(s, float2(su, sv)) : float4(0.0f);\n"
+"    } else {\n"
+"        float2 du_dx = float2((u.h00 - u.h20 * su) / pw, (u.h10 - u.h20 * sv) / pw);\n"
+"        float2 du_dy = float2((u.h01 - u.h21 * su) / pw, (u.h11 - u.h21 * sv) / pw);\n"
+"        float2 uv0 = float2(su, sv);\n"
+"        float2 r1x = du_dx * (0.95f * blurPx), r1y = du_dy * (0.95f * blurPx);\n"
+"        float2 r2d = (du_dx + du_dy) * (1.06f * blurPx), r2a = (du_dx - du_dy) * (1.06f * blurPx);\n"
+"        float2 r3x = du_dx * (2.10f * blurPx), r3y = du_dy * (2.10f * blurPx);\n"
+"        px  = 0.20f * p_Sign.sample(s, uv0);\n"
+"        px += 0.10f * (p_Sign.sample(s, uv0 + r1x) + p_Sign.sample(s, uv0 - r1x) + p_Sign.sample(s, uv0 + r1y) + p_Sign.sample(s, uv0 - r1y));\n"
+"        px += 0.06f * (p_Sign.sample(s, uv0 + r2d) + p_Sign.sample(s, uv0 - r2d) + p_Sign.sample(s, uv0 + r2a) + p_Sign.sample(s, uv0 - r2a));\n"
+"        px += 0.04f * (p_Sign.sample(s, uv0 + r3x) + p_Sign.sample(s, uv0 - r3x) + p_Sign.sample(s, uv0 + r3y) + p_Sign.sample(s, uv0 - r3y));\n"
+"    }\n"
 "    const float a = clamp(px.a, 0.0f, 1.0f);\n"
 "    if (a <= 1e-5f) {\n"
 "        p_Output[outIdx] = bg.x; p_Output[outIdx+1] = bg.y; p_Output[outIdx+2] = bg.z; p_Output[outIdx+3] = bg.w;\n"
@@ -190,7 +276,8 @@ typedef struct {
     float h20, h21, h22;
     int rx, ry, rw, rh;
     int hasMatte;
-    float occlStrength, parallaxSplitV, subShiftU;
+    float occlStrength, parallaxSplitV, subShiftU, focusMatch;
+    float scaleX, scaleY;
 } BFArUniforms;
 
 typedef struct {
@@ -219,6 +306,7 @@ typedef int32_t  (*FnTweetRenderGpu)(uint64_t, const uint8_t *, size_t, uint64_t
 typedef int32_t  (*FnClose)(uint64_t);
 typedef uint64_t (*FnGraphicOpen)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, uint32_t);
 typedef int32_t  (*FnGraphicRenderGpu)(uint64_t, const uint8_t *, size_t, uint64_t);
+typedef uint64_t (*FnArSignOpen)(const uint8_t *, size_t, uint32_t, uint32_t);
 typedef uint64_t (*FnBsocDecode)(const uint8_t *, size_t, uint8_t *, size_t);
 typedef int32_t  (*FnThreadEnter)(void);
 
@@ -230,6 +318,9 @@ static FnClose            gFnTweetClose = NULL;
 static FnGraphicOpen      gFnGraphicOpen = NULL;
 static FnGraphicRenderGpu gFnGraphicRenderGpu = NULL;
 static FnClose            gFnGraphicClose = NULL;
+static FnArSignOpen       gFnArSignOpen = NULL;
+static FnGraphicRenderGpu gFnArSignRenderGpu = NULL;
+static FnClose            gFnArSignClose = NULL;
 static FnBsocDecode       gFnBsocDecode = NULL;
 static FnThreadEnter      gFnThreadEnter = NULL;
 
@@ -248,7 +339,7 @@ static const OfxImageEffectSuiteV1 *gEffectSuite = NULL;
 // -----------------------------------------------------------------------------
 @interface BFSession : NSObject
 @property (nonatomic, assign) uint64_t handle;
-@property (nonatomic, assign) BOOL isTweet;
+@property (nonatomic, assign) int sessionKind; // 0 = graphic, 1 = tweet, 2 = ar_sign
 @property (nonatomic, assign) int w;
 @property (nonatomic, assign) int h;
 @property (nonatomic, assign) uint64_t vramBytes;
@@ -301,6 +392,7 @@ static void bfLogPerf(const char *kind, double time, int w, int h, BOOL hit, dou
 @interface BFPipePair : NSObject
 @property (nonatomic, strong) id<MTLComputePipelineState> compPipe;
 @property (nonatomic, strong) id<MTLComputePipelineState> arPipe;
+@property (nonatomic, strong) id<MTLComputePipelineState> focusPipe;
 @property (nonatomic, strong) id<MTLTexture> dummyW;
 @property (nonatomic, strong) id<MTLTexture> dummyF;
 @end
@@ -312,6 +404,8 @@ static void bfLogPerf(const char *kind, double time, int w, int h, BOOL hit, dou
 @property (nonatomic, assign) size_t size;
 @property (nonatomic, assign) uint64_t mtime;
 @property (nonatomic, assign) int32_t frameStart;
+@property (nonatomic, assign) uint32_t videoW;
+@property (nonatomic, assign) uint32_t videoH;
 @property (nonatomic, assign) uint32_t numFrames;
 @property (nonatomic, assign) uint64_t tableOffset;
 @end
@@ -415,6 +509,8 @@ static BFBsocFile *bfLoadBsocFile(NSString *bsocPath) {
     if (memcmp(map, "BSOC", 4) != 0 || bfReadU32LE(map + 4) != 2u) { munmap(map, (size_t)st.st_size); return nil; }
     BFBsocFile *bf = [BFBsocFile new];
     bf.mapped = map; bf.size = (size_t)st.st_size; bf.mtime = mtime;
+    bf.videoW = bfReadU32LE(map + 8);
+    bf.videoH = bfReadU32LE(map + 12);
     bf.frameStart = (int32_t)bfReadU32LE(map + 16);
     bf.numFrames = bfReadU32LE(map + 20);
     bf.tableOffset = bfReadU64LE(map + 40);
@@ -448,8 +544,10 @@ static BFPipePair *bfPipelinesForQueue(id<MTLCommandQueue> queue) {
         if (lib) {
             id<MTLFunction> f0 = [lib newFunctionWithName:@"BFLinearCompositeKernel"];
             id<MTLFunction> f1 = [lib newFunctionWithName:@"BFArWarpOccludeKernel"];
+            id<MTLFunction> f2 = [lib newFunctionWithName:@"BFArFocusKernel"];
             id<MTLComputePipelineState> p0 = f0 ? [queue.device newComputePipelineStateWithFunction:f0 error:&err] : nil;
             id<MTLComputePipelineState> p1 = f1 ? [queue.device newComputePipelineStateWithFunction:f1 error:&err] : nil;
+            id<MTLComputePipelineState> p2 = f2 ? [queue.device newComputePipelineStateWithFunction:f2 error:&err] : nil;
             MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1 height:1 mipmapped:NO];
             td.usage = MTLTextureUsageShaderRead;
             id<MTLTexture> dw = [queue.device newTextureWithDescriptor:td];
@@ -458,9 +556,9 @@ static BFPipePair *bfPipelinesForQueue(id<MTLCommandQueue> queue) {
             fd.usage = MTLTextureUsageShaderRead;
             id<MTLTexture> df = [queue.device newTextureWithDescriptor:fd];
             uint8_t z4[4] = {0, 0, 0, 0}; [df replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:z4 bytesPerRow:4];
-            if (p0 && p1 && dw && df) {
+            if (p0 && p1 && p2 && dw && df) {
                 pair = [BFPipePair new];
-                pair.compPipe = p0; pair.arPipe = p1; pair.dummyW = dw; pair.dummyF = df;
+                pair.compPipe = p0; pair.arPipe = p1; pair.focusPipe = p2; pair.dummyW = dw; pair.dummyF = df;
                 [gPipelines setObject:pair forKey:queue];
             }
         }
@@ -490,7 +588,9 @@ static void bfDestroySessionUnlocked(BFSession *v) {
     if (v.handle != 0) {
         pthread_mutex_lock(&gBloodshotMu);
         if (gFnThreadEnter) gFnThreadEnter();
-        if (v.isTweet) gFnTweetClose(v.handle); else gFnGraphicClose(v.handle);
+        if (v.sessionKind == 1) gFnTweetClose(v.handle);
+        else if (v.sessionKind == 2 && gFnArSignClose) gFnArSignClose(v.handle);
+        else gFnGraphicClose(v.handle);
         pthread_mutex_unlock(&gBloodshotMu);
         v.handle = 0;
     }
@@ -540,7 +640,7 @@ static BOOL bfRenderOrFetchTexture(
     BOOL *outCacheHit)
 {
     NSString *kind = pdef[@"kind"];
-    BOOL isTweet = [kind isEqualToString:@"tweet"];
+    int sessionKind = [kind isEqualToString:@"tweet"] ? 1 : ([kind isEqualToString:@"ar_sign"] ? 2 : 0);
     NSString *sKey = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%@|%dx%d",
         kind, sessionSalt ?: @"", postsDir ?: @"", fontsDir ?: @"", displayFont ?: @"", assetOrUrl ?: @"", backdropImg ?: @"", w, h];
 
@@ -560,12 +660,15 @@ static BOOL bfRenderOrFetchTexture(
         uint64_t hnd = 0;
         pthread_mutex_lock(&gBloodshotMu);
         if (gFnThreadEnter) gFnThreadEnter();
-        if (isTweet) {
+        if (sessionKind == 1) {
             const char *p = postsDir.UTF8String ?: "", *f = fontsDir.UTF8String ?: "";
             const char *u = assetOrUrl.UTF8String ?: "", *b = backdropImg.UTF8String ?: "";
             hnd = gFnTweetOpen((const uint8_t *)p, strlen(p), (const uint8_t *)f, strlen(f),
                                (const uint8_t *)u, strlen(u), (const uint8_t *)b, strlen(b),
                                (uint32_t)w, (uint32_t)h);
+        } else if (sessionKind == 2 && gFnArSignOpen) {
+            const char *a = assetOrUrl.UTF8String ?: "";
+            hnd = gFnArSignOpen((const uint8_t *)a, strlen(a), (uint32_t)w, (uint32_t)h);
         } else {
             const char *k = kind.UTF8String ?: "", *a = assetOrUrl.UTF8String ?: "";
             const char *f = fontsDir.UTF8String ?: "", *df = displayFont.UTF8String ?: "";
@@ -578,7 +681,7 @@ static BOOL bfRenderOrFetchTexture(
 
         BFSession *fresh = [BFSession new];
         fresh.handle = hnd;
-        fresh.isTweet = isTweet;
+        fresh.sessionKind = sessionKind;
         fresh.w = w;
         fresh.h = h;
         fresh.vramBytes = ringBytes;
@@ -590,7 +693,9 @@ static BOOL bfRenderOrFetchTexture(
             if (!t) {
                 pthread_mutex_lock(&gBloodshotMu);
                 if (gFnThreadEnter) gFnThreadEnter();
-                if (isTweet) gFnTweetClose(hnd); else gFnGraphicClose(hnd);
+                if (sessionKind == 1) gFnTweetClose(hnd);
+                else if (sessionKind == 2 && gFnArSignClose) gFnArSignClose(hnd);
+                else gFnGraphicClose(hnd);
                 pthread_mutex_unlock(&gBloodshotMu);
                 return NO;
             }
@@ -643,9 +748,11 @@ static BOOL bfRenderOrFetchTexture(
                 const char *cstr = controls.UTF8String ?: "";
                 pthread_mutex_lock(&gBloodshotMu);
                 if (gFnThreadEnter) gFnThreadEnter();
-                int32_t rc = isTweet
+                int32_t rc = (sessionKind == 1)
                     ? gFnTweetRenderGpu(sess.handle, (const uint8_t *)cstr, strlen(cstr), (uint64_t)(uintptr_t)(__bridge void *)dstTex)
-                    : gFnGraphicRenderGpu(sess.handle, (const uint8_t *)cstr, strlen(cstr), (uint64_t)(uintptr_t)(__bridge void *)dstTex);
+                    : ((sessionKind == 2 && gFnArSignRenderGpu)
+                        ? gFnArSignRenderGpu(sess.handle, (const uint8_t *)cstr, strlen(cstr), (uint64_t)(uintptr_t)(__bridge void *)dstTex)
+                        : gFnGraphicRenderGpu(sess.handle, (const uint8_t *)cstr, strlen(cstr), (uint64_t)(uintptr_t)(__bridge void *)dstTex));
                 pthread_mutex_unlock(&gBloodshotMu);
                 if (rc != 0) {
                     rendered = NO;
@@ -869,7 +976,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
         NSString *displayFontParamName = pdef[@"display_font_param"] ?: @"DisplayFont";
 
         NSString *postsDir = @"", *fontsDir = @"", *displayFont = @"", *assetOrUrl = @"", *backdropImg = @"", *bsocPath = @"";
-        double cueFrame = -1.0, cueDur = 0.0, clipStart = -1.0, srcOffset = 0.0, progOv = -1.0, occlStr = 1.0;
+        double cueFrame = -1.0, cueDur = 0.0, clipStart = -1.0, srcOffset = 0.0, progOv = -1.0, occlStr = 1.0, focusMatch = 1.0;
         int colorSpace = 0, compositeOver = 0;
         NSMutableString *kv = [NSMutableString new];
 
@@ -901,6 +1008,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 else if ([pname isEqualToString:@"SourceOffset"]) srcOffset = v;
                 else if ([pname isEqualToString:@"ProgressOverride"]) progOv = v;
                 else if ([pname isEqualToString:@"OcclusionStrength"]) occlStr = v;
+                else if ([pname isEqualToString:@"FocusMatch"]) focusMatch = v;
                 if (pkey.length) [kv appendFormat:@"%@=%.6f\n", pkey, v];
                 if ([pm[@"velocity"] boolValue] && pkey.length) {
                     double vPrev = 0.0, vNext = 0.0;
@@ -1043,6 +1151,8 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 wTex = wt; fTex = ft; hasMatte = 1;
             }
             float subShiftU = (meta.refW > 1.0f) ? (bfEvalShiftX(meta.shiftKeys, (double)srcFrame - cStart) / meta.refW) : 0.0f;
+            float scaleX = (bsoc.videoW > 0u && texW > 0) ? ((float)bsoc.videoW / (float)texW) : 1.0f;
+            float scaleY = (bsoc.videoH > 0u && texH > 0) ? ((float)bsoc.videoH / (float)texH) : 1.0f;
             BFArUniforms auni = {
                 .rwWidth = rwW, .rwHeight = rwH, .dstOffX = dstOffX, .dstOffY = dstOffY,
                 .srcOffX = srcOffX, .srcOffY = srcOffY, .texOffX = texOffX, .texOffY = texOffY,
@@ -1050,22 +1160,31 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 .h00 = hInv[0], .h01 = hInv[1], .h02 = hInv[2], .h10 = hInv[3], .h11 = hInv[4], .h12 = hInv[5],
                 .h20 = hInv[6], .h21 = hInv[7], .h22 = hInv[8],
                 .rx = rx, .ry = ry, .rw = rw, .rh = rh, .hasMatte = hasMatte,
-                .occlStrength = (float)occlStr, .parallaxSplitV = meta.parallaxSplitV, .subShiftU = subShiftU,
+                .occlStrength = (float)occlStr, .parallaxSplitV = meta.parallaxSplitV, .subShiftU = subShiftU, .focusMatch = (float)focusMatch,
+                .scaleX = scaleX, .scaleY = scaleY,
             };
+            id<MTLBuffer> focusBuf = [queue.device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
             id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+            id<MTLComputeCommandEncoder> enc = (cb && focusBuf) ? [cb computeCommandEncoder] : nil;
             if (!cb || !enc) { dispatch_group_leave(signGrp); if (srcImg) gEffectSuite->clipReleaseImage(srcImg); gEffectSuite->clipReleaseImage(dstImg); return kOfxStatFailed; }
             cb.label = @"BFArWarpOccludeKernel";
+            [enc setComputePipelineState:pipes.focusPipe];
+            [enc setBuffer:srcBuf offset:0 atIndex:0];
+            [enc setBuffer:focusBuf offset:0 atIndex:12];
+            [enc setTexture:wTex atIndex:1];
+            [enc setBytes:&auni length:sizeof(auni) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc setComputePipelineState:pipes.arPipe];
-            [enc setBuffer:srcBuf offset:0 atIndex:0]; [enc setBuffer:dstBuf offset:0 atIndex:8];
+            [enc setBuffer:srcBuf offset:0 atIndex:0]; [enc setBuffer:dstBuf offset:0 atIndex:8]; [enc setBuffer:focusBuf offset:0 atIndex:12];
             [enc setTexture:signTex atIndex:0]; [enc setTexture:wTex atIndex:1]; [enc setTexture:fTex atIndex:2];
             [enc setBytes:&auni length:sizeof(auni) atIndex:11];
             NSUInteger exeW = pipes.arPipe.threadExecutionWidth;
             [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)rwW + exeW - 1) / exeW, (NSUInteger)rwH, 1) threadsPerThreadgroup:MTLSizeMake(exeW, 1, 1)];
             [enc endEncoding];
             id<MTLTexture> keepS = signTex, keepW = wTex, keepF = fTex;
+            id<MTLBuffer> keepFB = focusBuf;
             dispatch_group_t keepG = signGrp;
-            [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) { (void)keepS; (void)keepW; (void)keepF; dispatch_group_leave(keepG); }];
+            [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) { (void)keepS; (void)keepW; (void)keepF; (void)keepFB; dispatch_group_leave(keepG); }];
             [cb commit];
             if (bfPerfLogPath()) bfLogPerf("ar_sign", time, rwW, rwH, arHit, (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0);
             if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
@@ -1231,6 +1350,9 @@ static void bfEnsureLoaded(void) {
                 gFnGraphicOpen      = (FnGraphicOpen)dlsym(h, "bf_graphic_open");
                 gFnGraphicRenderGpu = (FnGraphicRenderGpu)dlsym(h, "bf_graphic_render_gpu");
                 gFnGraphicClose     = (FnClose)dlsym(h, "bf_graphic_close");
+                gFnArSignOpen       = (FnArSignOpen)dlsym(h, "bf_ar_sign_open");
+                gFnArSignRenderGpu  = (FnGraphicRenderGpu)dlsym(h, "bf_ar_sign_render_gpu");
+                gFnArSignClose      = (FnClose)dlsym(h, "bf_ar_sign_close");
                 gFnBsocDecode       = (FnBsocDecode)dlsym(h, "bf_bsoc_decode_tile");
                 gFnThreadEnter      = (FnThreadEnter)dlsym(h, "blood_thread_enter");
                 if (gFnSchema && gFnTweetOpen && gFnTweetRenderGpu && gFnGraphicOpen && gFnGraphicRenderGpu) {
