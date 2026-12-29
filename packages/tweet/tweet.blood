@@ -44,6 +44,8 @@ pub struct Post {
     pub likes: str = ""
     pub bookmarks: str = ""
     pub community_note: str = ""
+    /// Legacy alias accepted when loading older post fixtures (`note` -> merged into `community_note`).
+    pub note: str = ""
     pub pictures: Vec<Picture> = []
     pub quoted: Vec<Post> = []
 }
@@ -56,6 +58,9 @@ pub struct Include {
     pub picture: bool = true
     pub community_note: bool = true
     pub view_metrics: bool = true
+    /// Optional card viewport height in CSS px (`> 0` caps single/paired photos so header + body +
+    /// whole unclipped photo remain visible together inside the card window).
+    pub window_css: f32 = 0.0
 }
 
 pub extern service MipHost {
@@ -136,11 +141,27 @@ pub struct Tweet {
     pub words: u64 = 0
 }
 
-/// Extract the numeric status ID (or JSON path stem) from an X URL or bare status ID.
+priv fn is_numeric_seg(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+/// Extract the numeric status ID (handling `/status/<id>/photo/1`) or JSON path stem.
 pub fn extract_status_id(url_or_id: str) -> str {
     let trimmed = url_or_id.trim()
     let no_query = trimmed.split("?")[0]
-    let parts = no_query.split("/")
+    let no_frag = no_query.split("#")[0]
+    let parts = no_frag.split("/")
+    for i in 0..parts.len() {
+        if (parts[i] == "status" || parts[i] == "statuses") && i + 1 < parts.len() {
+            let next = parts[i + 1].clone()
+            if is_numeric_seg(next) { return next }
+        }
+    }
     let last = ""
     for p in parts {
         if !p.is_empty() { last = p.clone() }
@@ -166,6 +187,9 @@ pub fn saved(folder: str, url_or_id: str) -> Post needs { std.sys.Fs } fails { b
     }
     let post = try { std.json.decode<Post>(raw)? } catch {
         _ => fail bloodshot.err(.InvalidInput, "invalid tweet JSON at $file")
+    }
+    if post.community_note.is_empty() && !post.note.is_empty() {
+        post.community_note = post.note.clone()
     }
     post.resolve_paths(folder)
     post
@@ -487,24 +511,39 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
 
     if include.picture && !post.pictures.is_empty() {
         let inner = col_w - 2.0 * PAD
+        // When rendered inside a bounded card window (`window_css > 0`), cap photo height so the
+        // author header, body text, and entire unclipped photo fit together in one frame.
+        let metrics_reserve: f32 = if include.view_metrics { 84.0 } else { 26.0 }
+        let max_photo_css: f32 = if include.window_css > 0.0 {
+            std.num.clamp<f32>(include.window_css - y - metrics_reserve - 16.0, 96.0, 340.0)
+        } else {
+            340.0
+        }
         if post.pair_photos && post.pictures.len() == 2 {
             let left = post.pictures[0]
             let right = post.pictures[1]
             let a = std.num.max<f32>(1.0, left.width) / std.num.max<f32>(1.0, left.height)
             let b = std.num.max<f32>(1.0, right.width) / std.num.max<f32>(1.0, right.height)
-            let height = (inner - 2.0) / (a + b)
+            let nat_h = (inner - 2.0) / (a + b)
+            let height = std.num.min<f32>(nat_h, max_photo_css)
+            let total_w = height * (a + b) + 2.0
+            let x0 = PAD + std.num.max<f32>(0.0, (inner - total_w) * 0.5)
             y += 12.0
-            let x = PAD + height * a + 2.0
-            t.marks.push(.Image { mips: shelf.mip_slot(left.file), rect: ui.Rect.new(PAD, y, height * a, height) })
-            t.marks.push(.Image { mips: shelf.mip_slot(right.file), rect: ui.Rect.new(x, y, height * b, height) })
+            let x1 = x0 + height * a + 2.0
+            t.marks.push(.Image { mips: shelf.mip_slot(left.file), rect: ui.Rect.new(x0, y, height * a, height) })
+            t.marks.push(.Image { mips: shelf.mip_slot(right.file), rect: ui.Rect.new(x1, y, height * b, height) })
             y += height
         } else {
             for picture in post.pictures {
                 y += 12.0
-                let height = inner * picture.height / std.num.max<f32>(1.0, picture.width)
-                let rect = ui.Rect.new(PAD, y, inner, height)
+                let aspect = std.num.max<f32>(1.0, picture.width) / std.num.max<f32>(1.0, picture.height)
+                let nat_h = inner / aspect
+                let height = std.num.min<f32>(nat_h, max_photo_css)
+                let draw_w = std.num.min<f32>(inner, height * aspect)
+                let draw_x = PAD + std.num.max<f32>(0.0, (inner - draw_w) * 0.5)
+                let rect = ui.Rect.new(draw_x, y, draw_w, height)
                 t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect })
-                t.marks.push(.Outline { rect, radius: 2.0 })
+                t.marks.push(.Outline { rect, radius: 6.0 })
                 y += height
             }
         }
@@ -648,7 +687,8 @@ pub fn Tweet.draw(
     }
 }
 
-/// Draw ONLY the author header marks (marks with `y < header_bottom`) pinned at the top of `window`.
+/// Draw ONLY the author header marks (marks with `y < header_bottom`) pinned at the top of `window`,
+/// with a smooth top-edge separator + soft gradient scrim fading in via `rule_alpha` (`0..1`).
 pub fn Tweet.draw_pinned_header(
     t: Tweet,
     mut stage: bloodshot.Stage,
@@ -658,15 +698,32 @@ pub fn Tweet.draw_pinned_header(
     window: ui.Rect,
     scale: f32,
     paper: ui.Color,
+    rule_alpha: f32 = 1.0,
 ) {
     let place = Placement { x: window.x, y: window.y, scale }
     let hdr_h = t.header_bottom * scale
+    let ra = std.num.clamp<f32>(rule_alpha, 0.0, 1.0)
     let _ = bloodshot.draw_panel(mut v, "$key-pin-bg", ui.Rect.new(window.x, window.y, window.w, hdr_h), bloodshot.PanelSpec {
         fill: paper
     })
-    let _ = bloodshot.draw_panel(mut v, "$key-pin-rule", ui.Rect.new(window.x, window.y + hdr_h - 1.5, window.w, 1.5), bloodshot.PanelSpec {
-        fill: RULE_INK
-    })
+    if ra > 0.01 {
+        let fade_h: f32 = 14.0
+        let scrim_top = ui.Color { a: 0.92 * ra, ..paper }
+        let scrim_clear = ui.Color { a: 0.0, ..paper }
+        let sy = window.y + hdr_h
+        stage.fill_quad_gradient(
+            [
+                ui.canvas.Pt.new(window.x, sy),
+                ui.canvas.Pt.new(window.x + window.w, sy),
+                ui.canvas.Pt.new(window.x + window.w, sy + fade_h),
+                ui.canvas.Pt.new(window.x, sy + fade_h),
+            ],
+            [scrim_top, scrim_top, scrim_clear, scrim_clear],
+        )
+        let _ = bloodshot.draw_panel(mut v, "$key-pin-rule", ui.Rect.new(window.x, window.y + hdr_h - 1.5, window.w, 1.5), bloodshot.PanelSpec {
+            fill: ui.Color { a: ra, ..RULE_INK }
+        })
+    }
     for i in 0..std.num.min<u64>(t.marks.len(), 6) {
         match t.marks[i] {
             .Line { text, x, y, size, face, ink } => {

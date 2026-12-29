@@ -89,7 +89,9 @@ pub struct PlannedMedia {
     pub at_frame: i64
     pub duration_frames: i64
     pub source_start: i64 = 0
-    pub source_end: i64 = 124
+    pub source_end: i64 = -1
+    pub include_audio: bool = false
+    pub audio_only: bool = false
 }
 
 pub struct PlannedGenerator {
@@ -111,6 +113,7 @@ pub struct EditPlan {
     pub fps: u32
     pub media: Vec<PlannedMedia> = []
     pub generators: Vec<PlannedGenerator> = []
+    pub subtitles_srt: str = ""
     pub total_frames: i64 = 0
 }
 
@@ -138,6 +141,8 @@ pub struct TweetPlacement {
     pub include_community_note: bool = true
     pub show_view_metrics: bool = true
     pub scroll: Option<Cue> = .None
+    /// Multi-stop scroll cues (e.g. hold at top, glide to 0.52, pause to read, glide to 1.0).
+    pub scroll_stops: Vec<Cue> = []
     /// Optional spoken phrase from `Show.load_captions_tsv`; triggers a 1.28s scroll glide at that moment.
     pub scroll_on_words: str = ""
     pub highlight_phrase: str = ""
@@ -164,10 +169,13 @@ pub struct TweetExchange {
     pub text_size: f32 = 0.0
     pub max_height: f32 = 0.0
     pub quoted_scroll: Option<Cue> = .None
+    pub quoted_scroll_stops: Vec<Cue> = []
     pub main_scroll: Option<Cue> = .None
+    pub main_scroll_stops: Vec<Cue> = []
     pub pin_author: bool = false
     pub highlight_phrase: str = ""
     pub highlight_at_s: f64 = -1.0
+    pub quoted_highlight_at_s: f64 = -1.0
     pub highlight_duration_s: f64 = 1.4
     pub include_quoted_tweet: bool = true
     pub full_quote: bool = true
@@ -295,6 +303,10 @@ pub struct MediaPlacement {
     pub at: At
     pub seconds: f64
     pub track: u32 = 1u32
+    pub source_start: i64 = 0
+    pub source_end: i64 = -1
+    pub include_audio: bool = false
+    pub audio_only: bool = false
 }
 
 pub struct Show {
@@ -303,12 +315,18 @@ pub struct Show {
     pub captions: Vec<SpokenCue> = []
     pub media: Vec<PlannedMedia> = []
     pub generators: Vec<PlannedGenerator> = []
+    pub subtitles_srt: str = ""
     priv clip_ends: Map<str, i64> = Map.new()
     priv total_frames: i64 = 0
 }
 
 pub fn Show.new(move look: design.Look, fps: u32 = 25u32) -> Show {
     Show { look: move look, fps }
+}
+
+/// Attach a native `.srt` subtitle file to import onto Resolve's Subtitle track.
+pub fn Show.subtitles(mut show: Show, srt_path: str) {
+    show.subtitles_srt = srt_path.clone()
 }
 
 /// Load a caption cue sheet (`frame\ttext` with optional `|` line separators) for `Show.said(...)`.
@@ -390,6 +408,33 @@ priv fn cue_to_keys(cue: Cue, fps: u32, duration_frames: i64) -> Vec<SplineKey> 
     keys
 }
 
+pub fn cues_to_keys(cues: Vec<Cue>, fps: u32, duration_frames: i64) -> Vec<SplineKey> {
+    if cues.is_empty() { return [] }
+    if cues.len() == 1 { return cue_to_keys(cues[0], fps, duration_frames) }
+    let keys: Vec<SplineKey> = []
+    let first = cues[0]
+    let first_f0 = std.num.max<i64>(0, (first.start_s * fps.to_f64() + 0.5).to_i64())
+    if first_f0 > 0 {
+        keys.push(SplineKey { frame: 0, value: first.from.to_f64() })
+    }
+    let prev_end_f: i64 = -1
+    for i in 0..cues.len() {
+        let c = cues[i]
+        let f0 = std.num.max<i64>(prev_end_f + 1, (c.start_s * fps.to_f64() + 0.5).to_i64())
+        let f1 = std.num.max<i64>(f0 + 1, (c.end_s * fps.to_f64() + 0.5).to_i64())
+        let handle = (f1 - f0).to_f64() * 0.42
+        keys.push(SplineKey { frame: f0, value: c.from.to_f64(), rh: .Some(handle) })
+        keys.push(SplineKey { frame: f1, value: c.to.to_f64(), lh: .Some(-handle) })
+        prev_end_f = f1
+    }
+    let last_c = cues[cues.len() - 1]
+    let last_f = std.num.max<i64>(prev_end_f, duration_frames - 1)
+    if last_f > prev_end_f {
+        keys.push(SplineKey { frame: last_f, value: last_c.to.to_f64() })
+    }
+    keys
+}
+
 priv fn encode_splines(splines: Vec<PlannedSpline>) -> str {
     if splines.is_empty() { return "{}" }
     let entries: Vec<str> = []
@@ -448,6 +493,10 @@ pub fn Show.media(mut show: Show, mp: MediaPlacement) fails { bloodshot.Error } 
         track: mp.track
         at_frame: at_f
         duration_frames: dur_f
+        source_start: mp.source_start
+        source_end: mp.source_end
+        include_audio: mp.include_audio
+        audio_only: mp.audio_only
     })
 }
 
@@ -486,11 +535,14 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
     let paper = tp.paper_color ?? show.look.palette.paper
     let hl_col = tp.highlight_color ?? show.look.palette.highlight
 
-    let (bg_mode, bg_col, bg_img): (i32, str, str) = match tp.backdrop {
-        .Some(.Clear) => (0i32, "", "")
-        .Some(.Color { color }) => (1i32, design.format_hex_color(color), "")
-        .Some(.Image { path }) => (2i32, "", path.clone())
-        .None => (0i32, "", "")
+    let eff_backdrop = match tp.backdrop {
+        .Some(b) => b
+        .None => show.look.backdrop.clone()
+    }
+    let (bg_mode, bg_col, bg_img): (i32, str, str) = match eff_backdrop {
+        .Clear => (0i32, "", "")
+        .Color { color } => (1i32, design.format_hex_color(color), "")
+        .Image { path } => (2i32, "", path.clone())
     }
 
     let status_id = tweet.extract_status_id(tp.url)
@@ -521,7 +573,9 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
     ])
 
     let splines: Vec<PlannedSpline> = []
-    if tp.scroll is .Some(c) {
+    if !tp.scroll_stops.is_empty() {
+        splines.push(PlannedSpline { input_name: "InputScroll", keys: cues_to_keys(tp.scroll_stops, show.fps, dur_f) })
+    } else if tp.scroll is .Some(c) {
         splines.push(PlannedSpline { input_name: "InputScroll", keys: cue_to_keys(c, show.fps, dur_f) })
     } else if !tp.scroll_on_words.is_empty() {
         let clip_start_s = at_f.to_f64() / show.fps.to_f64()
@@ -601,8 +655,13 @@ pub fn Show.tweet_exchange(mut show: Show, tx: TweetExchange)
     }
 
     let (start_f, _) = show.resolve_at(tx.at)?
-    let hl_cue: Option<Cue> = if !tx.highlight_phrase.is_empty() && tx.highlight_at_s >= 0.0 {
+    let main_hl_cue: Option<Cue> = if !tx.highlight_phrase.is_empty() && tx.highlight_at_s >= 0.0 {
         .Some(Cue.glide(tx.highlight_at_s, tx.highlight_at_s + tx.highlight_duration_s))
+    } else {
+        .None
+    }
+    let quoted_hl_cue: Option<Cue> = if !tx.highlight_phrase.is_empty() && tx.quoted_highlight_at_s >= 0.0 {
+        .Some(Cue.glide(tx.quoted_highlight_at_s, tx.quoted_highlight_at_s + tx.highlight_duration_s))
     } else {
         .None
     }
@@ -627,8 +686,9 @@ pub fn Show.tweet_exchange(mut show: Show, tx: TweetExchange)
         include_community_note: tx.include_community_note
         show_view_metrics: tx.show_view_metrics
         scroll: tx.quoted_scroll
+        scroll_stops: tx.quoted_scroll_stops.clone()
         highlight_phrase: tx.highlight_phrase.clone()
-        highlight: hl_cue
+        highlight: quoted_hl_cue
     })?
 
     show.tweet(TweetPlacement {
@@ -648,8 +708,9 @@ pub fn Show.tweet_exchange(mut show: Show, tx: TweetExchange)
         include_community_note: tx.include_community_note
         show_view_metrics: tx.show_view_metrics
         scroll: tx.main_scroll
+        scroll_stops: tx.main_scroll_stops.clone()
         highlight_phrase: tx.highlight_phrase.clone()
-        highlight: hl_cue
+        highlight: main_hl_cue
         transition: "BF Scroll Reveal"
         transition_frames: tx.transition_frames
     })?
@@ -960,6 +1021,7 @@ pub fn Show.finish(move show: Show) -> EditPlan {
         fps: show.fps
         media: show.media
         generators: show.generators
+        subtitles_srt: show.subtitles_srt
         total_frames: show.total_frames
     }
 }

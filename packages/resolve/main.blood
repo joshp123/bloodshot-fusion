@@ -55,13 +55,24 @@ priv fn cmd_templates(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails 
 }
 
 priv fn cmd_fetch(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
-    if args.len() < 2 { fail bloodshot.err(.Cli, "usage: bf fetch <url_or_id> --out <posts_dir>") }
-    let url = args[1]
     let out_dir = arg_value(args, "--out", "posts")
-    let saved_path = x_fetch.ensure_post(out_dir, url) catch {
-        e => fail bloodshot.err(.Io, e.detail)
+    let urls: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--out" {
+            i += 2
+            continue
+        }
+        urls.push(args[i].clone())
+        i += 1
     }
-    say(saved_path)
+    if urls.is_empty() { fail bloodshot.err(.Cli, "usage: bf fetch [--out <posts_dir>] <url_or_id> [url_or_id ...]") }
+    for url in urls {
+        let saved_path = x_fetch.ensure_post(out_dir, url) catch {
+            e => fail bloodshot.err(.Io, e.detail)
+        }
+        say(saved_path)
+    }
 }
 
 priv fn cmd_inspect(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {

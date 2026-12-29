@@ -30,8 +30,16 @@ static const char *kBFLinearKernelSrc =
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
 "struct BFCompUniforms {\n"
-"    int width;\n"
-"    int height;\n"
+"    int rwWidth;\n"
+"    int rwHeight;\n"
+"    int dstOffX;\n"
+"    int dstOffY;\n"
+"    int srcOffX;\n"
+"    int srcOffY;\n"
+"    int texOffX;\n"
+"    int texOffY;\n"
+"    int texWidth;\n"
+"    int texHeight;\n"
 "    int dstRowFloats;\n"
 "    int srcRowFloats;\n"
 "    int colorSpace;\n"
@@ -44,16 +52,15 @@ static const char *kBFLinearKernelSrc =
 "    texture2d<float, access::read> p_Tex [[texture(0)]],\n"
 "    uint2 id                        [[thread_position_in_grid]])\n"
 "{\n"
-"    if (int(id.x) >= u.width || int(id.y) >= u.height) return;\n"
-"    // OpenFX buffer origin is bottom-left; Bloodshot MTLTexture origin is top-left.\n"
-"    const uint2 srcCoord = uint2(id.x, uint((u.height - 1) - int(id.y)));\n"
-"    // Bloodshot deep canvas stores premultiplied linear Rec.709 float.\n"
+"    if (int(id.x) >= u.rwWidth || int(id.y) >= u.rwHeight) return;\n"
+"    const int tx = clamp(u.texOffX + int(id.x), 0, u.texWidth - 1);\n"
+"    const int ty = clamp((u.texHeight - 1) - (u.texOffY + int(id.y)), 0, u.texHeight - 1);\n"
+"    const uint2 srcCoord = uint2(uint(tx), uint(ty));\n"
 "    const float4 px = p_Tex.read(srcCoord);\n"
 "    const float a = clamp(px.a, 0.0f, 1.0f);\n"
 "    float3 fgPremul = float3(0.0f);\n"
 "    if (a > 1e-6f) {\n"
 "        if (u.colorSpace == 0) {\n"
-"            // Linear 3x3 Rec.709 -> DaVinci Wide Gamut matrix commutes with premultiplied alpha.\n"
 "            fgPremul = float3(\n"
 "                0.562767456f * px.r + 0.323516589f * px.g + 0.113715955f * px.b,\n"
 "                0.077754635f * px.r + 0.749577346f * px.g + 0.172668019f * px.b,\n"
@@ -62,9 +69,9 @@ static const char *kBFLinearKernelSrc =
 "            fgPremul = px.rgb;\n"
 "        }\n"
 "    }\n"
-"    const int outIdx = int(id.y) * u.dstRowFloats + int(id.x) * 4;\n"
+"    const int outIdx = (u.dstOffY + int(id.y)) * u.dstRowFloats + (u.dstOffX + int(id.x)) * 4;\n"
 "    if (u.compositeOver != 0) {\n"
-"        const int inIdx = int(id.y) * u.srcRowFloats + int(id.x) * 4;\n"
+"        const int inIdx = (u.srcOffY + int(id.y)) * u.srcRowFloats + (u.srcOffX + int(id.x)) * 4;\n"
 "        const float inv = 1.0f - a;\n"
 "        p_Output[outIdx + 0] = fgPremul.x + p_Input[inIdx + 0] * inv;\n"
 "        p_Output[outIdx + 1] = fgPremul.y + p_Input[inIdx + 1] * inv;\n"
@@ -79,8 +86,16 @@ static const char *kBFLinearKernelSrc =
 "}\n";
 
 typedef struct {
-    int width;
-    int height;
+    int rwWidth;
+    int rwHeight;
+    int dstOffX;
+    int dstOffY;
+    int srcOffX;
+    int srcOffY;
+    int texOffX;
+    int texOffY;
+    int texWidth;
+    int texHeight;
     int dstRowFloats;
     int srcRowFloats;
     int colorSpace;
@@ -128,18 +143,50 @@ static const OfxImageEffectSuiteV1 *gEffectSuite = NULL;
 @property (nonatomic, assign) int h;
 @property (nonatomic, assign) uint64_t vramBytes;
 @property (nonatomic, copy) NSString *frameKey;
+@property (nonatomic, strong) NSLock *slotLock;
 @property (nonatomic, strong) NSMutableArray<id<MTLTexture>> *ring;
 @property (nonatomic, strong) NSMutableArray<dispatch_group_t> *ringGroups;
 @property (nonatomic, assign) NSUInteger ringIdx;
 @property (nonatomic, assign) uint64_t lastUsed;
+@property (nonatomic, assign) NSInteger activeRenders;
 @end
 @implementation BFSession
 @end
 
-static pthread_mutex_t gRenderMu = PTHREAD_MUTEX_INITIALIZER;
+// Lock hierarchy (strictly ordered to prevent deadlocks):
+//   1. `sess.slotLock` (per-session ring slot wait & update — NEVER held while waiting inside `gCacheMu`)
+//   2. `gCacheMu` (session table + LRU bookkeeping — never held across dispatch_group_wait)
+//   3. `gBloodshotMu` (preserves Bloodshot's single-owner GPU canvas constraint across open/render/close)
+static pthread_mutex_t gCacheMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gBloodshotMu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSString *, BFSession *> *gSessions = nil;
 static uint64_t gTotalVramBytes = 0;
 static uint64_t gClock = 0;
+
+static const char *bfPerfLogPath(void) {
+    static const char *cached = NULL;
+    static int inited = 0;
+    if (!inited) {
+        const char *e = getenv("BF_PERF_LOG");
+        cached = (e && e[0]) ? e : NULL;
+        inited = 1;
+    }
+    return cached;
+}
+
+static void bfLogPerf(const char *kind, double time, int w, int h, BOOL hit, double ms) {
+    const char *p = bfPerfLogPath();
+    if (!p) return;
+    if (p[0] == '/') {
+        FILE *fp = fopen(p, "a");
+        if (fp) {
+            fprintf(fp, "bf_perf kind=%s time=%.2f size=%dx%d hit=%d ms=%.2f\n", kind, time, w, h, hit ? 1 : 0, ms);
+            fclose(fp);
+        }
+    } else if (p[0] == '1') {
+        fprintf(stderr, "bf_perf kind=%s time=%.2f size=%dx%d hit=%d ms=%.2f\n", kind, time, w, h, hit ? 1 : 0, ms);
+    }
+}
 
 static pthread_mutex_t gPipeMu = PTHREAD_MUTEX_INITIALIZER;
 static NSMapTable<id<MTLCommandQueue>, id<MTLComputePipelineState>> *gPipelines = nil;
@@ -184,38 +231,49 @@ static id<MTLTexture> bfAllocPrivateTex(id<MTLDevice> dev, int w, int h) {
     return [dev newTextureWithDescriptor:desc];
 }
 
-static void bfCloseSessionLocked(BFSession *v) {
+static void bfDestroySessionUnlocked(BFSession *v) {
     if (!v) return;
+    [v.slotLock lock];
     dispatch_time_t waitLim = dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC);
     for (dispatch_group_t grp in v.ringGroups) {
         dispatch_group_wait(grp, waitLim);
     }
     if (v.handle != 0) {
+        pthread_mutex_lock(&gBloodshotMu);
         if (gFnThreadEnter) gFnThreadEnter();
         if (v.isTweet) gFnTweetClose(v.handle); else gFnGraphicClose(v.handle);
+        pthread_mutex_unlock(&gBloodshotMu);
         v.handle = 0;
     }
-    if (gTotalVramBytes >= v.vramBytes) gTotalVramBytes -= v.vramBytes;
-    else gTotalVramBytes = 0;
+    [v.slotLock unlock];
 }
 
-static void bfEvictToFitLocked(uint64_t incomingBytes) {
+// Soft byte-budgeted LRU eviction: evicts oldest idle sessions until total VRAM fits within
+// budget; active in-flight sessions (`activeRenders > 0`) are pinned so renders never race close.
+static NSMutableArray<BFSession *> *bfCollectEvictionsLocked(uint64_t incomingBytes) {
+    NSMutableArray<BFSession *> *evicted = [NSMutableArray new];
     uint64_t budget = bfVramBudgetBytes();
     while (gSessions.count > 0 && (gTotalVramBytes + incomingBytes) > budget) {
         NSString *victimKey = nil;
         uint64_t oldest = UINT64_MAX;
         for (NSString *k in gSessions) {
             BFSession *s = gSessions[k];
+            if (s.activeRenders > 0) continue;
             if (s.lastUsed < oldest) { oldest = s.lastUsed; victimKey = k; }
         }
         if (!victimKey) break;
         BFSession *v = gSessions[victimKey];
         [gSessions removeObjectForKey:victimKey];
-        bfCloseSessionLocked(v);
+        if (gTotalVramBytes >= v.vramBytes) gTotalVramBytes -= v.vramBytes;
+        else gTotalVramBytes = 0;
+        [evicted addObject:v];
     }
+    return evicted;
 }
 
-// Acquires a ready-to-read texture and enters its `dispatch_group_t` while holding `gRenderMu`.
+// Acquires a ready-to-read texture and enters its `dispatch_group_t`.
+// Releases `gCacheMu` before any `dispatch_group_wait` or Bloodshot GPU work; preserves Bloodshot's
+// single-owner GPU canvas constraint via `gBloodshotMu`.
 // Caller MUST call `dispatch_group_leave(outGroup)` once the Metal compute buffer completes (or on error).
 static BOOL bfRenderOrFetchTexture(
     NSDictionary *pdef,
@@ -228,23 +286,30 @@ static BOOL bfRenderOrFetchTexture(
     int w, int h,
     id<MTLDevice> dev,
     id<MTLTexture> __strong *outTex,
-    dispatch_group_t __strong *outGroup)
+    dispatch_group_t __strong *outGroup,
+    BOOL *outCacheHit)
 {
     NSString *kind = pdef[@"kind"];
     BOOL isTweet = [kind isEqualToString:@"tweet"];
     NSString *sKey = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%dx%d",
         kind, postsDir ?: @"", fontsDir ?: @"", displayFont ?: @"", assetOrUrl ?: @"", backdropImg ?: @"", w, h];
 
-    pthread_mutex_lock(&gRenderMu);
+    pthread_mutex_lock(&gCacheMu);
     if (!gSessions) gSessions = [NSMutableDictionary new];
-    if (gFnThreadEnter) gFnThreadEnter();
-
     BFSession *sess = gSessions[sKey];
+    if (sess) {
+        sess.lastUsed = ++gClock;
+        sess.activeRenders += 1;
+    }
+    pthread_mutex_unlock(&gCacheMu);
+
     if (!sess) {
         uint64_t ringBytes = (uint64_t)w * (uint64_t)h * 8uLL * (uint64_t)BF_RING_SIZE;
-        bfEvictToFitLocked(ringBytes);
 
+        // Open Bloodshot session under single-owner GPU canvas lock (never holding `gCacheMu`).
         uint64_t hnd = 0;
+        pthread_mutex_lock(&gBloodshotMu);
+        if (gFnThreadEnter) gFnThreadEnter();
         if (isTweet) {
             const char *p = postsDir.UTF8String ?: "", *f = fontsDir.UTF8String ?: "";
             const char *u = assetOrUrl.UTF8String ?: "", *b = backdropImg.UTF8String ?: "";
@@ -258,59 +323,105 @@ static BOOL bfRenderOrFetchTexture(
                                  (const uint8_t *)f, strlen(f), (const uint8_t *)df, strlen(df),
                                  (uint32_t)w, (uint32_t)h);
         }
-        if (hnd == 0) { pthread_mutex_unlock(&gRenderMu); return NO; }
+        pthread_mutex_unlock(&gBloodshotMu);
+        if (hnd == 0) return NO;
 
-        sess = [BFSession new];
-        sess.handle = hnd;
-        sess.isTweet = isTweet;
-        sess.w = w;
-        sess.h = h;
-        sess.vramBytes = ringBytes;
-        sess.ring = [NSMutableArray arrayWithCapacity:BF_RING_SIZE];
-        sess.ringGroups = [NSMutableArray arrayWithCapacity:BF_RING_SIZE];
+        BFSession *fresh = [BFSession new];
+        fresh.handle = hnd;
+        fresh.isTweet = isTweet;
+        fresh.w = w;
+        fresh.h = h;
+        fresh.vramBytes = ringBytes;
+        fresh.slotLock = [NSLock new];
+        fresh.ring = [NSMutableArray arrayWithCapacity:BF_RING_SIZE];
+        fresh.ringGroups = [NSMutableArray arrayWithCapacity:BF_RING_SIZE];
         for (int i = 0; i < BF_RING_SIZE; ++i) {
             id<MTLTexture> t = bfAllocPrivateTex(dev, w, h);
             if (!t) {
+                pthread_mutex_lock(&gBloodshotMu);
+                if (gFnThreadEnter) gFnThreadEnter();
                 if (isTweet) gFnTweetClose(hnd); else gFnGraphicClose(hnd);
-                pthread_mutex_unlock(&gRenderMu);
+                pthread_mutex_unlock(&gBloodshotMu);
                 return NO;
             }
-            [sess.ring addObject:t];
-            [sess.ringGroups addObject:dispatch_group_create()];
+            [fresh.ring addObject:t];
+            [fresh.ringGroups addObject:dispatch_group_create()];
         }
-        sess.ringIdx = 0;
-        sess.lastUsed = ++gClock;
-        gSessions[sKey] = sess;
-        gTotalVramBytes += ringBytes;
+        fresh.ringIdx = 0;
+
+        NSMutableArray<BFSession *> *toDestroy = nil;
+        BFSession *discarded = nil;
+        pthread_mutex_lock(&gCacheMu);
+        BFSession *race = gSessions[sKey];
+        if (race) {
+            sess = race;
+            sess.lastUsed = ++gClock;
+            sess.activeRenders += 1;
+            discarded = fresh;
+        } else {
+            toDestroy = bfCollectEvictionsLocked(ringBytes);
+            fresh.lastUsed = ++gClock;
+            fresh.activeRenders = 1;
+            gSessions[sKey] = fresh;
+            gTotalVramBytes += ringBytes;
+            sess = fresh;
+        }
+        pthread_mutex_unlock(&gCacheMu);
+
+        if (discarded) bfDestroySessionUnlocked(discarded);
+        for (BFSession *ev in toDestroy) bfDestroySessionUnlocked(ev);
     }
 
-    sess.lastUsed = ++gClock;
+    BOOL ok = NO;
+    id<MTLTexture> resultTex = nil;
+    dispatch_group_t resultGrp = nil;
+    BOOL cacheHit = NO;
+
     NSString *fKey = [NSString stringWithFormat:@"%@||%@", sKey, controls];
-    if (![sess.frameKey isEqualToString:fKey]) {
-        NSUInteger nextIdx = (sess.ringIdx + 1) % BF_RING_SIZE;
-        dispatch_group_t nextGrp = sess.ringGroups[nextIdx];
-        // Wait for any in-flight Resolve Metal consumer on this ring slot before overwriting it (bounded timeout).
-        if (dispatch_group_wait(nextGrp, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC)) != 0) {
-            pthread_mutex_unlock(&gRenderMu);
-            return NO;
+    [sess.slotLock lock];
+    if (sess.handle != 0) {
+        cacheHit = [sess.frameKey isEqualToString:fKey];
+        BOOL rendered = YES;
+        if (!cacheHit) {
+            NSUInteger nextIdx = (sess.ringIdx + 1) % BF_RING_SIZE;
+            dispatch_group_t nextGrp = sess.ringGroups[nextIdx];
+            // Wait ONLY on this session's ring slot (never holding `gCacheMu` or `gBloodshotMu`).
+            if (dispatch_group_wait(nextGrp, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC)) != 0) {
+                rendered = NO;
+            } else {
+                id<MTLTexture> dstTex = sess.ring[nextIdx];
+                const char *cstr = controls.UTF8String ?: "";
+                pthread_mutex_lock(&gBloodshotMu);
+                if (gFnThreadEnter) gFnThreadEnter();
+                int32_t rc = isTweet
+                    ? gFnTweetRenderGpu(sess.handle, (const uint8_t *)cstr, strlen(cstr), (uint64_t)(uintptr_t)(__bridge void *)dstTex)
+                    : gFnGraphicRenderGpu(sess.handle, (const uint8_t *)cstr, strlen(cstr), (uint64_t)(uintptr_t)(__bridge void *)dstTex);
+                pthread_mutex_unlock(&gBloodshotMu);
+                if (rc != 0) {
+                    rendered = NO;
+                } else {
+                    sess.ringIdx = nextIdx;
+                    sess.frameKey = fKey;
+                }
+            }
         }
-
-        id<MTLTexture> dstTex = sess.ring[nextIdx];
-        const char *cstr = controls.UTF8String ?: "";
-        int32_t rc = isTweet
-            ? gFnTweetRenderGpu(sess.handle, (const uint8_t *)cstr, strlen(cstr), (uint64_t)(uintptr_t)(__bridge void *)dstTex)
-            : gFnGraphicRenderGpu(sess.handle, (const uint8_t *)cstr, strlen(cstr), (uint64_t)(uintptr_t)(__bridge void *)dstTex);
-        if (rc != 0) { pthread_mutex_unlock(&gRenderMu); return NO; }
-        sess.ringIdx = nextIdx;
-        sess.frameKey = fKey;
+        if (rendered) {
+            resultTex = sess.ring[sess.ringIdx];
+            resultGrp = sess.ringGroups[sess.ringIdx];
+            dispatch_group_enter(resultGrp);
+            ok = YES;
+        }
     }
+    [sess.slotLock unlock];
 
-    id<MTLTexture> resultTex = sess.ring[sess.ringIdx];
-    dispatch_group_t resultGrp = sess.ringGroups[sess.ringIdx];
-    dispatch_group_enter(resultGrp);
+    pthread_mutex_lock(&gCacheMu);
+    if (sess.activeRenders > 0) sess.activeRenders -= 1;
+    pthread_mutex_unlock(&gCacheMu);
+
+    if (!ok) return NO;
     *outTex = resultTex;
     *outGroup = resultGrp;
-    pthread_mutex_unlock(&gRenderMu);
+    if (outCacheHit) *outCacheHit = cacheHit;
     return YES;
 }
 
@@ -455,26 +566,50 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
         if (gEffectSuite->clipGetImage(inst->dstClip, time, NULL, &dstImg) != kOfxStatOK || !dstImg) return kOfxStatFailed;
         if (inst->srcClip) gEffectSuite->clipGetImage(inst->srcClip, time, NULL, &srcImg);
 
-        int bounds[4] = {0, 0, 0, 0};
+        int dstBounds[4] = {0, 0, 0, 0};
+        int srcBounds[4] = {0, 0, 0, 0};
+        int rw[4] = {0, 0, 0, 0};
         int dstRowBytes = 0, srcRowBytes = 0;
         void *dstData = NULL, *srcData = NULL;
-        gPropSuite->propGetIntN(dstImg, kOfxImagePropBounds, 4, bounds);
+        gPropSuite->propGetIntN(dstImg, kOfxImagePropBounds, 4, dstBounds);
         gPropSuite->propGetInt(dstImg, kOfxImagePropRowBytes, 0, &dstRowBytes);
         gPropSuite->propGetPointer(dstImg, kOfxImagePropData, 0, &dstData);
+        if (gPropSuite->propGetIntN(inArgs, kOfxImageEffectPropRenderWindow, 4, rw) != kOfxStatOK || rw[2] <= rw[0] || rw[3] <= rw[1]) {
+            memcpy(rw, dstBounds, sizeof(rw));
+        }
+        // Clamp renderWindow to dstBounds so out-of-bounds writes are impossible.
+        if (rw[0] < dstBounds[0]) rw[0] = dstBounds[0];
+        if (rw[1] < dstBounds[1]) rw[1] = dstBounds[1];
+        if (rw[2] > dstBounds[2]) rw[2] = dstBounds[2];
+        if (rw[3] > dstBounds[3]) rw[3] = dstBounds[3];
         if (srcImg) {
+            gPropSuite->propGetIntN(srcImg, kOfxImagePropBounds, 4, srcBounds);
             gPropSuite->propGetInt(srcImg, kOfxImagePropRowBytes, 0, &srcRowBytes);
             gPropSuite->propGetPointer(srcImg, kOfxImagePropData, 0, &srcData);
+        } else {
+            memcpy(srcBounds, dstBounds, sizeof(srcBounds));
         }
 
-        const int w = bounds[2] - bounds[0];
-        const int h = bounds[3] - bounds[1];
-        if (w <= 0 || h <= 0 || !dstData) {
+        const int texW = dstBounds[2] - dstBounds[0];
+        const int texH = dstBounds[3] - dstBounds[1];
+        const int rwW = rw[2] - rw[0];
+        const int rwH = rw[3] - rw[1];
+        if (texW <= 0 || texH <= 0 || rwW <= 0 || rwH <= 0 || !dstData) {
             if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
             gEffectSuite->clipReleaseImage(dstImg);
             return kOfxStatFailed;
         }
-        const int dstRowFloats = (dstRowBytes > 0) ? (dstRowBytes / (int)sizeof(float)) : (w * 4);
-        const int srcRowFloats = (srcRowBytes > 0) ? (srcRowBytes / (int)sizeof(float)) : (w * 4);
+        const int dstRowFloats = (dstRowBytes > 0) ? (dstRowBytes / (int)sizeof(float)) : (texW * 4);
+        const int srcW = srcBounds[2] - srcBounds[0];
+        const int srcRowFloats = (srcRowBytes > 0) ? (srcRowBytes / (int)sizeof(float)) : ((srcW > 0 ? srcW : texW) * 4);
+        const int dstOffX = rw[0] - dstBounds[0];
+        const int dstOffY = rw[1] - dstBounds[1];
+        const int srcOffX = rw[0] - srcBounds[0];
+        const int srcOffY = rw[1] - srcBounds[1];
+        // Texture coordinates map onto the full frame origin (dstBounds[0..1] when full-frame, or ROI origin).
+        const int texOffX = rw[0] - dstBounds[0];
+        const int texOffY = rw[1] - dstBounds[1];
+        const int canComposite = (srcData && srcOffX >= 0 && srcOffY >= 0 && (rw[2] <= srcBounds[2]) && (rw[3] <= srcBounds[3])) ? 1 : 0;
 
         NSDictionary *pdef = gSchema[(NSUInteger)idx];
         NSString *assetParamName = pdef[@"asset_param"] ?: @"";
@@ -541,14 +676,16 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
             [kv appendFormat:@"host_time_f=%.6f\nhost_fps=%.6f\nhost_clip_start_f=%.6f\n", time, fps, frameRange[0]];
         }
 
+        CFAbsoluteTime tStart = bfPerfLogPath() ? CFAbsoluteTimeGetCurrent() : 0.0;
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)cmdQPtr;
         id<MTLComputePipelineState> pipe = bfPipelineForQueue(queue);
         id<MTLTexture> frameTex = nil;
         dispatch_group_t frameGroup = nil;
+        BOOL cacheHit = NO;
 
         BOOL ok = pipe != nil && bfRenderOrFetchTexture(
-            pdef, postsDir, fontsDir, displayFont, assetOrUrl, backdropImg, kv, w, h,
-            queue.device, &frameTex, &frameGroup);
+            pdef, postsDir, fontsDir, displayFont, assetOrUrl, backdropImg, kv, texW, texH,
+            queue.device, &frameTex, &frameGroup, &cacheHit);
 
         if (!ok || !frameTex || !frameGroup) {
             if (frameGroup) dispatch_group_leave(frameGroup);
@@ -558,14 +695,22 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
         }
 
         id<MTLBuffer> dstBuf = (__bridge id<MTLBuffer>)dstData;
-        id<MTLBuffer> srcBuf = srcData ? (__bridge id<MTLBuffer>)srcData : dstBuf;
+        id<MTLBuffer> srcBuf = (canComposite && srcData) ? (__bridge id<MTLBuffer>)srcData : dstBuf;
         BFCompUniforms uni = {
-            .width = w,
-            .height = h,
+            .rwWidth = rwW,
+            .rwHeight = rwH,
+            .dstOffX = dstOffX,
+            .dstOffY = dstOffY,
+            .srcOffX = srcOffX,
+            .srcOffY = srcOffY,
+            .texOffX = texOffX,
+            .texOffY = texOffY,
+            .texWidth = texW,
+            .texHeight = texH,
             .dstRowFloats = dstRowFloats,
             .srcRowFloats = srcRowFloats,
             .colorSpace = colorSpace,
-            .compositeOver = (srcData && compositeOver) ? 1 : 0,
+            .compositeOver = (canComposite && compositeOver) ? 1 : 0,
         };
 
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -592,7 +737,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
 
         NSUInteger exeW = pipe.threadExecutionWidth;
         MTLSize tg = MTLSizeMake(exeW, 1, 1);
-        MTLSize grid = MTLSizeMake(((NSUInteger)w + exeW - 1) / exeW, (NSUInteger)h, 1);
+        MTLSize grid = MTLSizeMake(((NSUInteger)rwW + exeW - 1) / exeW, (NSUInteger)rwH, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
 
@@ -604,6 +749,11 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
             dispatch_group_leave(keepGroup);
         }];
         [cb commit];
+
+        if (bfPerfLogPath()) {
+            double ms = (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0;
+            bfLogPerf([pdef[@"kind"] UTF8String], time, rwW, rwH, cacheHit, ms);
+        }
 
         if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
         gEffectSuite->clipReleaseImage(dstImg);

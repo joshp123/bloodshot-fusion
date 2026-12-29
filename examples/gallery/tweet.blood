@@ -38,13 +38,11 @@ priv fn build_tweet_rig(
     let source = tweet.Post {
         name: "NASA"
         handle: "@NASA"
-        avatar: "posts/nasa.jpg"
+        avatar: "assets/earthrise.jpg"
         government: true
-        text: "1972 -> 2026\nApollo 17 -> Artemis II"
-        pair_photos: true
+        text: "1972 -> 2026\nApollo 17 -> Artemis II\nEarthrise seen from lunar orbit."
         pictures: [
-            tweet.Picture { file: "posts/apollo.jpg", width: 1881.0, height: 1881.0 },
-            tweet.Picture { file: "posts/artemis.jpg", width: 1920.0, height: 1280.0 },
+            tweet.Picture { file: "assets/earthrise.jpg", width: 1920.0, height: 1080.0 },
         ]
         day: "Apr 3, 2026"
         time: "9:13 PM"

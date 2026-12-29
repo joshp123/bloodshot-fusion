@@ -1,12 +1,14 @@
 /// Truly idempotent native Lua DaVinci Resolve sync engine.
 /// - Stores `BF_SYNC` metadata in Fusion tool custom data (`node:SetData("BF_SYNC", tbl)`) —
 ///   verified persistent across save/close/reopen in Resolve 21.2.1 without touching `Comments`.
-/// - Deduplicates Media Pool imports and V1/track media clips by stable clip name.
-/// - Deduplicates Fusion transitions and configures `BF Scroll Reveal` from `Look`.
-/// - Performs honest 3-way diff on BOTH scalar inputs AND BezierSplines (clearing removed splines,
-///   preserving manual Resolve tweaks, keeping `old_last` untouched on conflict, and failing with
-///   explicit conflict diagnostics unless `force: true`).
-/// - Keeps `bf patch` in sync with `BF_SYNC.last` so subsequent syncs never false-conflict.
+/// - Runs a read-only preflight pass BEFORE mutating any clip: rejects duplicate `BF_SYNC` IDs,
+///   occupied track ranges for new clips, and 3-way scalar or handle-aware BezierSpline conflicts
+///   across the whole plan (preventing predictable partial writes; not a transactional rollback if
+///   Resolve rejects a subsequent write).
+/// - Deduplicates Media Pool imports, track media clips (video or video+audio), transitions, and
+///   native Resolve SRT subtitle tracks.
+/// - Keeps `bf patch` compatible with unchanged re-syncs by leaving `BF_SYNC.last` as the last
+///   declaratively synced Blood value (so `bf patch` behaves identically to a manual Inspector edit).
 /// - Returns Resolve clip + timeline Speed Editor markers from `inspect_clip`.
 namespace resolve
 
@@ -88,8 +90,7 @@ assert(tl and tl:GetName() == $tname, "Open timeline '" .. $tname .. "' in Resol
     target
 }
 
-/// Shared Lua helper discovering ANY Fusion generator tool carrying `BF_SYNC` custom data
-/// (no `"BF"` tool name prefix assumption — works for stock AND private show generators).
+/// Shared Lua helpers for 3-way scalar + handle-aware BezierSpline comparison and `BF_SYNC` lookup.
 priv const LUA_FIND_HELPER: str = """
 local function find_by_sync_id(tl, target)
   local ntracks = tl:GetTrackCount("video") or 0
@@ -104,7 +105,6 @@ local function find_by_sync_id(tl, target)
             if type(meta) == "table" and (meta.id == target or uid == target) then
               return it, comp, tool, meta
             end
-            -- Back-compat migration for legacy v0.3 clips that stored `BF_SYNC:{...}` in Comments.
             local cmt = tostring(tool:GetInput("Comments") or "")
             local pos = cmt:find("BF_SYNC:", 1, true)
             if pos then
@@ -121,22 +121,354 @@ local function find_by_sync_id(tl, target)
   end
   return nil, nil, nil, nil
 end
+
+local function same_val(a, b)
+  if type(a) == "number" and type(b) == "number" then
+    return math.abs(a - b) < 1e-4
+  end
+  return tostring(a) == tostring(b)
+end
+
+local function r4(v)
+  return math.floor((tonumber(v) or 0) * 10000 + 0.5) / 10000
+end
+
+local function handle_sig(h)
+  if type(h) == "table" and (h[1] ~= nil or h[2] ~= nil) then
+    return { r4(h[1] or 0), r4(h[2] or 0) }
+  end
+  return nil
+end
+
+local function read_live_spline_sig(node, inp_name)
+  local inp = node[inp_name]
+  if not inp then return "" end
+  local ok_out, out = pcall(function() return inp:GetConnectedOutput() end)
+  if not ok_out or not out then return "" end
+  local tool = out:GetTool()
+  if not tool then return "" end
+  local ok_kf, kfs = pcall(function() return tool:GetKeyFrames() end)
+  if not ok_kf or type(kfs) ~= "table" then return "" end
+  local frames = {}
+  for f, _ in pairs(kfs) do
+    if type(f) == "number" then frames[#frames + 1] = f end
+  end
+  table.sort(frames)
+  local norm = {}
+  for _, f in ipairs(frames) do
+    local e = kfs[f]
+    local val = (type(e) == "table" and e[1]) or e
+    local r = (type(val) == "number") and r4(val) or val
+    local rh = (type(e) == "table") and handle_sig(e.RH) or nil
+    local lh = (type(e) == "table") and handle_sig(e.LH) or nil
+    norm[#norm + 1] = { math.floor(f + 0.5), r, rh or false, lh or false }
+  end
+  return to_json(norm)
+end
+
+local function desired_spline_sig(kf_list)
+  if type(kf_list) ~= "table" or #kf_list == 0 then return "" end
+  local norm = {}
+  for _, pt in ipairs(kf_list) do
+    local f = math.floor((tonumber(pt[1]) or 0) + 0.5)
+    local r = r4(pt[2])
+    local rh = (pt[3] ~= nil and pt[3] ~= _NULL) and { r4(pt[3]), 0 } or false
+    local lh = (pt[4] ~= nil and pt[4] ~= _NULL) and { r4(pt[4]), 0 } or false
+    norm[#norm + 1] = { f, r, rh, lh }
+  end
+  return to_json(norm)
+end
+
+-- Normalise 4-field [frame,val,rh,lh] JSON signatures down to legacy v0.4 2-field [frame,val]
+-- when comparing against clips synced before `spline_specs` existed (prevents false conflicts on upgrade).
+local function strip_spline_handles(sig)
+  if type(sig) ~= "string" or sig == "" then return "" end
+  local ok_d, arr = pcall(from_json, sig)
+  if not ok_d or type(arr) ~= "table" then return sig end
+  local out = {}
+  for _, pt in ipairs(arr) do
+    if type(pt) == "table" then out[#out + 1] = { pt[1], pt[2] } end
+  end
+  return to_json(out)
+end
 """
+
+@derive(std.Json)
+priv struct PreflightReply {
+    pub ok: bool = false
+    pub duplicate_count: u64 = 0
+    pub overlap_count: u64 = 0
+    pub conflict_count: u64 = 0
+}
+
+/// Read-only preflight before mutating ANY clip on the timeline:
+/// checks duplicate `BF_SYNC` IDs (plan + live timeline), occupied track ranges for new clips,
+/// and all 3-way scalar + handle-aware BezierSpline conflicts across every generator.
+priv fn preflight_plan(guard: str, plan: EditPlan, force: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    let seen_ids: Map<str, bool> = Map.new()
+    for mc in plan.media {
+        if seen_ids.lookup(mc.id) ?? false {
+            fail bloodshot.err(.InvalidInput, "preflight failed: duplicate media id '${mc.id}' in plan")
+        }
+        seen_ids.insert(mc.id.clone(), true)
+    }
+    for g in plan.generators {
+        if seen_ids.lookup(g.id) ?? false {
+            fail bloodshot.err(.InvalidInput, "preflight failed: duplicate generator id '${g.id}' in plan")
+        }
+        seen_ids.insert(g.id.clone(), true)
+    }
+
+    let media_specs: Vec<str> = []
+    for mc in plan.media {
+        let ao = if mc.audio_only { "true" } else { "false" }
+        let ia = if mc.include_audio { "true" } else { "false" }
+        media_specs.push("{\"id\":${std.json.encode(mc.id)},\"name\":${std.json.encode(mc.name)},\"track\":${mc.track},\"at_frame\":${mc.at_frame},\"duration_frames\":${mc.duration_frames},\"audio_only\":$ao,\"include_audio\":$ia}")
+    }
+    let gen_specs: Vec<str> = []
+    for g in plan.generators {
+        gen_specs.push("{\"id\":${std.json.encode(g.id)},\"track\":${g.track},\"at_frame\":${g.at_frame},\"after_id\":${std.json.encode(g.after_id)},\"duration_frames\":${g.duration_frames},\"inputs\":${g.inputs_json},\"splines\":${g.splines_json}}")
+    }
+    let media_json = "[${std.text.join(media_specs, ",")}]"
+    let gens_json = "[${std.text.join(gen_specs, ",")}]"
+    let force_lua = if force { "true" } else { "false" }
+
+    let srt_lua = lua_quote(plan.subtitles_srt)
+    let lua = """
+$guard
+$LUA_FIND_HELPER
+local mp = proj:GetMediaPool()
+local start0 = tl:GetStartFrame()
+local force_sync = $force_lua
+local want_srt = $srt_lua
+local planned_media = from_json(${lua_quote(media_json)}) or {}
+local planned_gens = from_json(${lua_quote(gens_json)}) or {}
+
+-- 1. Scan all live video & audio clips: detect duplicate BF_SYNC IDs and build occupancy maps.
+local by_id = {}
+local duplicates = {}
+local occupied = {}
+local occupied_audio = {}
+local ntracks = tl:GetTrackCount("video") or 0
+for tr = 1, ntracks do
+  occupied[tr] = {}
+  for _, it in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
+    local s0, s1 = it:GetStart(), it:GetEnd()
+    local nm = it:GetName() or ""
+    occupied[tr][#occupied[tr] + 1] = { start = s0, end_f = s1, name = nm, uid = tostring(it:GetUniqueId() or "") }
+    for ci = 1, (it:GetFusionCompCount() or 0) do
+      local comp = it:GetFusionCompByIndex(ci)
+      if comp then
+        for _, tool in pairs(comp:GetToolList(false) or {}) do
+          local meta = tool:GetData("BF_SYNC")
+          if type(meta) ~= "table" then
+            local cmt = tostring(tool:GetInput("Comments") or "")
+            local pos = cmt:find("BF_SYNC:", 1, true)
+            if pos then
+              local ok_d, leg = pcall(from_json, cmt:sub(pos + 8))
+              if ok_d and type(leg) == "table" then meta = leg end
+            end
+          end
+          if type(meta) == "table" and type(meta.id) == "string" and meta.id ~= "" then
+            if by_id[meta.id] then
+              duplicates[#duplicates + 1] = meta.id
+            else
+              by_id[meta.id] = { item = it, comp = comp, node = tool, meta = meta, track = tr, start = s0, end_f = s1 }
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+local natracks = tl:GetTrackCount("audio") or 0
+for tr = 1, natracks do
+  occupied_audio[tr] = {}
+  for _, it in ipairs(tl:GetItemListInTrack("audio", tr) or {}) do
+    occupied_audio[tr][#occupied_audio[tr] + 1] = { start = it:GetStart(), end_f = it:GetEnd(), name = it:GetName() or "", uid = tostring(it:GetUniqueId() or "") }
+  end
+end
+
+local function check_overlap_map(map, kind, tr, s0, s1, label)
+  local list = map[tr] or {}
+  for _, o in ipairs(list) do
+    if s0 < o.end_f and s1 > o.start then
+      return { id = label, kind = kind, track = tr, wanted = { s0, s1 }, occupied_by = o.name, occupied_range = { o.start, o.end_f } }
+    end
+  end
+  return nil
+end
+
+local function check_overlap(tr, s0, s1, label)
+  return check_overlap_map(occupied, "video", tr, s0, s1, label)
+end
+
+local overlaps = {}
+local conflicts = {}
+local virtual_ends = {}
+
+-- 1b. Check subtitle track conflict if an unrelated subtitle track already exists when want_srt is set.
+if want_srt ~= "" and not force_sync then
+  local existing_subs = tl:GetItemListInTrack("subtitle", 1) or {}
+  if #existing_subs > 0 then
+    local function has_mpi_path(folder)
+      for _, c in ipairs(folder:GetClipList() or {}) do
+        if c:GetClipProperty("File Path") == want_srt then return true end
+      end
+      for _, sub in ipairs(folder:GetSubFolderList() or {}) do
+        if has_mpi_path(sub) then return true end
+      end
+      return false
+    end
+    if not has_mpi_path(mp:GetRootFolder()) then
+      overlaps[#overlaps + 1] = { id = "subtitles", kind = "subtitle", track = 1, occupied_by = "existing subtitle track (" .. tostring(#existing_subs) .. " items)", wanted = want_srt }
+    end
+  end
+end
+
+-- 2. Check new video & audio media clips against occupied track ranges (existing named clips are kept).
+for _, mc in ipairs(planned_media) do
+  local occ_map = mc.audio_only and occupied_audio or occupied
+  local kind_str = mc.audio_only and "audio" or "video"
+  local found = false
+  for _, o in ipairs(occ_map[mc.track] or {}) do
+    if o.name == mc.name then found = true; virtual_ends[mc.id] = o.end_f; break end
+  end
+  if not found then
+    local s0 = start0 + mc.at_frame
+    local s1 = s0 + mc.duration_frames
+    virtual_ends[mc.id] = s1
+    if not force_sync then
+      local hit = check_overlap_map(occ_map, kind_str, mc.track, s0, s1, mc.id)
+      if hit then overlaps[#overlaps + 1] = hit end
+      if (not mc.audio_only) and mc.include_audio then
+        local ahit = check_overlap_map(occupied_audio, "audio", mc.track, s0, s1, mc.id)
+        if ahit then overlaps[#overlaps + 1] = ahit end
+      end
+    end
+    occ_map[mc.track] = occ_map[mc.track] or {}
+    occ_map[mc.track][#occ_map[mc.track] + 1] = { start = s0, end_f = s1, name = mc.name, uid = mc.id }
+    if (not mc.audio_only) and mc.include_audio then
+      occupied_audio[mc.track] = occupied_audio[mc.track] or {}
+      occupied_audio[mc.track][#occupied_audio[mc.track] + 1] = { start = s0, end_f = s1, name = mc.name, uid = mc.id }
+    end
+  end
+end
+
+-- 3. Check every planned generator: conflicts on existing clips, occupied ranges on new clips.
+for _, g in ipairs(planned_gens) do
+  local rec = by_id[g.id]
+  if rec then
+    virtual_ends[g.id] = rec.end_f
+    if not force_sync then
+      local enode = rec.node
+      local emeta = rec.meta
+      local last_synced = (type(emeta.last) == "table") and emeta.last or {}
+      local last_splines = (type(emeta.splines) == "table") and emeta.splines or {}
+      local has_specs = (type(emeta.spline_specs) == "table")
+      local last_specs = has_specs and emeta.spline_specs or last_splines
+      local desired = g.inputs or {}
+      local desired_splines = g.splines or {}
+      for k, new_v in pairs(desired) do
+        local cur_v = enode:GetInput(k)
+        local old_v = last_synced[k]
+        if old_v ~= nil and not same_val(cur_v, old_v) and not same_val(old_v, new_v) and not same_val(cur_v, new_v) then
+          conflicts[#conflicts + 1] = { id = g.id, field = k, last = old_v, live = cur_v, blood = new_v }
+        end
+      end
+      local all_sp = {}
+      for k, _ in pairs(last_splines) do if k ~= "__flags" and type(k) == "string" then all_sp[k] = true end end
+      for k, _ in pairs(desired_splines) do if k ~= "__flags" and type(k) == "string" then all_sp[k] = true end end
+      for sp_k, _ in pairs(all_sp) do
+        local old_live = last_splines[sp_k] or ""
+        local old_spec = last_specs[sp_k] or ""
+        local new_spec = desired_spline_sig(desired_splines[sp_k])
+        local live_sig = read_live_spline_sig(enode, sp_k)
+        local cmp_live = has_specs and live_sig or strip_spline_handles(live_sig)
+        local cmp_new = has_specs and new_spec or strip_spline_handles(new_spec)
+        if new_spec == "" then
+          if old_live ~= "" and cmp_live ~= "" and cmp_live ~= old_live then
+            conflicts[#conflicts + 1] = { id = g.id, field = sp_k .. ":spline", last = old_live, live = live_sig, blood = "" }
+          end
+        else
+          if old_live == "" then
+            if live_sig ~= "" then
+              conflicts[#conflicts + 1] = { id = g.id, field = sp_k .. ":spline", last = "", live = live_sig, blood = new_spec }
+            end
+          elseif cmp_live ~= old_live and old_spec ~= cmp_new then
+            conflicts[#conflicts + 1] = { id = g.id, field = sp_k .. ":spline", last = old_live, live = live_sig, blood = new_spec }
+          end
+        end
+      end
+    end
+  else
+    local s0 = start0 + g.at_frame
+    if type(g.after_id) == "string" and g.after_id ~= "" then
+      if by_id[g.after_id] then s0 = by_id[g.after_id].end_f
+      elseif virtual_ends[g.after_id] then s0 = virtual_ends[g.after_id] end
+    end
+    local s1 = s0 + g.duration_frames
+    virtual_ends[g.id] = s1
+    if not force_sync then
+      local hit = check_overlap(g.track, s0, s1, g.id)
+      if hit then overlaps[#overlaps + 1] = hit end
+    end
+    occupied[g.track] = occupied[g.track] or {}
+    occupied[g.track][#occupied[g.track] + 1] = { start = s0, end_f = s1, name = g.id, uid = g.id }
+  end
+end
+
+local ok_all = (#duplicates == 0) and (#overlaps == 0) and (#conflicts == 0)
+result = {
+  ok = ok_all,
+  duplicate_count = #duplicates,
+  overlap_count = #overlaps,
+  conflict_count = #conflicts,
+  duplicates = duplicates,
+  overlaps = overlaps,
+  conflicts = conflicts,
+}
+"""
+    let raw = run_resolve_lua(lua)?
+    let parsed = try { std.json.decode<PreflightReply>(raw)? } catch {
+        _ => fail bloodshot.err(.Host, "preflight failed: invalid JSON reply from Resolve: $raw")
+    }
+    if parsed.duplicate_count > 0 {
+        fail bloodshot.err(.InvalidInput, "preflight failed: ${parsed.duplicate_count} duplicate BF_SYNC ID(s) on timeline; details: $raw")
+    }
+    if parsed.overlap_count > 0 && !force {
+        fail bloodshot.err(.InvalidInput, "preflight failed: ${parsed.overlap_count} occupied track range overlap(s) (re-run with force: true to override); details: $raw")
+    }
+    if parsed.conflict_count > 0 && !force {
+        fail bloodshot.err(.InvalidInput, "preflight failed: ${parsed.conflict_count} conflict(s) against manual Resolve edits (0 clips mutated; re-run with force: true to override); details: $raw")
+    }
+    if !parsed.ok && !force {
+        fail bloodshot.err(.Host, "preflight failed: unexpected rejection from Resolve: $raw")
+    }
+    raw
+}
 
 priv fn sync_media_clip(guard: str, mc: PlannedMedia) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
 {
+    let has_end = mc.source_end >= mc.source_start
+    let end_field = if has_end { "endFrame = ${mc.source_end}," } else { "endFrame = ${mc.source_start + mc.duration_frames - 1}," }
+    let track_kind = if mc.audio_only { "audio" } else { "video" }
+    let media_type_field = if mc.audio_only { "mediaType = 2," } else if mc.include_audio { "" } else { "mediaType = 1," }
     let lua = """
 $guard
 local mp = proj:GetMediaPool()
 local start0 = tl:GetStartFrame()
 local target_track = ${mc.track}
-while (tl:GetTrackCount("video") or 0) < target_track do tl:AddTrack("video") end
+while (tl:GetTrackCount("$track_kind") or 0) < target_track do tl:AddTrack("$track_kind") end
 local stable_name = ${lua_quote(mc.name)}
 
 -- Idempotent check: reuse existing timeline clip with matching stable name on target track.
 local existing_media = nil
-for _, it in ipairs(tl:GetItemListInTrack("video", target_track) or {}) do
+for _, it in ipairs(tl:GetItemListInTrack("$track_kind", target_track) or {}) do
   if it:GetName() == stable_name then
     existing_media = it
     break
@@ -167,14 +499,20 @@ else
     mpi = imported[1]
   end
 
-  local placed = mp:AppendToTimeline({ {
+  local clip_spec = {
     mediaPoolItem = mpi,
     startFrame = ${mc.source_start},
-    endFrame = ${mc.source_end},
+    $end_field
     trackIndex = target_track,
     recordFrame = start0 + ${mc.at_frame},
-    mediaType = 1,
-  } })
+    $media_type_field
+  }
+  local placed = mp:AppendToTimeline({ clip_spec })
+  if not (placed and placed[1]) then
+    -- Fallback for still images where source_end exceeds Resolve's default still frame span.
+    clip_spec.endFrame = nil
+    placed = mp:AppendToTimeline({ clip_spec })
+  end
   assert(placed and placed[1], "AppendToTimeline failed for " .. want_path)
   local clip = placed[1]
   clip:SetName(stable_name)
@@ -182,6 +520,64 @@ else
     clip:SetEnd(start0 + ${mc.at_frame} + ${mc.duration_frames})
   end
   result = { action = "placed_media", id = ${lua_quote(mc.id)}, name = stable_name, start = clip:GetStart(), end_frame = clip:GetEnd() }
+end
+"""
+    run_resolve_lua(lua)?
+}
+
+priv fn sync_subtitles_srt(guard: str, srt_path: str, force: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    let force_lua = if force { "true" } else { "false" }
+    let lua = """
+$guard
+local mp = proj:GetMediaPool()
+local start0 = tl:GetStartFrame()
+local want_path = ${lua_quote(srt_path)}
+local force_sync = $force_lua
+if (tl:GetTrackCount("subtitle") or 0) < 1 then
+  tl:AddTrack("subtitle")
+end
+local existing_subs = tl:GetItemListInTrack("subtitle", 1) or {}
+if #existing_subs > 0 and force_sync then
+  tl:DeleteClips(existing_subs, false)
+  existing_subs = tl:GetItemListInTrack("subtitle", 1) or {}
+end
+if #existing_subs > 0 then
+  result = { action = "kept_subtitles", count = #existing_subs }
+else
+  local mpi = nil
+  local function find_mpi(folder)
+    for _, c in ipairs(folder:GetClipList() or {}) do
+      if c:GetClipProperty("File Path") == want_path then return c end
+    end
+    for _, sub in ipairs(folder:GetSubFolderList() or {}) do
+      local hit = find_mpi(sub)
+      if hit then return hit end
+    end
+    return nil
+  end
+  mpi = find_mpi(mp:GetRootFolder())
+  if not mpi then
+    local imported = mp:ImportMedia({ want_path })
+    assert(imported and imported[1], "ImportMedia failed for SRT " .. want_path)
+    mpi = imported[1]
+  end
+  local prev_end = tl:GetEndFrame()
+  local placed = mp:AppendToTimeline({ {
+    mediaPoolItem = mpi,
+    trackIndex = 1,
+    recordFrame = start0,
+  } })
+  local items = tl:GetItemListInTrack("subtitle", 1) or {}
+  assert(placed and #items > 0, "AppendToTimeline failed to place subtitles from " .. want_path)
+  if prev_end > start0 then
+    local shift = prev_end - start0
+    for _, it in ipairs(items) do
+      it:SetPosition({ trackIndex = 1, startFrame = it:GetStart() - shift })
+    end
+  end
+  result = { action = "placed_subtitles", ok = true, count = #items }
 end
 """
     run_resolve_lua(lua)?
@@ -217,49 +613,6 @@ local after_id = ${lua_quote(g.after_id)}
 local tr_name = ${lua_quote(tr_name)}
 local tr_frames = $tr_frames
 
-local function same_val(a, b)
-  if type(a) == "number" and type(b) == "number" then
-    return math.abs(a - b) < 1e-4
-  end
-  return tostring(a) == tostring(b)
-end
-
-local function read_live_spline_sig(node, inp_name)
-  local inp = node[inp_name]
-  if not inp then return "" end
-  local ok_out, out = pcall(function() return inp:GetConnectedOutput() end)
-  if not ok_out or not out then return "" end
-  local tool = out:GetTool()
-  if not tool then return "" end
-  local ok_kf, kfs = pcall(function() return tool:GetKeyFrames() end)
-  if not ok_kf or type(kfs) ~= "table" then return "" end
-  local frames = {}
-  for f, _ in pairs(kfs) do
-    if type(f) == "number" then frames[#frames + 1] = f end
-  end
-  table.sort(frames)
-  local norm = {}
-  for _, f in ipairs(frames) do
-    local e = kfs[f]
-    local val = (type(e) == "table" and e[1]) or e
-    local r = (type(val) == "number") and (math.floor(val * 10000 + 0.5) / 10000) or val
-    norm[#norm + 1] = { math.floor(f + 0.5), r }
-  end
-  return to_json(norm)
-end
-
-local function desired_spline_sig(kf_list)
-  if type(kf_list) ~= "table" or #kf_list == 0 then return "" end
-  local norm = {}
-  for _, pt in ipairs(kf_list) do
-    local f = math.floor((tonumber(pt[1]) or 0) + 0.5)
-    local val = tonumber(pt[2]) or 0.0
-    local r = math.floor(val * 10000 + 0.5) / 10000
-    norm[#norm + 1] = { f, r }
-  end
-  return to_json(norm)
-end
-
 local function apply_one_spline(comp, node, inp_name, kf_list)
   comp.CurrentTime = 0
   local sp = comp:BezierSpline()
@@ -285,11 +638,15 @@ local existing, ecomp, enode, emeta = find_by_sync_id(tl, stable_id)
 if existing then
   local last_synced = (type(emeta.last) == "table") and emeta.last or {}
   local last_splines = (type(emeta.splines) == "table") and emeta.splines or {}
+  local has_specs = (type(emeta.spline_specs) == "table")
+  local last_specs = has_specs and emeta.spline_specs or last_splines
   local updated, preserved, conflicts = {}, {}, {}
   local new_last = {}
   for k, v in pairs(last_synced) do new_last[k] = v end
   local new_splines = {}
   for k, v in pairs(last_splines) do new_splines[k] = v end
+  local new_specs = {}
+  for k, v in pairs(last_specs) do new_specs[k] = v end
 
   ecomp:Lock()
   local ok, err = pcall(function()
@@ -309,13 +666,13 @@ if existing then
       elseif same_val(cur_v, new_v) then
         new_last[k] = new_v
       else
-        -- True 3-way conflict: keep live value AND keep old_v in new_last so it is not hidden.
         conflicts[#conflicts + 1] = { field = k, last = old_v, live = cur_v, blood = new_v }
         new_last[k] = old_v
       end
     end
 
-    -- 2. 3-way diff on BezierSplines (supports add, change, preserve manual, AND clear removed!)
+    -- 2. 3-way diff on handle-aware BezierSplines (compares canonical post-apply live signature against
+    --    manual Resolve edits and declarative spec against Blood edits — zero false positives!)
     local all_sp_keys = {}
     for k, _ in pairs(last_splines) do
       if k ~= "__flags" and type(k) == "string" then all_sp_keys[k] = true end
@@ -324,52 +681,87 @@ if existing then
       if k ~= "__flags" and type(k) == "string" then all_sp_keys[k] = true end
     end
     for sp_k, _ in pairs(all_sp_keys) do
-      local old_sig = last_splines[sp_k] or ""
+      local old_live = last_splines[sp_k] or ""
+      local old_spec = last_specs[sp_k] or ""
       local new_list = desired_splines[sp_k]
-      local new_sig = desired_spline_sig(new_list)
+      local new_spec = desired_spline_sig(new_list)
       local live_sig = read_live_spline_sig(enode, sp_k)
-      if new_sig == "" then
-        if old_sig ~= "" then
-          if force_sync or live_sig == old_sig or live_sig == "" then
+      local cmp_live = has_specs and live_sig or strip_spline_handles(live_sig)
+      local cmp_new = has_specs and new_spec or strip_spline_handles(new_spec)
+      if new_spec == "" then
+        if old_live ~= "" then
+          if force_sync or cmp_live == old_live or cmp_live == "" then
             clear_one_spline(enode, sp_k, desired[sp_k] or 0.0)
             updated[#updated + 1] = sp_k .. ":cleared"
             new_splines[sp_k] = nil
+            new_specs[sp_k] = nil
           else
-            conflicts[#conflicts + 1] = { field = sp_k .. ":spline", last = old_sig, live = live_sig, blood = "" }
+            conflicts[#conflicts + 1] = { field = sp_k .. ":spline", last = old_live, live = live_sig, blood = "" }
           end
         end
       else
-        if force_sync or old_sig == "" or live_sig == old_sig then
-          if live_sig ~= new_sig then
+        if old_live == "" then
+          if force_sync or live_sig == "" then
             apply_one_spline(ecomp, enode, sp_k, new_list)
             updated[#updated + 1] = sp_k .. ":spline"
+            new_splines[sp_k] = read_live_spline_sig(enode, sp_k)
+            new_specs[sp_k] = new_spec
+          else
+            conflicts[#conflicts + 1] = { field = sp_k .. ":spline", last = "", live = live_sig, blood = new_spec }
           end
-          new_splines[sp_k] = new_sig
-        elseif old_sig == new_sig then
+        elseif force_sync or cmp_live == old_live then
+          if force_sync or old_spec ~= cmp_new then
+            apply_one_spline(ecomp, enode, sp_k, new_list)
+            updated[#updated + 1] = sp_k .. ":spline"
+            new_splines[sp_k] = read_live_spline_sig(enode, sp_k)
+            new_specs[sp_k] = new_spec
+          else
+            -- Silently upgrade legacy v0.4 2-field spline metadata to canonical 4-field format.
+            new_splines[sp_k] = live_sig
+            new_specs[sp_k] = new_spec
+          end
+        elseif old_spec == cmp_new then
           preserved[#preserved + 1] = sp_k .. ":spline"
-        elseif live_sig == new_sig then
-          new_splines[sp_k] = new_sig
+          new_specs[sp_k] = new_spec
         else
-          conflicts[#conflicts + 1] = { field = sp_k .. ":spline", last = old_sig, live = live_sig, blood = new_sig }
+          conflicts[#conflicts + 1] = { field = sp_k .. ":spline", last = old_live, live = live_sig, blood = new_spec }
         end
       end
     end
 
     emeta.last = new_last
     emeta.splines = new_splines
+    emeta.spline_specs = new_specs
     enode:SetData("BF_SYNC", emeta)
   end)
   ecomp:Unlock()
   if not ok then error(err) end
 
-  -- 3. Idempotent transition check (never double-add if already applied on this clip).
+  -- 3. Idempotent transition check (re-applies and configures Look card geometry if name or Look changed).
   local tr_applied = emeta.transition or ""
-  if tr_name ~= "" and tr_applied ~= tr_name then
+  local tr_sig = string.format("%s:%d:%.1f:%.1f:%.3f,%.3f,%.3f", tr_name, tr_frames, $tr_h, $tr_y, $tr_r, $tr_g, $tr_b)
+  local prev_tr_sig = emeta.transition_sig or ""
+  if tr_name ~= "" and (tr_applied ~= tr_name or (prev_tr_sig ~= "" and prev_tr_sig ~= tr_sig) or force_sync) then
     local tr = existing:AddTransition({ type = tr_name, category = "fusion", position = "start", alignment = "center", duration = tr_frames })
     if tr then
       ecomp:Lock()
       emeta.transition = tr_name
+      emeta.transition_sig = tr_sig
       enode:SetData("BF_SYNC", emeta)
+      if type(tr) == "userdata" and tr.GetFusionCompByIndex then
+        local tc = tr:GetFusionCompByIndex(1)
+        if tc then
+          for _, tt in pairs(tc:GetToolList(false) or {}) do
+            if tt.Name:sub(1, 14) == "BFScrollReveal" then
+              tt:SetInput("InputCardHeight", $tr_h)
+              tt:SetInput("InputCardPosY", $tr_y)
+              tt:SetInput("InputPaperR", $tr_r)
+              tt:SetInput("InputPaperG", $tr_g)
+              tt:SetInput("InputPaperB", $tr_b)
+            end
+          end
+        end
+      end
       ecomp:Unlock()
     end
   end
@@ -406,6 +798,7 @@ else
   assert(comp, "No Fusion comp on " .. gen_name)
 
   local saved_splines = {}
+  local saved_specs = {}
   comp:Lock()
   local ok, err = pcall(function()
     local node = nil
@@ -418,9 +811,10 @@ else
     end
     for sp_k, kf_list in pairs(desired_splines) do
       apply_one_spline(comp, node, sp_k, kf_list)
-      saved_splines[sp_k] = desired_spline_sig(kf_list)
+      saved_splines[sp_k] = read_live_spline_sig(node, sp_k)
+      saved_specs[sp_k] = desired_spline_sig(kf_list)
     end
-    node:SetData("BF_SYNC", { id = stable_id, last = desired, splines = saved_splines, transition = "" })
+    node:SetData("BF_SYNC", { id = stable_id, last = desired, splines = saved_splines, spline_specs = saved_specs, transition = "" })
   end)
   comp:Unlock()
   if not ok then error(err) end
@@ -438,6 +832,7 @@ else
       if node then
         local m = node:GetData("BF_SYNC")
         m.transition = tr_name
+        m.transition_sig = string.format("%s:%d:%.1f:%.1f:%.3f,%.3f,%.3f", tr_name, tr_frames, $tr_h, $tr_y, $tr_r, $tr_g, $tr_b)
         node:SetData("BF_SYNC", m)
       end
       -- Also configure BF Scroll Reveal card geometry/paper if transition comp is accessible.
@@ -477,8 +872,16 @@ pub fn EditPlan.sync_to_resolve(plan: EditPlan, opts: SyncOptions) -> Vec<str>
     let target = begin_sync_target(opts, plan.fps)?
     let guard = target.guard()
     let log: Vec<str> = []
-    let total_conflicts: u64 = 0
 
+    // Read-only preflight before mutating ANY clip on the timeline.
+    log.push(preflight_plan(guard, plan, opts.force)?)
+
+    // Place native Resolve subtitles first so AppendToTimeline anchors at timeline start0 (90000).
+    if !plan.subtitles_srt.is_empty() {
+        log.push(sync_subtitles_srt(guard, plan.subtitles_srt, opts.force)?)
+    }
+
+    let total_conflicts: u64 = 0
     for mc in plan.media {
         log.push(sync_media_clip(guard, mc)?)
     }
@@ -494,6 +897,11 @@ pub fn EditPlan.sync_to_resolve(plan: EditPlan, opts: SyncOptions) -> Vec<str>
 
     if !opts.deliver_dir.is_empty() && !opts.deliver_name.is_empty() {
         let frames = std.num.max<i64>(1, plan.total_frames)
+        let sub_settings = if !plan.subtitles_srt.is_empty() {
+            "ExportSubtitle = true, SubtitleFormat = \"BurnIn\","
+        } else {
+            ""
+        }
         let cleanup = if opts.create_fresh && opts.delete_after {
             let pname = lua_quote(opts.project)
             """
@@ -515,6 +923,8 @@ proj:SetRenderSettings({
   TargetDir = ${lua_quote(opts.deliver_dir)},
   CustomName = ${lua_quote(opts.deliver_name)},
   FormatWidth = ${opts.width}, FormatHeight = ${opts.height}, FrameRate = "${plan.fps}", VideoQuality = 0,
+  ExportAudio = true,
+  $sub_settings
   MarkIn = start0, MarkOut = start0 + ${frames - 1},
 })
 local t0 = os.time()
@@ -580,8 +990,11 @@ result = {
     run_resolve_lua(lua)?
 }
 
-/// Patch one or more `Input*` controls on any synced clip AND update `BF_SYNC.last` cleanly so the
-/// next declarative `sync_to_resolve` never treats the patch as a manual conflict.
+/// Patch one or more `Input*` controls on any synced clip WITHOUT overwriting `BF_SYNC.last`.
+/// Keeping `BF_SYNC.last` as the last declaratively synced Blood value means a patched control
+/// behaves identically to a manual Resolve Inspector edit: unchanged episode re-syncs preserve it,
+/// unrelated Blood edits apply alongside it, and conflicting Blood edits to the same control are
+/// caught cleanly by preflight.
 pub fn patch_clip(target_id: str, patch_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
     let lua = """
 local tl = project:GetCurrentTimeline()
@@ -598,10 +1011,8 @@ local ok, err = pcall(function()
   for k, v in pairs(patch) do
     if meta.splines[k] ~= nil then
       pcall(function() node[k] = nil end)
-      meta.splines[k] = nil
     end
     node:SetInput(k, v)
-    meta.last[k] = v
   end
   node:SetData("BF_SYNC", meta)
 end)

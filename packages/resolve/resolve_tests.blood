@@ -42,3 +42,26 @@ test "resolve: templates generate cleanly from stock schema and custom Look" {
     assert tr.contains("Default = 760")
     assert tr.contains("Default = -60")
 }
+
+test "resolve: cues_to_keys compiles multi-stop reading pauses cleanly" {
+    let keys = cues_to_keys([
+        Cue.range(2.0, 3.6, 0.0, 0.48),
+        Cue.range(6.4, 8.2, 0.48, 1.0),
+    ], 25u32, 300)
+    assert keys.len() == 6
+    assert keys[0].frame == 0 && keys[0].value == 0.0
+    assert keys[1].frame == 50 && keys[1].rh.is_some()
+    assert keys[2].frame == 90 && keys[2].lh.is_some()
+    assert keys[3].frame == 160 && keys[3].rh.is_some()
+    assert keys[4].frame == 205 && keys[4].lh.is_some()
+    assert keys[5].frame == 299 && keys[5].value == 1.0
+}
+
+test "tweet: embedded icons load with no folder and extract_status_id handles photo URLs" {
+    provide { std.sys.Host } {
+        let icons = tweet.Icons.load("")?
+        assert icons.shapes.len() == 6
+    }
+    assert tweet.extract_status_id("https://x.com/NASA/status/2040175881360941184/photo/1") == "2040175881360941184"
+    assert x_fetch.extract_status_id("https://x.com/NASA/status/2040175881360941184/photo/1")? == "2040175881360941184"
+}

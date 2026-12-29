@@ -324,7 +324,7 @@ pub fn ReadyChart.draw(
                 let bar_col = if r.focus {
                     native_col
                 } else {
-                    lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.55), focus_u)
+                    lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.22), focus_u * 0.70)
                 }
                 let lbl_col = if r.focus { pal.ink } else { lerp_col(pal.ink, pal.quiet, focus_u * 0.75) }
 
@@ -352,8 +352,8 @@ pub fn ReadyChart.draw(
                     face: DISPLAY_FONT
                     ink: lbl_col
                 })
-                if !r.verdict.is_empty() && grow > 0.7 {
-                    let vp = if focus_u > 0.01 { focus_u } else { 1.0 }
+                if !r.verdict.is_empty() && grow > 0.98 && focus_u > 0.02 {
+                    let vp = focus_u
                     let vw = r.verdict_w_h + 24.0
                     let vh: f32 = 34.0
                     let val_w = r.val_w_max
@@ -390,7 +390,7 @@ pub fn ReadyChart.draw(
             // Vertical column layout (stacked 2-line labels + auto-fit font scale so many columns never collide)
             let plot_left = card.x + pad_x
             let plot_w = card.w - 2.0 * pad_x
-            let base_y = plot_bottom - 68.0
+            let base_y = plot_bottom - 76.0
             let col_max_h = std.num.max<f32>(120.0, base_y - plot_top - 78.0)
             let slot_w = plot_w / n.to_f32()
             let col_w = std.num.clamp<f32>(slot_w * 0.60, 38.0, 96.0)
@@ -445,8 +445,8 @@ pub fn ReadyChart.draw(
                         ink: lbl_col
                     })
                 }
-                if !r.verdict.is_empty() && grow > 0.7 {
-                    let vp = if focus_u > 0.01 { focus_u } else { 0.0 }
+                if !r.verdict.is_empty() && grow > 0.98 && focus_u > 0.02 {
+                    let vp = focus_u
                     if vp > 0.02 {
                         let pw = r.verdict_w_v + 20.0
                         let ph: f32 = 30.0
@@ -474,10 +474,10 @@ pub fn ReadyChart.draw(
                     max_grp = std.num.max<f32>(max_grp, rows[k].value)
                 }
                 let top_y = base_y - col_max_h * (max_grp / max_val) - 52.0
-                let ring_h = (base_y + 66.0) - top_y
+                let ring_h = (base_y + 72.0) - top_y
                 let ring_r = ui.Rect.new(x0, top_y, x1 - x0, ring_h)
                 let _ = bloodshot.draw_panel(mut v, "ch-ring-v", ring_r, bloodshot.PanelSpec {
-                    radius: std.num.min<f32>(ring_r.w, ring_r.h) * 0.32
+                    radius: 24.0
                     fill: ui.Color { a: 0.08, ..pal.highlight }
                     border: pal.highlight
                     border_w: 5.0

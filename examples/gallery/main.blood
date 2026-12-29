@@ -165,7 +165,7 @@ priv fn build_gallery_scene(demo: str) -> bloodshot.Scene<GalleryRig>
         } else if name == "split" {
             shots.push(.Split { rig: build_split_rig(mut seq, start_ns) })
         } else if name == "tweet" {
-            let icons = tweet.Icons.load("posts/icons")?
+            let icons = tweet.Icons.load("")?
             shots.push(.Tweet { rig: build_tweet_rig(mut seq, start_ns, icons, mut shelf) })
         } else {
             fail bloodshot.err(.Cli, "unknown gallery demo '$name' (expected all, picture, spotlight, chart, passage, overlays, split, tweet)")

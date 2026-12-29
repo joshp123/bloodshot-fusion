@@ -219,6 +219,26 @@ priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Pos
         }
     }
 
+    if pictures.is_empty() {
+        if (try { cur.field("media")?.field("videos")? }) is .Ok(videos) {
+            if (try { videos.index(0)? }) is .Ok(vid) {
+                let thumb = cursor_opt_str(vid, "thumbnail_url")
+                let vw = cursor_opt_f64(vid, "width").to_f32()
+                let vh = cursor_opt_f64(vid, "height").to_f32()
+                if !thumb.is_empty() {
+                    let ext = media_ext(thumb)
+                    let fname = "${id}-vid-thumb.$ext"
+                    download_file(thumb, "$posts_dir/$fname")?
+                    pictures.push(Picture {
+                        file: fname
+                        width: if vw > 0.0 { vw } else { 1280.0 }
+                        height: if vh > 0.0 { vh } else { 720.0 }
+                    })
+                }
+            }
+        }
+    }
+
     let community_note = ""
     if (try { cur.field("community_note")? }) is .Ok(cn) {
         community_note = cursor_opt_str(cn, "text")
@@ -335,15 +355,11 @@ pub fn ensure_post(posts_dir: str, url_or_id: str) -> str
     let post = match (try { fetch_via_fxtwitter(posts_dir, id)? }) {
         .Ok(p) => p
         .Err(http_err) => {
+            // Never fabricate fake author metadata ("Archived Post") from unstructured archive prose;
+            // report if OpenTrawl holds the raw text so the caller can supply structured fields explicitly.
             match probe_opentrawl_cli(id) {
-                .Some(archive_text) => Post {
-                    name: "Archived Post"
-                    handle: "@archived"
-                    avatar: ""
-                    verified: false
-                    text: archive_text.trim().clone()
-                }
-                .None => fail fail_msg("could not resolve tweet $id (not in cache, OpenTrawl, or HTTP: ${http_err.detail})")
+                .Some(_) => fail fail_msg("tweet $id unavailable via HTTP (${http_err.detail}); raw text exists in OpenTrawl (`trawl search $id`) but lacks structured author/media fields")
+                .None => fail fail_msg("could not resolve tweet $id (not in local cache, OpenTrawl, or HTTP: ${http_err.detail})")
             }
         }
     }

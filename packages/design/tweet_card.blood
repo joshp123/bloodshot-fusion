@@ -118,6 +118,7 @@ pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.Pict
         picture: card.include_picture
         community_note: card.include_community_note
         view_metrics: card.show_view_metrics
+        window_css: std.num.max<f32>(160.0, card.max_height) / scale
     }
     let laid = tweet.lay_out(post, col_css, inc, card.highlight_phrase, mut shelf)
 
@@ -179,10 +180,11 @@ pub fn ReadyCard.draw(
     rc.chrome.paint_card(mut stage, mut v, rc.paper, 1.0, more_below, blur_px) { mut stage, mut v =>
         rc.laid.draw(mut stage, mut v, icons, "tweet", rc.paper, scroll_css, rc.scale, highlight_progress, rc.highlight_color)
     }
-    if pin_author && scroll_css > 0.01 {
+    if pin_author && scroll_css > 0.0 {
+        let rule_alpha = std.num.clamp<f32>(scroll_css / 8.0, 0.0, 1.0)
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
         stage.bleed_begin(v)
-        rc.laid.draw_pinned_header(mut stage, mut v, icons, "tweet", rc.paper, rc.scale, rc.chrome.card_paper)
+        rc.laid.draw_pinned_header(mut stage, mut v, icons, "tweet", rc.paper, rc.scale, rc.chrome.card_paper, rule_alpha)
         stage.bleed_end(v)
         stage.layer_effect(rc.chrome.rounded_mask(stage, rc.paper))
         stage.layer_end(v)
