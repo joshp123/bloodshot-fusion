@@ -4,6 +4,8 @@ Package {
     entry: "bf_cli.main"
     deps: [
         Dep { name: "resolve", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "bloodshot", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "ui", allow_ffi: true }
     ]
     caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
 }

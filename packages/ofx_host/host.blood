@@ -1,9 +1,12 @@
-/// Stock OpenFX C ABI exports wrapping `design.stock_*` inside `provide { bloodshot.FilmHost, tweet.MipHost }`.
+/// Combined OpenFX C ABI exports wrapping stock `design.stock_*` + `ar_sign` inside
+/// `provide { bloodshot.FilmHost, tweet.MipHost }` in ONE shared dylib (`libbf_host.dylib`).
 namespace ofx_host
+
+priv const AR_HANDLE_TAG: u64 = 0x8000_0000_0000_0000u64
 
 @export("bf_ofx_schema_json")
 pub fn bf_ofx_schema_json(mut out: [u8]) -> u64 {
-    let encoded = design.stock_schema_json()
+    let encoded = design.encode_schema_json(ar_sign.all_plugins_with_stock())
     let bytes = std.bytes.of_str(encoded)
     if out.len() == 0 { return bytes.len() }
     let n = std.num.min<u64>(bytes.len(), out.len())
@@ -56,27 +59,50 @@ pub fn bf_graphic_open(
     height_px: u32,
 ) -> u64 {
     provide { bloodshot.FilmHost, tweet.MipHost } {
-        design.stock_graphic_open(kind, asset_path, fonts_dir, display_font, width_px, height_px)
+        let kind_str = (try std.text.from_utf8_slice(kind)).ok() ?? ""
+        if kind_str == "ar_sign" {
+            let h = ar_sign.open_ar_sign_handle(asset_path, width_px, height_px)
+            if h == 0u64 { 0u64 } else { h | AR_HANDLE_TAG }
+        } else {
+            design.stock_graphic_open(kind, asset_path, fonts_dir, display_font, width_px, height_px)
+        }
     }
 }
 
 @export("bf_graphic_render")
 pub fn bf_graphic_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
     provide { bloodshot.FilmHost, tweet.MipHost } {
-        design.stock_graphic_render_bgra(handle, controls, mut pixels)
+        if (handle & AR_HANDLE_TAG) != 0u64 {
+            1i32
+        } else {
+            design.stock_graphic_render_bgra(handle, controls, mut pixels)
+        }
     }
 }
 
 @export("bf_graphic_render_gpu")
 pub fn bf_graphic_render_gpu(handle: u64, controls: [u8], dst_mtl_tex: u64) -> i32 {
     provide { bloodshot.FilmHost, tweet.MipHost } {
-        design.stock_graphic_render_gpu(handle, controls, dst_mtl_tex)
+        if (handle & AR_HANDLE_TAG) != 0u64 {
+            ar_sign.render_ar_sign_gpu_handle(handle & (~AR_HANDLE_TAG), controls, dst_mtl_tex)
+        } else {
+            design.stock_graphic_render_gpu(handle, controls, dst_mtl_tex)
+        }
     }
 }
 
 @export("bf_graphic_close")
 pub fn bf_graphic_close(handle: u64) -> i32 {
     provide { bloodshot.FilmHost } {
-        design.stock_graphic_close(handle)
+        if (handle & AR_HANDLE_TAG) != 0u64 {
+            ar_sign.close_ar_sign_handle(handle & (~AR_HANDLE_TAG))
+        } else {
+            design.stock_graphic_close(handle)
+        }
     }
+}
+
+@export("bf_bsoc_decode_tile")
+pub fn bf_bsoc_decode_tile(comp: [u8], mut dst: [u8]) -> u64 {
+    ar_sign.decode_bsoc_v2_tile(comp, mut dst)
 }

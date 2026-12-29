@@ -1,0 +1,222 @@
+/// Declarative runtime `SignSpec` JSON schema for composable, Bitter-Lesson AR shop signs.
+/// One compiled Bloodshot rig renders any sign from its private JSON spec (zero hardcoded shop presets).
+namespace ar_sign
+
+@derive(std.Json)
+pub struct SignMaterial {
+    /// Face vertical gradient top -> bottom (sRGB 0..1)
+    pub face_top: Vec<f32> = [1.0, 0.96, 0.66]
+    pub face_bot: Vec<f32> = [0.99, 0.91, 0.46]
+    /// Upper/lower nearest-edge bevel tint (sRGB 0..1) and mix strength
+    pub bevel_hi: Vec<f32> = [1.0, 0.985, 0.82]
+    pub bevel_lo: Vec<f32> = [0.84, 0.62, 0.16]
+    pub bevel_hi_mix: f32 = 0.05
+    pub bevel_lo_mix: f32 = 0.14
+    /// Extruded side wall top -> bottom (sRGB 0..1)
+    pub side_hi: Vec<f32> = [0.584, 0.392, 0.063]
+    pub side_lo: Vec<f32> = [0.404, 0.275, 0.035]
+    /// Mitred outer rim shell (sRGB 0..1) and blend strength
+    pub rim_rgb: Vec<f32> = [0.965, 0.740, 0.205]
+    pub rim_mix: f32 = 0.42
+    /// Local board spill tint (sRGB 0..1) and albedo response (`base + gain * board_luma`)
+    pub glow_rgb: Vec<f32> = [0.98, 0.82, 0.62]
+    pub glow_albedo_base: f32 = 0.35
+    pub glow_albedo_gain: f32 = 0.95
+    /// 3D lighting & bevel geometry in reference slab pixels
+    pub key_x: f32 = -0.30
+    pub key_y: f32 = -0.93
+    pub depth: f32 = 10.0
+    pub lift: f32 = 4.0
+    pub bevel: f32 = 4.0
+    pub rim: f32 = 1.75
+    pub emission: f32 = 0.0
+    pub emission_gain: f32 = 0.085
+    pub glow_rad: f32 = 9.0
+    pub glow_str: f32 = 0.0
+    pub shadow_op: f32 = 0.55
+    pub shadow_soft: f32 = 0.71
+    /// Overhead fascia lamp-pool blue-channel modulation (0 = off)
+    pub lamp_mod: f32 = 0.0
+    pub lamp_freq: f32 = 4.0
+}
+
+@derive(std.Json)
+pub struct SignLayer {
+    /// Image PNG path (relative to spec file directory or absolute)
+    pub path: str = ""
+    /// Normalized reveal progress `[t0, t1]` for smooth fade-in
+    pub fade_in: Vec<f32> = [0.0, 0.5]
+    /// Optional `[t0, t1]` fade-out (inactive when empty or `t1 <= t0`)
+    pub fade_out: Vec<f32> = []
+    /// Start & end rects `[x, y, w, h]` in ref slab pixels (empty = full canvas)
+    pub start_rect: Vec<f32> = []
+    pub end_rect: Vec<f32> = []
+    /// Normalized move span `[t0, t1]` interpolating `start_rect -> end_rect`
+    pub move_span: Vec<f32> = [0.0, 1.0]
+    /// Maximum opacity
+    pub alpha: f32 = 1.0
+}
+
+@derive(std.Json)
+pub struct SignParallax {
+    /// Vertical UV split (`0..1`) below which horizontal parallax shift applies in GPU warp (`0` = off)
+    pub split_v: f32 = 0.0
+    /// Keyframe pairs `[clip_offset_frame, shift_x_ref_px]`
+    pub shift_x_keys: Vec<Vec<f32>> = []
+}
+
+@derive(std.Json)
+pub struct SignSpec {
+    pub version: u32 = 1u32
+    /// Logical reference slab dimensions (matching track/repair coordinates)
+    pub ref_w: f32 = 1024.0
+    pub ref_h: f32 = 425.0
+    /// GPU slab render dimensions (even integers, e.g. 1536x638 or 1300x1428)
+    pub render_w: u32 = 1536u32
+    pub render_h: u32 = 638u32
+    /// SDF resolution multiplier over ref (`1` or `2`; default `2` for crisp crowns and bevels)
+    pub sdf_scale: u32 = 2u32
+    /// Hero text & optical shaping
+    pub text: str = "Sign"
+    pub font_file: str = ""
+    /// Target optical ink box `[left, top, right, bottom]` in ref slab pixels
+    pub box_rect: Vec<f32> = [52.0, 89.0, 963.0, 285.0]
+    pub tracking_em: f32 = 0.016
+    pub line_height_em: f32 = 1.0
+    /// Horizontal italic/lean shear (+ leans top right, e.g. 0.075)
+    pub skew_x: f32 = 0.0
+    /// Quadratic crown droop (ref px) curved strictly across ink width `[box_l..box_r]`
+    pub crown_px: f32 = 0.0
+    /// Hero text reveal choreography over normalized progress `[0, 1]`
+    pub text_fade_in: Vec<f32> = [0.18, 0.72]
+    pub text_move_span: Vec<f32> = [0.18, 1.0]
+    pub text_start_offset: Vec<f32> = [0.0, 0.0]
+    pub text_start_scale: f32 = 1.0
+    pub text_rise_along_ray: f32 = 4.0
+    /// Optional spatial directional reveal wipe (`[0,0]` = uniform, `[1,0]` = L->R, `[-1,0]` = R->L)
+    pub reveal_dir: Vec<f32> = [0.0, 0.0]
+    pub reveal_soft: f32 = 0.24
+    /// Repair board PNG composited under all layers and 3D hero text
+    pub repair_png: str = ""
+    pub repair_alpha: f32 = 1.0
+    pub repair_fade_in: Vec<f32> = [0.0, 0.45]
+    /// Material & lighting parameters
+    pub material: SignMaterial = SignMaterial {}
+    /// Ordered `Stage.image` layers (e.g. original sign cutout, bilingual plaque, delayed ornament)
+    pub layers: Vec<SignLayer> = []
+    /// Optional sub-plaque horizontal parallax handled in the GPU warp kernel
+    pub parallax: SignParallax = SignParallax {}
+    /// Default source timing (overridable live in Resolve Inspector)
+    pub clip_start: f32 = 0.0
+    pub cue_frame: f32 = 0.0
+    pub cue_duration: f32 = 24.0
+}
+
+pub fn vec3_or(v: Vec<f32>, def: [f32; 3]) -> [f32; 3] {
+    if v.len() >= 3 { [v[0], v[1], v[2]] } else { def }
+}
+
+pub fn vec2_or(v: Vec<f32>, def: [f32; 2]) -> [f32; 2] {
+    if v.len() >= 2 { [v[0], v[1]] } else { def }
+}
+
+pub fn vec4_or(v: Vec<f32>, def: [f32; 4]) -> [f32; 4] {
+    if v.len() >= 4 { [v[0], v[1], v[2], v[3]] } else { def }
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let last_slash: i64 = -1
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { last_slash = i.to_i64() }
+    }
+    if last_slash <= 0 { "" } else { path[0..last_slash.to_u64()].clone() }
+}
+
+/// Resolve a relative asset path against `base_dir` (empty or absolute paths pass through unchanged).
+pub fn resolve_asset_path(base_dir: str, p: str) -> str {
+    let clean = p.trim()
+    if clean.is_empty() || base_dir.is_empty() { return clean.clone() }
+    if std.bytes.of_str(clean)[0] == 47u8 { return clean.clone() }
+    "$base_dir/$clean"
+}
+
+/// Load a `SignSpec` JSON file from disk and resolve all relative asset paths against its directory.
+pub fn load_sign_spec(spec_path: str) -> SignSpec needs { std.sys.Fs } fails { bloodshot.Error } {
+    let trimmed = spec_path.trim()
+    if trimmed.is_empty() {
+        fail bloodshot.err(.InvalidInput, "ar_sign: empty spec_path")
+    }
+    let raw = std.sys.Fs.read_text(trimmed) catch {
+        _ => fail bloodshot.err(.Io, "ar_sign: cannot read SignSpec at '$trimmed'")
+    }
+    let s = std.json.decode<SignSpec>(raw) catch {
+        _ => fail bloodshot.err(.InvalidInput, "ar_sign: invalid SignSpec JSON at '$trimmed'")
+    }
+    let base = parent_dir_of(trimmed)
+    let resolved_layers: Vec<SignLayer> = []
+    for l in s.layers {
+        let lc = l.clone()
+        resolved_layers.push(SignLayer {
+            path: resolve_asset_path(base, lc.path)
+            ..lc
+        })
+    }
+    SignSpec {
+        font_file: resolve_asset_path(base, s.font_file)
+        repair_png: resolve_asset_path(base, s.repair_png)
+        layers: move resolved_layers
+        ..s
+    }
+}
+
+pub fn smoothstep_range(t0: f32, t1: f32, x: f32) -> f32 {
+    if t1 <= t0 {
+        return if x >= t0 { 1.0 } else { 0.0 }
+    }
+    let u = ui.clamp01((x - t0) / (t1 - t0))
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Evaluate a `SignLayer`'s `(opacity, rect_in_canvas_px)` at normalized `progress` in `[0, 1]`.
+pub fn eval_layer(l: SignLayer, progress: f32, ref_w: f32, ref_h: f32, canvas_w: f32, canvas_h: f32) -> (f32, ui.Rect) {
+    let fi = vec2_or(l.fade_in, [0.0, 0.5])
+    let mut_a = smoothstep_range(fi[0], fi[1], progress)
+    if l.fade_out.len() >= 2 && l.fade_out[1] > l.fade_out[0] {
+        mut_a *= 1.0 - smoothstep_range(l.fade_out[0], l.fade_out[1], progress)
+    }
+    let op = ui.clamp01(mut_a * l.alpha)
+
+    let full = [0.0f32, 0.0, ref_w, ref_h]
+    let sr = vec4_or(l.start_rect, full)
+    let er = vec4_or(l.end_rect, sr)
+    let ms = vec2_or(l.move_span, [0.0, 1.0])
+    let m = smoothstep_range(ms[0], ms[1], progress)
+    let sx = canvas_w / std.f32.max(1.0, ref_w)
+    let sy = canvas_h / std.f32.max(1.0, ref_h)
+    let rx = (sr[0] + (er[0] - sr[0]) * m) * sx
+    let ry = (sr[1] + (er[1] - sr[1]) * m) * sy
+    let rw = (sr[2] + (er[2] - sr[2]) * m) * sx
+    let rh = (sr[3] + (er[3] - sr[3]) * m) * sy
+    (op, ui.Rect.new(rx, ry, rw, rh))
+}
+
+test "SignSpec JSON round-trip with reveal wipe and parallax" {
+    let s = SignSpec {
+        text: "TEST SIGN"
+        skew_x: 0.075
+        crown_px: 14.0
+        reveal_dir: [1.0, 0.0]
+        reveal_soft: 0.30
+        parallax: SignParallax {
+            split_v: 0.685
+            shift_x_keys: [[0.0, -21.0], [170.0, 5.0], [289.0, 23.0]]
+        }
+    }
+    let encoded = std.json.encode(s)
+    let decoded = (try std.json.decode<SignSpec>(encoded)).ok() ?? SignSpec {}
+    assert(decoded.text == "TEST SIGN")
+    assert((decoded.skew_x - 0.075).abs() < 0.001)
+    assert(decoded.reveal_dir.len() == 2 && (decoded.reveal_dir[0] - 1.0).abs() < 0.001)
+    assert((decoded.parallax.split_v - 0.685).abs() < 0.001)
+}

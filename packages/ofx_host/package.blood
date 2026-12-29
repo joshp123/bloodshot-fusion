@@ -7,6 +7,7 @@ Package {
     deps: [
         Dep { name: "design", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
         Dep { name: "tweet", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "ar_sign", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
         Dep { name: "bloodshot", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
     ]
     caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
@@ -21,6 +22,7 @@ Package {
             "bf_graphic_render",
             "bf_graphic_render_gpu",
             "bf_graphic_close",
+            "bf_bsoc_decode_tile",
         ]
     }
 }

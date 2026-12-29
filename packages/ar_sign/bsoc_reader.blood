@@ -1,0 +1,22 @@
+/// Pure-Blood SIMD LZ4 `.bsoc` v2 tile decompressor exported to `ofx_host`
+/// so OpenFX Metal never ships a second LZ4 implementation.
+namespace ar_sign
+
+/// Decompress one `.bsoc` v2 LZ4 planar tile into caller-owned `dst`. Returns decoded byte count (0 on clear/error).
+pub fn decode_bsoc_v2_tile(comp: [u8], mut dst: [u8]) -> u64 {
+    if comp.is_empty() || dst.is_empty() { return 0u64 }
+    (try lz4.decompress_block_slice(comp, mut dst)).ok() ?? 0u64
+}
+
+test "bf_bsoc_v2_decode_tile roundtrips planar visibility tile via pure Blood SIMD LZ4" {
+    let raw: Vec<u8> = Vec.filled<u8>(2048, 255u8)
+    for i in 128..384 { raw[i] = 0u8 }
+    let sc = lz4.CompressScratch.new()
+    let comp: Vec<u8> = Vec.with_capacity_u8(lz4.compress_bound(raw.len()))
+    let cw = lz4.compress_block_into(raw.view_of(), mut sc, mut comp) catch { _ => { assert(false); 0u64 } }
+    assert(cw > 0u64 && cw < raw.len() / 4)
+    let out: Vec<u8> = Vec.filled<u8>(raw.len(), 77u8)
+    let dw = decode_bsoc_v2_tile(comp.view_of(), mut out)
+    assert(dw == raw.len())
+    assert(out[0] == 255u8 && out[200] == 0u8 && out[1000] == 255u8)
+}

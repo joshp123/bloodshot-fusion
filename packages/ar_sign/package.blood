@@ -1,0 +1,14 @@
+/// Native Bloodshot 0.0.26 data-driven AR Sign primitive (`BF AR Sign`).
+/// Library-only (zero `@export` or `provide`) so `packages/ofx_host` links stock `design` + `ar_sign`
+/// into ONE combined `BloodshotFusion.ofx.bundle` dylib with zero duplicate ObjC classes.
+Package {
+    name: "ar_sign"
+    deps: [
+        Dep { name: "design", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "bloodshot", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "lz4" }
+        Dep { name: "image" }
+    ]
+    caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
+}

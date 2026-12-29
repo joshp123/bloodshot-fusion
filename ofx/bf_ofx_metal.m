@@ -7,11 +7,16 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "ofxCore.h"
 #include "ofxImageEffect.h"
@@ -45,6 +50,16 @@ static const char *kBFLinearKernelSrc =
 "    int colorSpace;\n"
 "    int compositeOver;\n"
 "};\n"
+"inline float3 bfRec709ToDwg(float3 c) {\n"
+"    return float3(\n"
+"        0.562767456f * c.r + 0.323516589f * c.g + 0.113715955f * c.b,\n"
+"        0.077754635f * c.r + 0.749577346f * c.g + 0.172668019f * c.b,\n"
+"        0.064669200f * c.r + 0.191998692f * c.g + 0.743332108f * c.b);\n"
+"}\n"
+"inline float bt709ToLin(float e) {\n"
+"    e = clamp(e, 0.0f, 1.0f);\n"
+"    return (e < 0.081f) ? (e / 4.5f) : pow((e + 0.099f) / 1.099f, 1.0f / 0.45f);\n"
+"}\n"
 "kernel void BFLinearCompositeKernel(\n"
 "    constant BFCompUniforms& u      [[buffer(11)]],\n"
 "    const device float* p_Input     [[buffer(0)]],\n"
@@ -83,7 +98,100 @@ static const char *kBFLinearKernelSrc =
 "        p_Output[outIdx + 2] = fgPremul.z;\n"
 "        p_Output[outIdx + 3] = a;\n"
 "    }\n"
+"}\n"
+"struct BFArUniforms {\n"
+"    int rwWidth, rwHeight;\n"
+"    int dstOffX, dstOffY;\n"
+"    int srcOffX, srcOffY;\n"
+"    int texOffX, texOffY;\n"
+"    int texHeight;\n"
+"    int dstRowFloats, srcRowFloats, colorSpace;\n"
+"    float h00, h01, h02;\n"
+"    float h10, h11, h12;\n"
+"    float h20, h21, h22;\n"
+"    int rx, ry, rw, rh;\n"
+"    int hasMatte;\n"
+"    float occlStrength, parallaxSplitV, subShiftU;\n"
+"};\n"
+"kernel void BFArWarpOccludeKernel(\n"
+"    constant BFArUniforms& u                [[buffer(11)]],\n"
+"    const device float* p_Input             [[buffer(0)]],\n"
+"    device float* p_Output                  [[buffer(8)]],\n"
+"    texture2d<float, access::sample> p_Sign [[texture(0)]],\n"
+"    texture2d<float, access::sample> p_W    [[texture(1)]],\n"
+"    texture2d<float, access::sample> p_F    [[texture(2)]],\n"
+"    uint2 id                                [[thread_position_in_grid]])\n"
+"{\n"
+"    if (int(id.x) >= u.rwWidth || int(id.y) >= u.rwHeight) return;\n"
+"    const int outIdx = (u.dstOffY + int(id.y)) * u.dstRowFloats + (u.dstOffX + int(id.x)) * 4;\n"
+"    const int inIdx  = (u.srcOffY + int(id.y)) * u.srcRowFloats + (u.srcOffX + int(id.x)) * 4;\n"
+"    const float4 bg = float4(p_Input[inIdx], p_Input[inIdx + 1], p_Input[inIdx + 2], p_Input[inIdx + 3]);\n"
+"    const float fx = float(u.texOffX + int(id.x));\n"
+"    const float fy = float((u.texHeight - 1) - (u.texOffY + int(id.y)));\n"
+"    const float pw = u.h20 * fx + u.h21 * fy + u.h22;\n"
+"    if (fabs(pw) < 1e-6f) {\n"
+"        p_Output[outIdx] = bg.x; p_Output[outIdx+1] = bg.y; p_Output[outIdx+2] = bg.z; p_Output[outIdx+3] = bg.w;\n"
+"        return;\n"
+"    }\n"
+"    float su = (u.h00 * fx + u.h01 * fy + u.h02) / pw;\n"
+"    const float sv = (u.h10 * fx + u.h11 * fy + u.h12) / pw;\n"
+"    if (u.parallaxSplitV > 0.001f && sv > u.parallaxSplitV) su -= u.subShiftU;\n"
+"    if (su < 0.0f || su > 1.0f || sv < 0.0f || sv > 1.0f) {\n"
+"        p_Output[outIdx] = bg.x; p_Output[outIdx+1] = bg.y; p_Output[outIdx+2] = bg.z; p_Output[outIdx+3] = bg.w;\n"
+"        return;\n"
+"    }\n"
+"    constexpr sampler s(coord::normalized, address::clamp_to_zero, filter::linear);\n"
+"    const float4 px = p_Sign.sample(s, float2(su, sv));\n"
+"    const float a = clamp(px.a, 0.0f, 1.0f);\n"
+"    if (a <= 1e-5f) {\n"
+"        p_Output[outIdx] = bg.x; p_Output[outIdx+1] = bg.y; p_Output[outIdx+2] = bg.z; p_Output[outIdx+3] = bg.w;\n"
+"        return;\n"
+"    }\n"
+"    float vis = 1.0f;\n"
+"    float3 fClean = bg.xyz;\n"
+"    bool hasF = false;\n"
+"    if (u.hasMatte != 0 && u.rw > 0 && u.rh > 0) {\n"
+"        const float mx = fx - float(u.rx);\n"
+"        const float my = fy - float(u.ry);\n"
+"        if (mx >= 0.0f && mx < float(u.rw) && my >= 0.0f && my < float(u.rh)) {\n"
+"            constexpr sampler sw(coord::normalized, address::clamp_to_edge, filter::linear);\n"
+"            const float2 muv = float2((mx + 0.5f) / float(u.rw), (my + 0.5f) / float(u.rh));\n"
+"            vis = mix(1.0f, clamp(p_W.sample(sw, muv).r, 0.0f, 1.0f), u.occlStrength);\n"
+"            if (vis > 0.01f && vis < 0.99f) {\n"
+"                const float4 fs = p_F.sample(sw, muv);\n"
+"                if (fs.a > 0.5f) {\n"
+"                    float3 fl = float3(bt709ToLin(fs.r), bt709ToLin(fs.g), bt709ToLin(fs.b));\n"
+"                    fClean = (u.colorSpace == 0) ? bfRec709ToDwg(fl) : fl;\n"
+"                    hasF = true;\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"    const float3 signPremul = (u.colorSpace == 0) ? bfRec709ToDwg(px.rgb) : px.rgb;\n"
+"    const float effA = a * vis;\n"
+"    const float3 outRgb = hasF\n"
+"        ? (bg.xyz * (1.0f - a) + fClean * (a * (1.0f - vis)) + signPremul * vis)\n"
+"        : (signPremul * vis + bg.xyz * (1.0f - effA));\n"
+"    p_Output[outIdx + 0] = outRgb.x;\n"
+"    p_Output[outIdx + 1] = outRgb.y;\n"
+"    p_Output[outIdx + 2] = outRgb.z;\n"
+"    p_Output[outIdx + 3] = effA + bg.w * (1.0f - effA);\n"
 "}\n";
+
+typedef struct {
+    int rwWidth, rwHeight;
+    int dstOffX, dstOffY;
+    int srcOffX, srcOffY;
+    int texOffX, texOffY;
+    int texHeight;
+    int dstRowFloats, srcRowFloats, colorSpace;
+    float h00, h01, h02;
+    float h10, h11, h12;
+    float h20, h21, h22;
+    int rx, ry, rw, rh;
+    int hasMatte;
+    float occlStrength, parallaxSplitV, subShiftU;
+} BFArUniforms;
 
 typedef struct {
     int rwWidth;
@@ -111,6 +219,7 @@ typedef int32_t  (*FnTweetRenderGpu)(uint64_t, const uint8_t *, size_t, uint64_t
 typedef int32_t  (*FnClose)(uint64_t);
 typedef uint64_t (*FnGraphicOpen)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, uint32_t);
 typedef int32_t  (*FnGraphicRenderGpu)(uint64_t, const uint8_t *, size_t, uint64_t);
+typedef uint64_t (*FnBsocDecode)(const uint8_t *, size_t, uint8_t *, size_t);
 typedef int32_t  (*FnThreadEnter)(void);
 
 static void *gLib = NULL;
@@ -121,6 +230,7 @@ static FnClose            gFnTweetClose = NULL;
 static FnGraphicOpen      gFnGraphicOpen = NULL;
 static FnGraphicRenderGpu gFnGraphicRenderGpu = NULL;
 static FnClose            gFnGraphicClose = NULL;
+static FnBsocDecode       gFnBsocDecode = NULL;
 static FnThreadEnter      gFnThreadEnter = NULL;
 
 static NSArray<NSDictionary *> *gSchema = nil;
@@ -188,8 +298,135 @@ static void bfLogPerf(const char *kind, double time, int w, int h, BOOL hit, dou
     }
 }
 
+@interface BFPipePair : NSObject
+@property (nonatomic, strong) id<MTLComputePipelineState> compPipe;
+@property (nonatomic, strong) id<MTLComputePipelineState> arPipe;
+@property (nonatomic, strong) id<MTLTexture> dummyW;
+@property (nonatomic, strong) id<MTLTexture> dummyF;
+@end
+@implementation BFPipePair
+@end
+
+@interface BFBsocFile : NSObject
+@property (nonatomic, assign) uint8_t *mapped;
+@property (nonatomic, assign) size_t size;
+@property (nonatomic, assign) uint64_t mtime;
+@property (nonatomic, assign) int32_t frameStart;
+@property (nonatomic, assign) uint32_t numFrames;
+@property (nonatomic, assign) uint64_t tableOffset;
+@end
+@implementation BFBsocFile
+- (void)dealloc { if (_mapped && _mapped != MAP_FAILED) munmap(_mapped, _size); }
+@end
+
+@interface BFArSpecMeta : NSObject
+@property (nonatomic, assign) uint64_t mtime;
+@property (nonatomic, assign) int renderW;
+@property (nonatomic, assign) int renderH;
+@property (nonatomic, assign) float refW;
+@property (nonatomic, assign) double clipStart;
+@property (nonatomic, assign) double cueFrame;
+@property (nonatomic, assign) double cueDuration;
+@property (nonatomic, assign) float parallaxSplitV;
+@property (nonatomic, strong) NSArray<NSArray<NSNumber *> *> *shiftKeys;
+@end
+@implementation BFArSpecMeta
+@end
+
+static pthread_mutex_t gAuxMu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString *, BFBsocFile *> *gBsocCache = nil;
+static NSMutableDictionary<NSString *, BFArSpecMeta *> *gSpecMetaCache = nil;
+
+static uint64_t bfFileMtimeKey(NSString *path) {
+    if (!path.length) return 0;
+    struct stat st;
+    if (stat(path.UTF8String, &st) != 0) return 0;
+    return ((uint64_t)st.st_mtimespec.tv_sec << 20) ^ (uint64_t)st.st_mtimespec.tv_nsec ^ ((uint64_t)st.st_size << 3);
+}
+static uint32_t bfReadU32LE(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+static uint16_t bfReadU16LE(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static uint64_t bfReadU64LE(const uint8_t *p) { return (uint64_t)bfReadU32LE(p) | ((uint64_t)bfReadU32LE(p + 4) << 32); }
+static float bfReadF32LE(const uint8_t *p) { uint32_t u = bfReadU32LE(p); float f = 0.0f; memcpy(&f, &u, sizeof(f)); return f; }
+
+static BFArSpecMeta *bfLoadSpecMeta(NSString *specPath) {
+    uint64_t mtime = bfFileMtimeKey(specPath);
+    if (mtime == 0) return nil;
+    pthread_mutex_lock(&gAuxMu);
+    if (!gSpecMetaCache) gSpecMetaCache = [NSMutableDictionary new];
+    BFArSpecMeta *cached = gSpecMetaCache[specPath];
+    if (cached && cached.mtime == mtime) { pthread_mutex_unlock(&gAuxMu); return cached; }
+    pthread_mutex_unlock(&gAuxMu);
+    NSData *data = [NSData dataWithContentsOfFile:specPath];
+    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *d = (NSDictionary *)obj;
+    BFArSpecMeta *m = [BFArSpecMeta new];
+    m.mtime = mtime;
+    m.renderW = [d[@"render_w"] intValue] ?: 1536;
+    m.renderH = [d[@"render_h"] intValue] ?: 638;
+    m.refW = [d[@"ref_w"] floatValue] ?: 1024.0f;
+    m.clipStart = [d[@"clip_start"] doubleValue];
+    m.cueFrame = [d[@"cue_frame"] doubleValue];
+    m.cueDuration = [d[@"cue_duration"] doubleValue] ?: 24.0;
+    NSDictionary *par = [d[@"parallax"] isKindOfClass:[NSDictionary class]] ? d[@"parallax"] : nil;
+    m.parallaxSplitV = par ? [par[@"split_v"] floatValue] : 0.0f;
+    m.shiftKeys = (par && [par[@"shift_x_keys"] isKindOfClass:[NSArray class]]) ? par[@"shift_x_keys"] : nil;
+    pthread_mutex_lock(&gAuxMu);
+    if (gSpecMetaCache.count >= 32) [gSpecMetaCache removeAllObjects];
+    gSpecMetaCache[specPath] = m;
+    pthread_mutex_unlock(&gAuxMu);
+    return m;
+}
+
+static float bfEvalShiftX(NSArray<NSArray<NSNumber *> *> *keys, double clipOffset) {
+    NSUInteger n = keys.count;
+    if (n == 0 || keys[0].count < 2) return 0.0f;
+    if (clipOffset <= [keys[0][0] doubleValue]) return [keys[0][1] floatValue];
+    NSArray<NSNumber *> *last = keys[n - 1];
+    if (last.count >= 2 && clipOffset >= [last[0] doubleValue]) return [last[1] floatValue];
+    for (NSUInteger i = 0; i + 1 < n; ++i) {
+        NSArray<NSNumber *> *a = keys[i], *b = keys[i + 1];
+        if (a.count >= 2 && b.count >= 2) {
+            double x0 = [a[0] doubleValue], x1 = [b[0] doubleValue];
+            if (clipOffset >= x0 && clipOffset <= x1) {
+                double t = (x1 - x0 > 1e-5) ? ((clipOffset - x0) / (x1 - x0)) : 0.0;
+                return (float)([a[1] doubleValue] + ([b[1] doubleValue] - [a[1] doubleValue]) * t);
+            }
+        }
+    }
+    return 0.0f;
+}
+
+static BFBsocFile *bfLoadBsocFile(NSString *bsocPath) {
+    uint64_t mtime = bfFileMtimeKey(bsocPath);
+    if (mtime == 0) return nil;
+    pthread_mutex_lock(&gAuxMu);
+    if (!gBsocCache) gBsocCache = [NSMutableDictionary new];
+    BFBsocFile *cached = gBsocCache[bsocPath];
+    if (cached && cached.mtime == mtime) { pthread_mutex_unlock(&gAuxMu); return cached; }
+    pthread_mutex_unlock(&gAuxMu);
+    int fd = open(bsocPath.UTF8String, O_RDONLY);
+    if (fd < 0) return nil;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 64) { close(fd); return nil; }
+    uint8_t *map = (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (!map || map == MAP_FAILED) return nil;
+    if (memcmp(map, "BSOC", 4) != 0 || bfReadU32LE(map + 4) != 2u) { munmap(map, (size_t)st.st_size); return nil; }
+    BFBsocFile *bf = [BFBsocFile new];
+    bf.mapped = map; bf.size = (size_t)st.st_size; bf.mtime = mtime;
+    bf.frameStart = (int32_t)bfReadU32LE(map + 16);
+    bf.numFrames = bfReadU32LE(map + 20);
+    bf.tableOffset = bfReadU64LE(map + 40);
+    pthread_mutex_lock(&gAuxMu);
+    if (gBsocCache.count >= 32) [gBsocCache removeAllObjects];
+    gBsocCache[bsocPath] = bf;
+    pthread_mutex_unlock(&gAuxMu);
+    return bf;
+}
+
 static pthread_mutex_t gPipeMu = PTHREAD_MUTEX_INITIALIZER;
-static NSMapTable<id<MTLCommandQueue>, id<MTLComputePipelineState>> *gPipelines = nil;
+static NSMapTable<id<MTLCommandQueue>, BFPipePair *> *gPipelines = nil;
 
 static uint64_t bfVramBudgetBytes(void) {
     const char *env = getenv("BF_VRAM_BUDGET_MB");
@@ -199,26 +436,38 @@ static uint64_t bfVramBudgetBytes(void) {
     return (uint64_t)mb * 1024uLL * 1024uLL;
 }
 
-static id<MTLComputePipelineState> bfPipelineForQueue(id<MTLCommandQueue> queue) {
+static BFPipePair *bfPipelinesForQueue(id<MTLCommandQueue> queue) {
     pthread_mutex_lock(&gPipeMu);
     if (!gPipelines) gPipelines = [NSMapTable strongToStrongObjectsMapTable];
-    id<MTLComputePipelineState> pipe = [gPipelines objectForKey:queue];
-    if (!pipe) {
+    BFPipePair *pair = [gPipelines objectForKey:queue];
+    if (!pair) {
         NSError *err = nil;
         MTLCompileOptions *opts = [MTLCompileOptions new];
-        opts.fastMathEnabled = YES;
+        if (@available(macOS 15.0, *)) { opts.mathMode = MTLMathModeFast; }
         id<MTLLibrary> lib = [queue.device newLibraryWithSource:@(kBFLinearKernelSrc) options:opts error:&err];
         if (lib) {
-            id<MTLFunction> fn = [lib newFunctionWithName:@"BFLinearCompositeKernel"];
-            if (fn) {
-                pipe = [queue.device newComputePipelineStateWithFunction:fn error:&err];
-                if (pipe) [gPipelines setObject:pipe forKey:queue];
+            id<MTLFunction> f0 = [lib newFunctionWithName:@"BFLinearCompositeKernel"];
+            id<MTLFunction> f1 = [lib newFunctionWithName:@"BFArWarpOccludeKernel"];
+            id<MTLComputePipelineState> p0 = f0 ? [queue.device newComputePipelineStateWithFunction:f0 error:&err] : nil;
+            id<MTLComputePipelineState> p1 = f1 ? [queue.device newComputePipelineStateWithFunction:f1 error:&err] : nil;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:1 height:1 mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> dw = [queue.device newTextureWithDescriptor:td];
+            uint8_t ff = 255; [dw replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&ff bytesPerRow:1];
+            MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
+            fd.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> df = [queue.device newTextureWithDescriptor:fd];
+            uint8_t z4[4] = {0, 0, 0, 0}; [df replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:z4 bytesPerRow:4];
+            if (p0 && p1 && dw && df) {
+                pair = [BFPipePair new];
+                pair.compPipe = p0; pair.arPipe = p1; pair.dummyW = dw; pair.dummyF = df;
+                [gPipelines setObject:pair forKey:queue];
             }
         }
-        if (!pipe) fprintf(stderr, "bf_ofx_metal: Metal pipeline error: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
+        if (!pair) fprintf(stderr, "bf_ofx_metal: Metal pipeline error: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
     }
     pthread_mutex_unlock(&gPipeMu);
-    return pipe;
+    return pair;
 }
 
 static id<MTLTexture> bfAllocPrivateTex(id<MTLDevice> dev, int w, int h) {
@@ -277,6 +526,7 @@ static NSMutableArray<BFSession *> *bfCollectEvictionsLocked(uint64_t incomingBy
 // Caller MUST call `dispatch_group_leave(outGroup)` once the Metal compute buffer completes (or on error).
 static BOOL bfRenderOrFetchTexture(
     NSDictionary *pdef,
+    NSString *sessionSalt,
     NSString *postsDir,
     NSString *fontsDir,
     NSString *displayFont,
@@ -291,8 +541,8 @@ static BOOL bfRenderOrFetchTexture(
 {
     NSString *kind = pdef[@"kind"];
     BOOL isTweet = [kind isEqualToString:@"tweet"];
-    NSString *sKey = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%dx%d",
-        kind, postsDir ?: @"", fontsDir ?: @"", displayFont ?: @"", assetOrUrl ?: @"", backdropImg ?: @"", w, h];
+    NSString *sKey = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%@|%dx%d",
+        kind, sessionSalt ?: @"", postsDir ?: @"", fontsDir ?: @"", displayFont ?: @"", assetOrUrl ?: @"", backdropImg ?: @"", w, h];
 
     pthread_mutex_lock(&gCacheMu);
     if (!gSessions) gSessions = [NSMutableDictionary new];
@@ -612,12 +862,14 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
         const int canComposite = (srcData && srcOffX >= 0 && srcOffY >= 0 && (rw[2] <= srcBounds[2]) && (rw[3] <= srcBounds[3])) ? 1 : 0;
 
         NSDictionary *pdef = gSchema[(NSUInteger)idx];
+        NSString *kind = pdef[@"kind"] ?: @"";
         NSString *assetParamName = pdef[@"asset_param"] ?: @"";
         NSString *postsParamName = pdef[@"posts_param"] ?: @"";
         NSString *backdropParamName = pdef[@"backdrop_param"] ?: @"";
         NSString *displayFontParamName = pdef[@"display_font_param"] ?: @"DisplayFont";
 
-        NSString *postsDir = @"", *fontsDir = @"", *displayFont = @"", *assetOrUrl = @"", *backdropImg = @"";
+        NSString *postsDir = @"", *fontsDir = @"", *displayFont = @"", *assetOrUrl = @"", *backdropImg = @"", *bsocPath = @"";
+        double cueFrame = -1.0, cueDur = 0.0, clipStart = -1.0, srcOffset = 0.0, progOv = -1.0, occlStr = 1.0;
         int colorSpace = 0, compositeOver = 0;
         NSMutableString *kv = [NSMutableString new];
 
@@ -634,6 +886,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 gParamSuite->paramGetValueAtTime(ph, time, &val);
                 NSString *clean = bfSanitize(val);
                 if ([pname isEqualToString:@"FontsDir"]) fontsDir = clean;
+                if ([pname isEqualToString:@"BsocPath"]) bsocPath = clean;
                 if (displayFontParamName.length && [pname isEqualToString:displayFontParamName]) displayFont = clean;
                 if (postsParamName.length && [pname isEqualToString:postsParamName]) postsDir = clean;
                 if (assetParamName.length && [pname isEqualToString:assetParamName]) assetOrUrl = clean;
@@ -642,6 +895,12 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
             } else if ([pkind isEqualToString:@"double"]) {
                 double v = 0.0;
                 gParamSuite->paramGetValueAtTime(ph, time, &v);
+                if ([pname isEqualToString:@"CueFrame"]) cueFrame = v;
+                else if ([pname isEqualToString:@"CueDuration"]) cueDur = v;
+                else if ([pname isEqualToString:@"ClipStart"]) clipStart = v;
+                else if ([pname isEqualToString:@"SourceOffset"]) srcOffset = v;
+                else if ([pname isEqualToString:@"ProgressOverride"]) progOv = v;
+                else if ([pname isEqualToString:@"OcclusionStrength"]) occlStr = v;
                 if (pkey.length) [kv appendFormat:@"%@=%.6f\n", pkey, v];
                 if ([pm[@"velocity"] boolValue] && pkey.length) {
                     double vPrev = 0.0, vNext = 0.0;
@@ -678,13 +937,149 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
 
         CFAbsoluteTime tStart = bfPerfLogPath() ? CFAbsoluteTimeGetCurrent() : 0.0;
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)cmdQPtr;
-        id<MTLComputePipelineState> pipe = bfPipelineForQueue(queue);
+        BFPipePair *pipes = bfPipelinesForQueue(queue);
+        id<MTLBuffer> dstBuf = (__bridge id<MTLBuffer>)dstData;
+        id<MTLBuffer> srcBuf = (canComposite && srcData) ? (__bridge id<MTLBuffer>)srcData : dstBuf;
+
+        if ([kind isEqualToString:@"ar_sign"]) {
+            if (!assetOrUrl.length || !bsocPath.length) {
+                if (canComposite && srcBuf != dstBuf) {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLBlitCommandEncoder> bl = cb ? [cb blitCommandEncoder] : nil;
+                    size_t nBytes = (size_t)texH * (size_t)MIN(dstRowFloats, srcRowFloats) * sizeof(float);
+                    if (nBytes > srcBuf.length) nBytes = srcBuf.length;
+                    if (nBytes > dstBuf.length) nBytes = dstBuf.length;
+                    if (bl && nBytes > 0) { [bl copyFromBuffer:srcBuf sourceOffset:0 toBuffer:dstBuf destinationOffset:0 size:nBytes]; [bl endEncoding]; [cb commit]; }
+                }
+                if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+                gEffectSuite->clipReleaseImage(dstImg);
+                return kOfxStatOK;
+            }
+            BFArSpecMeta *meta = bfLoadSpecMeta(assetOrUrl);
+            BFBsocFile *bsoc = bfLoadBsocFile(bsocPath);
+            if (!pipes || !meta || !bsoc) {
+                fprintf(stderr, "bf_ofx_metal: ar_sign fail-closed (pipes=%d meta=%d bsoc=%d spec='%s' bsoc='%s')\n",
+                        pipes != nil, meta != nil, bsoc != nil, assetOrUrl.UTF8String, bsocPath.UTF8String);
+                fflush(stderr);
+                if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+                gEffectSuite->clipReleaseImage(dstImg);
+                return kOfxStatFailed;
+            }
+            double cStart = (clipStart >= 0.0) ? clipStart : meta.clipStart;
+            double cFrame = (cueFrame >= 0.0) ? cueFrame : meta.cueFrame;
+            double cDur = (cueDur > 0.0) ? cueDur : meta.cueDuration;
+            int32_t srcFrame = (int32_t)llround(cStart + time + srcOffset);
+            double progress = (progOv >= 0.0) ? progOv : ((cDur > 0.0) ? ((double)srcFrame - cFrame) / cDur : 1.0);
+            if (progress < 0.0) progress = 0.0; if (progress > 1.0) progress = 1.0;
+            int64_t rel = (int64_t)srcFrame - (int64_t)bsoc.frameStart;
+            const uint8_t *ep = (rel >= 0 && (uint64_t)rel < (uint64_t)bsoc.numFrames && (bsoc.tableOffset + (uint64_t)rel * 64uLL + 64uLL <= bsoc.size))
+                ? (bsoc.mapped + bsoc.tableOffset + (uint64_t)rel * 64uLL) : NULL;
+            if (!canComposite || !ep || bfReadU32LE(ep) == 0u || progress <= 0.0005) {
+                if (bfPerfLogPath()) {
+                    fprintf(stderr, "bf_ar_skip t=%.2f srcF=%d prog=%.3f ep=%d valid=%u\n",
+                            time, srcFrame, progress, ep != nil, ep ? bfReadU32LE(ep) : 0u);
+                }
+                if (canComposite && srcBuf != dstBuf) {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLBlitCommandEncoder> bl = cb ? [cb blitCommandEncoder] : nil;
+                    size_t nBytes = (size_t)texH * (size_t)MIN(dstRowFloats, srcRowFloats) * sizeof(float);
+                    if (nBytes > srcBuf.length) nBytes = srcBuf.length;
+                    if (nBytes > dstBuf.length) nBytes = dstBuf.length;
+                    if (bl && nBytes > 0) { [bl copyFromBuffer:srcBuf sourceOffset:0 toBuffer:dstBuf destinationOffset:0 size:nBytes]; [bl endEncoding]; [cb commit]; }
+                }
+                if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+                gEffectSuite->clipReleaseImage(dstImg);
+                return kOfxStatOK;
+            }
+            float hInv[9];
+            for (int k = 0; k < 9; ++k) hInv[k] = bfReadF32LE(ep + 4 + k * 4);
+            int rx = (int)bfReadU16LE(ep + 40), ry = (int)bfReadU16LE(ep + 42);
+            int rw = (int)bfReadU16LE(ep + 44), rh = (int)bfReadU16LE(ep + 46);
+            uint64_t dataOff = bfReadU64LE(ep + 48);
+            uint32_t compBytes = bfReadU32LE(ep + 56);
+            [kv appendFormat:@"progress=%.3f\n", progress];
+            NSString *salt = [NSString stringWithFormat:@"%llu", meta.mtime];
+            id<MTLTexture> signTex = nil; dispatch_group_t signGrp = nil; BOOL arHit = NO;
+            if (!bfRenderOrFetchTexture(pdef, salt, @"", @"", @"", assetOrUrl, @"", kv, meta.renderW, meta.renderH, queue.device, &signTex, &signGrp, &arHit) || !signTex || !signGrp) {
+                fprintf(stderr, "bf_ofx_metal: ar_sign render_or_fetch failed t=%.2f spec='%s'\n", time, assetOrUrl.UTF8String);
+                fflush(stderr);
+                if (signGrp) dispatch_group_leave(signGrp);
+                if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+                gEffectSuite->clipReleaseImage(dstImg);
+                return kOfxStatFailed;
+            }
+            id<MTLTexture> wTex = pipes.dummyW, fTex = pipes.dummyF;
+            int hasMatte = 0;
+            if (compBytes > 0u) {
+                size_t hw = ((size_t)rw + 1) / 2, hh = ((size_t)rh + 1) / 2;
+                size_t wBytes = (size_t)rw * (size_t)rh, planarLen = wBytes + hw * hh * 3;
+                NSMutableData *dec = (rw > 0 && rh > 0 && gFnBsocDecode && dataOff + compBytes <= bsoc.size) ? [NSMutableData dataWithLength:planarLen] : nil;
+                if (gFnThreadEnter) gFnThreadEnter();
+                uint64_t wrote = dec ? gFnBsocDecode(bsoc.mapped + dataOff, compBytes, (uint8_t *)dec.mutableBytes, planarLen) : 0;
+                if (wrote < (uint64_t)planarLen) {
+                    fprintf(stderr, "bf_ofx_metal: ar_sign matte decode failed t=%.2f wrote=%llu need=%zu\n", time, (unsigned long long)wrote, planarLen);
+                    fflush(stderr);
+                    dispatch_group_leave(signGrp);
+                    if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+                    gEffectSuite->clipReleaseImage(dstImg);
+                    return kOfxStatFailed;
+                }
+                MTLTextureDescriptor *wd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:(NSUInteger)rw height:(NSUInteger)rh mipmapped:NO];
+                wd.usage = MTLTextureUsageShaderRead;
+                id<MTLTexture> wt = [queue.device newTextureWithDescriptor:wd];
+                MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:(NSUInteger)hw height:(NSUInteger)hh mipmapped:NO];
+                fd.usage = MTLTextureUsageShaderRead;
+                id<MTLTexture> ft = [queue.device newTextureWithDescriptor:fd];
+                if (!wt || !ft) { dispatch_group_leave(signGrp); if (srcImg) gEffectSuite->clipReleaseImage(srcImg); gEffectSuite->clipReleaseImage(dstImg); return kOfxStatFailed; }
+                [wt replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)rw, (NSUInteger)rh) mipmapLevel:0 withBytes:dec.bytes bytesPerRow:(NSUInteger)rw];
+                const uint8_t *fSrc = (const uint8_t *)dec.bytes + wBytes;
+                NSMutableData *fRgba = [NSMutableData dataWithLength:hw * hh * 4];
+                uint8_t *fDst = (uint8_t *)fRgba.mutableBytes;
+                for (size_t fi = 0; fi < hw * hh; ++fi) {
+                    uint8_t r = fSrc[fi*3], g = fSrc[fi*3+1], b = fSrc[fi*3+2];
+                    fDst[fi*4] = r; fDst[fi*4+1] = g; fDst[fi*4+2] = b; fDst[fi*4+3] = (r | g | b) ? 255 : 0;
+                }
+                [ft replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)hw, (NSUInteger)hh) mipmapLevel:0 withBytes:fRgba.bytes bytesPerRow:(NSUInteger)(hw * 4)];
+                wTex = wt; fTex = ft; hasMatte = 1;
+            }
+            float subShiftU = (meta.refW > 1.0f) ? (bfEvalShiftX(meta.shiftKeys, (double)srcFrame - cStart) / meta.refW) : 0.0f;
+            BFArUniforms auni = {
+                .rwWidth = rwW, .rwHeight = rwH, .dstOffX = dstOffX, .dstOffY = dstOffY,
+                .srcOffX = srcOffX, .srcOffY = srcOffY, .texOffX = texOffX, .texOffY = texOffY,
+                .texHeight = texH, .dstRowFloats = dstRowFloats, .srcRowFloats = srcRowFloats, .colorSpace = colorSpace,
+                .h00 = hInv[0], .h01 = hInv[1], .h02 = hInv[2], .h10 = hInv[3], .h11 = hInv[4], .h12 = hInv[5],
+                .h20 = hInv[6], .h21 = hInv[7], .h22 = hInv[8],
+                .rx = rx, .ry = ry, .rw = rw, .rh = rh, .hasMatte = hasMatte,
+                .occlStrength = (float)occlStr, .parallaxSplitV = meta.parallaxSplitV, .subShiftU = subShiftU,
+            };
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
+            if (!cb || !enc) { dispatch_group_leave(signGrp); if (srcImg) gEffectSuite->clipReleaseImage(srcImg); gEffectSuite->clipReleaseImage(dstImg); return kOfxStatFailed; }
+            cb.label = @"BFArWarpOccludeKernel";
+            [enc setComputePipelineState:pipes.arPipe];
+            [enc setBuffer:srcBuf offset:0 atIndex:0]; [enc setBuffer:dstBuf offset:0 atIndex:8];
+            [enc setTexture:signTex atIndex:0]; [enc setTexture:wTex atIndex:1]; [enc setTexture:fTex atIndex:2];
+            [enc setBytes:&auni length:sizeof(auni) atIndex:11];
+            NSUInteger exeW = pipes.arPipe.threadExecutionWidth;
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)rwW + exeW - 1) / exeW, (NSUInteger)rwH, 1) threadsPerThreadgroup:MTLSizeMake(exeW, 1, 1)];
+            [enc endEncoding];
+            id<MTLTexture> keepS = signTex, keepW = wTex, keepF = fTex;
+            dispatch_group_t keepG = signGrp;
+            [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) { (void)keepS; (void)keepW; (void)keepF; dispatch_group_leave(keepG); }];
+            [cb commit];
+            if (bfPerfLogPath()) bfLogPerf("ar_sign", time, rwW, rwH, arHit, (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0);
+            if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+            gEffectSuite->clipReleaseImage(dstImg);
+            return kOfxStatOK;
+        }
+
+        id<MTLComputePipelineState> pipe = pipes ? pipes.compPipe : nil;
         id<MTLTexture> frameTex = nil;
         dispatch_group_t frameGroup = nil;
         BOOL cacheHit = NO;
 
         BOOL ok = pipe != nil && bfRenderOrFetchTexture(
-            pdef, postsDir, fontsDir, displayFont, assetOrUrl, backdropImg, kv, texW, texH,
+            pdef, @"", postsDir, fontsDir, displayFont, assetOrUrl, backdropImg, kv, texW, texH,
             queue.device, &frameTex, &frameGroup, &cacheHit);
 
         if (!ok || !frameTex || !frameGroup) {
@@ -694,8 +1089,6 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
             return kOfxStatFailed;
         }
 
-        id<MTLBuffer> dstBuf = (__bridge id<MTLBuffer>)dstData;
-        id<MTLBuffer> srcBuf = (canComposite && srcData) ? (__bridge id<MTLBuffer>)srcData : dstBuf;
         BFCompUniforms uni = {
             .rwWidth = rwW,
             .rwHeight = rwH,
@@ -838,6 +1231,7 @@ static void bfEnsureLoaded(void) {
                 gFnGraphicOpen      = (FnGraphicOpen)dlsym(h, "bf_graphic_open");
                 gFnGraphicRenderGpu = (FnGraphicRenderGpu)dlsym(h, "bf_graphic_render_gpu");
                 gFnGraphicClose     = (FnClose)dlsym(h, "bf_graphic_close");
+                gFnBsocDecode       = (FnBsocDecode)dlsym(h, "bf_bsoc_decode_tile");
                 gFnThreadEnter      = (FnThreadEnter)dlsym(h, "blood_thread_enter");
                 if (gFnSchema && gFnTweetOpen && gFnTweetRenderGpu && gFnGraphicOpen && gFnGraphicRenderGpu) {
                     gLib = h;

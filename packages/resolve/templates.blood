@@ -90,6 +90,7 @@ pub fn effect_setting_from_schema(pdef: design.OfxPluginDef, ofx_reg_override: s
         "      Tools = ordered() {",
         "        $node_name = $ofx_reg {",
         "          CtrlWZoom = false,",
+        if pdef.kind == "ar_sign" { "          Inputs = { SourceOffset = Input { Expression = \"-MediaIn1.GlobalIn\" }, }," } else { "" },
         "          ViewInfo = OperatorInfo { Pos = { 0, 0 } },",
         "        },",
         "      },",
@@ -313,9 +314,13 @@ pub fn write_templates(out_dir: str, plugins: Vec<design.OfxPluginDef>, look: de
         std.sys.Fs.make_dir_all(fx_dir)?
         std.sys.Fs.make_dir_all(tr_dir)?
         for pdef in plugins {
-            std.sys.write_text("$gen_dir/${pdef.template_name}.setting", generator_setting_from_schema(pdef, ""))?
-            if pdef.kind == "tweet" {
+            if pdef.kind == "ar_sign" {
                 std.sys.write_text("$fx_dir/${pdef.template_name}.setting", effect_setting_from_schema(pdef, ""))?
+            } else {
+                std.sys.write_text("$gen_dir/${pdef.template_name}.setting", generator_setting_from_schema(pdef, ""))?
+                if pdef.kind == "tweet" {
+                    std.sys.write_text("$fx_dir/${pdef.template_name}.setting", effect_setting_from_schema(pdef, ""))?
+                }
             }
         }
         std.sys.write_text("$tr_dir/BF Scroll Reveal.setting", scroll_reveal_transition_setting(look))?

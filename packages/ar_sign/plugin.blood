@@ -1,0 +1,346 @@
+/// Resident, cached zero-copy GPU session + standalone preview PNG renderer for `BF AR Sign`.
+/// Both `bf ar-preview` and DaVinci Resolve's shared `BloodshotFusion.ofx.bundle` run this exact code path.
+namespace ar_sign
+
+priv linear struct ArSignSession {
+    reader: bloodshot.SceneReader
+    canvas_spec: bloodshot.CanvasSpec
+    tl: bloodshot.CompiledTimeline
+    sign_spec: SignSpec
+    fonts: Vec<bloodshot.FontSpec>
+    images: Vec<bloodshot.ImageSpec>
+    layer_slots: Vec<u32>
+    sdf_w: u32
+    sdf_h: u32
+    cached_text: str
+    cached_sdf: Vec<f32>
+    cached_view_input: Vec<f32>
+}
+
+priv fn make_canvas_spec(width_px: u32, height_px: u32) -> bloodshot.CanvasSpec fails { bloodshot.Error } {
+    let w = width_px & 0xFFFFFFFEu32
+    let h = height_px & 0xFFFFFFFEu32
+    if w < 16u32 || w > 4096u32 || h < 16u32 || h > 4096u32 {
+        fail bloodshot.err(.InvalidInput, "unsupported ar_sign canvas size ${width_px}x${height_px}")
+    }
+    bloodshot.CanvasSpec {
+        width_px: bloodshot.EvenPx(w)
+        height_px: bloodshot.EvenPx(h)
+        scale: bloodshot.BackingScale.OneX
+        fps: bloodshot.Fps(50u32)
+        shutter_samples: bloodshot.SubSamples(1u8)
+        shutter_deg: bloodshot.ShutterDeg(0u16)
+        deep: true
+    }
+}
+
+priv fn parse_overrides_str(controls_text: str) -> ArSignOverrides fails { bloodshot.Error } {
+    let args: Vec<str> = []
+    for line in controls_text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            args.push("--set")
+            args.push(trimmed.clone())
+        }
+    }
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { _ => fail bloodshot.err(.InvalidInput, "bad AR sign FilmParams") }
+    parse_ar_sign_overrides(mut params)?
+}
+
+priv fn open_ar_sign_session(
+    spec_path: str,
+    width_px: u32,
+    height_px: u32,
+) -> ArSignSession needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
+    let s = load_sign_spec(spec_path)?
+    let out_w = if width_px >= 16u32 { width_px } else { s.render_w }
+    let out_h = if height_px >= 16u32 { height_px } else { s.render_h }
+
+    let fonts: Vec<bloodshot.FontSpec> = []
+    if !s.font_file.is_empty() {
+        let _ = bloodshot.register_font_file(s.font_file, SIGN_FONT_SLOT)
+        fonts.push(bloodshot.FontSpec { slot: SIGN_FONT_SLOT, spec: s.font_file.clone() })
+    }
+
+    let images: Vec<bloodshot.ImageSpec> = []
+    let layer_slots: Vec<u32> = []
+    let next_slot = 1u32
+    for l in s.layers {
+        if !l.path.is_empty() {
+            images.push(bloodshot.ImageSpec { slot: next_slot, path: l.path.clone() })
+            layer_slots.push(next_slot)
+            next_slot += 1u32
+        } else {
+            layer_slots.push(0u32)
+        }
+    }
+
+    let rep_w = std.num.max<u32>(16u32, s.ref_w.to_u32() & 0xFFFFFFFEu32)
+    let rep_h = std.num.max<u32>(16u32, s.ref_h.to_u32() & 0xFFFFFFFEu32)
+    let scale = if s.sdf_scale >= 2u32 { 2u32 } else { 1u32 }
+    let sdf_w = std.num.min<u32>(4096u32, (rep_w * scale) & 0xFFFFFFFEu32)
+    let sdf_h = std.num.min<u32>(4096u32, (rep_h * scale) & 0xFFFFFFFEu32)
+    let sx = sdf_w.to_f32() / std.f32.max(1.0, s.ref_w)
+    let sy = sdf_h.to_f32() / std.f32.max(1.0, s.ref_h)
+    let box = vec4_or(s.box_rect, [52.0, 89.0, 963.0, 285.0])
+    let slot = if !s.font_file.is_empty() { SIGN_FONT_SLOT } else { ui.FACE_BOLD }
+
+    let sdf = build_text_sdf(
+        s.text, slot, s.tracking_em, s.line_height_em, s.skew_x,
+        sdf_w, sdf_h, box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy,
+    )?
+    let header = build_material_header(s, rep_w, rep_h, sdf_w)
+    let view_input = pack_repair_and_header(s.repair_png, rep_w, rep_h, header)
+
+    let canvas_spec = make_canvas_spec(out_w, out_h)?
+    let seq = bloodshot.Seq.new()
+    seq.seek(bloodshot.sec(1.0))
+    let tl = seq.compile_timeline()?
+
+    let (fields, fid) = build_sign_field_table(sdf_w, sdf_h, move sdf.clone(), move view_input.clone())?
+    let scene = bloodshot.Scene<ArSignRig> {
+        title: "BF AR Sign"
+        duration_ns: bloodshot.sec(1.0)
+        tl: tl.clone()
+        spec: canvas_spec
+        auto_glide: false
+        audio: []
+        images: images.clone()
+        fonts: fonts.clone()
+        fields: move fields
+        rig: ArSignRig {
+            spec: s.clone()
+            ov: ArSignOverrides {}
+            field: fid
+            canvas_w: canvas_spec.width_px.to_f32()
+            canvas_h: canvas_spec.height_px.to_f32()
+            layer_slots: layer_slots.clone()
+        }
+    }
+    let reader = bloodshot.SceneReader.open(scene, canvas_spec)?
+    let init_text = s.text.clone()
+    ArSignSession {
+        reader: move reader
+        canvas_spec
+        tl
+        sign_spec: move s
+        fonts
+        images
+        layer_slots
+        sdf_w
+        sdf_h
+        cached_text: init_text
+        cached_sdf: move sdf
+        cached_view_input: move view_input
+    }
+}
+
+/// Open a resident Bloodshot AR Sign session from `spec_path` (routed through `bf_graphic_open`).
+pub fn open_ar_sign_handle(
+    spec_path: [u8],
+    width_px: u32,
+    height_px: u32,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } {
+    let opened = try {
+        let sp = std.text.from_utf8_slice(spec_path) catch { _ => fail bloodshot.err(.InvalidInput, "bad spec_path UTF-8") }
+        open_ar_sign_session(sp, width_px, height_px)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bf_ar_sign_open: ${e.detail}")
+            return 0u64
+        }
+    }
+    match std.hot.try_box_new_shared(move opened) {
+        .Ok(h) => h
+        .Err(s) => {
+            let ArSignSession { reader, .. } = move s
+            reader.close()
+            0u64
+        }
+    }
+}
+
+/// Zero-copy GPU-to-GPU render of the local AR Sign slab into `dst_mtl_tex` (`id<MTLTexture>`).
+pub fn render_ar_sign_gpu_handle(handle: u64, controls: [u8], dst_mtl_tex: u64) -> i32
+    needs { std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost }
+{
+    let taken = match std.hot.try_box_take<ArSignSession>(handle) {
+        .Some(s) => move s
+        .None => {
+            std.sys.Stdio.eprintln("bf_ar_sign_render_gpu: invalid handle")
+            return 1i32
+        }
+    }
+    let ArSignSession {
+        reader, canvas_spec, tl, sign_spec, fonts, images, layer_slots,
+        sdf_w, sdf_h, cached_text, cached_sdf, cached_view_input,
+    } = move taken
+
+    let mut_text = move cached_text
+    let mut_sdf = move cached_sdf
+
+    let status: i32 = try {
+        let txt = std.text.from_utf8_slice(controls) catch { _ => fail bloodshot.err(.InvalidInput, "bad controls UTF-8") }
+        let ov = parse_overrides_str(txt)?
+        let eff_text = if ov.text.trim().is_empty() { sign_spec.text.clone() } else { ov.text.clone() }
+        if eff_text != mut_text {
+            let slot = if !sign_spec.font_file.is_empty() {
+                let _ = bloodshot.register_font_file(sign_spec.font_file, SIGN_FONT_SLOT)
+                SIGN_FONT_SLOT
+            } else {
+                ui.FACE_BOLD
+            }
+            let sx = sdf_w.to_f32() / std.f32.max(1.0, sign_spec.ref_w)
+            let sy = sdf_h.to_f32() / std.f32.max(1.0, sign_spec.ref_h)
+            let box = vec4_or(sign_spec.box_rect, [52.0, 89.0, 963.0, 285.0])
+            mut_sdf = build_text_sdf(
+                eff_text, slot, sign_spec.tracking_em, sign_spec.line_height_em, sign_spec.skew_x,
+                sdf_w, sdf_h, box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy,
+            )?
+            mut_text = eff_text
+        }
+        let (fields, fid) = build_sign_field_table(sdf_w, sdf_h, move mut_sdf.clone(), move cached_view_input.clone())?
+        let scene = bloodshot.Scene<ArSignRig> {
+            title: "BF AR Sign"
+            duration_ns: bloodshot.sec(1.0)
+            tl: tl.clone()
+            spec: canvas_spec
+            auto_glide: false
+            audio: []
+            images: images.clone()
+            fonts: fonts.clone()
+            fields: move fields
+            rig: ArSignRig {
+                spec: sign_spec.clone()
+                ov
+                field: fid
+                canvas_w: canvas_spec.width_px.to_f32()
+                canvas_h: canvas_spec.height_px.to_f32()
+                layer_slots: layer_slots.clone()
+            }
+        }
+        reader.render_mtl_texture(scene, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, dst_mtl_tex)?
+        0i32
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bf_ar_sign_render_gpu: ${e.detail}")
+            2i32
+        }
+    }
+
+    let put_back = ArSignSession {
+        reader: move reader, canvas_spec, tl, sign_spec, fonts, images, layer_slots,
+        sdf_w, sdf_h, cached_text: move mut_text, cached_sdf: move mut_sdf, cached_view_input,
+    }
+    match std.hot.try_box_put(handle, move put_back) {
+        .None => status
+        .Some(s) => {
+            let ArSignSession { reader: r, .. } = move s
+            r.close()
+            3i32
+        }
+    }
+}
+
+pub fn close_ar_sign_handle(handle: u64) -> i32 needs { ui.WindowHost, bloodshot.Host } {
+    match std.hot.try_box_into_inner<ArSignSession>(handle) {
+        .Some(s) => {
+            let ArSignSession { reader, .. } = move s
+            reader.close()
+            0i32
+        }
+        .None => 1i32
+    }
+}
+
+/// Render one or more progress frames of a `SignSpec` JSON to PNG(s) using the EXACT same Bloodshot
+/// engine that runs inside DaVinci Resolve (zero second mock-up renderer).
+pub fn render_sign_spec_pngs(
+    spec_path: str,
+    progresses: Vec<f32>,
+    text_override: str,
+    out_paths: Vec<str>,
+) needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
+    if progresses.len() != out_paths.len() || progresses.is_empty() {
+        fail bloodshot.err(.InvalidInput, "progresses and out_paths must have equal non-zero length")
+    }
+    let sess = open_ar_sign_session(spec_path, 0u32, 0u32)?
+    let ArSignSession {
+        reader, canvas_spec, tl, sign_spec, fonts, images, layer_slots,
+        sdf_w, sdf_h, cached_text, cached_sdf, cached_view_input,
+    } = move sess
+
+    let sdf_res: Result<Vec<f32>, bloodshot.Error> = if !text_override.trim().is_empty() && text_override != cached_text {
+        let slot = if !sign_spec.font_file.is_empty() { SIGN_FONT_SLOT } else { ui.FACE_BOLD }
+        let sx = sdf_w.to_f32() / std.f32.max(1.0, sign_spec.ref_w)
+        let sy = sdf_h.to_f32() / std.f32.max(1.0, sign_spec.ref_h)
+        let box = vec4_or(sign_spec.box_rect, [52.0, 89.0, 963.0, 285.0])
+        try { .Ok(build_text_sdf(text_override, slot, sign_spec.tracking_em, sign_spec.line_height_em, sign_spec.skew_x, sdf_w, sdf_h, box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy)?) } catch { e => .Err(e) }
+    } else {
+        .Ok(move cached_sdf)
+    }
+    let active_sdf = match move sdf_res {
+        .Ok(v) => move v
+        .Err(e) => { reader.close(); fail e }
+    }
+
+    let bgra = Vec.filled<u8>(canvas_spec.frame_bytes(), 0u8)
+    let w = canvas_spec.width_px.to_u64()
+    let h = canvas_spec.height_px.to_u64()
+    let err_opt: Option<bloodshot.Error> = .None
+
+    for idx in 0..progresses.len() {
+        let step: Result<(), bloodshot.Error> = try {
+            let (fields, fid) = build_sign_field_table(sdf_w, sdf_h, move active_sdf.clone(), move cached_view_input.clone())?
+            let scene = bloodshot.Scene<ArSignRig> {
+                title: "BF AR Sign Preview"
+                duration_ns: bloodshot.sec(1.0)
+                tl: tl.clone()
+                spec: canvas_spec
+                auto_glide: false
+                audio: []
+                images: images.clone()
+                fonts: fonts.clone()
+                fields: move fields
+                rig: ArSignRig {
+                    spec: sign_spec.clone()
+                    ov: ArSignOverrides { text: text_override.clone(), progress: progresses[idx] }
+                    field: fid
+                    canvas_w: canvas_spec.width_px.to_f32()
+                    canvas_h: canvas_spec.height_px.to_f32()
+                    layer_slots: layer_slots.clone()
+                }
+            }
+            reader.read_bgra(scene, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, mut bgra)?
+            let rgba = Vec.filled<u8>(w * h * 4, 0u8)
+            for i in 0..(w * h) {
+                let b = bgra[i * 4 + 0]
+                let g = bgra[i * 4 + 1]
+                let r = bgra[i * 4 + 2]
+                let a = bgra[i * 4 + 3]
+                if a > 0u8 && a < 255u8 {
+                    let af = a.to_f32() / 255.0
+                    rgba[i * 4 + 0] = std.f32.min(255.0, r.to_f32() / af + 0.5).to_u8()
+                    rgba[i * 4 + 1] = std.f32.min(255.0, g.to_f32() / af + 0.5).to_u8()
+                    rgba[i * 4 + 2] = std.f32.min(255.0, b.to_f32() / af + 0.5).to_u8()
+                    rgba[i * 4 + 3] = a
+                } else {
+                    rgba[i * 4 + 0] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = b; rgba[i * 4 + 3] = a
+                }
+            }
+            let png = image.png_encode(image.Image { w: canvas_spec.width_px, h: canvas_spec.height_px, pixels: move rgba }) catch {
+                _ => fail bloodshot.err(.Io, "png_encode failed for ${out_paths[idx]}")
+            }
+            std.sys.Fs.write(out_paths[idx].clone(), png) catch {
+                _ => fail bloodshot.err(.Io, "failed writing ${out_paths[idx]}")
+            }
+            .Ok(())
+        } catch { e => .Err(e) }
+        if step is .Err(e) {
+            err_opt = .Some(e)
+            break
+        }
+    }
+    reader.close()
+    if err_opt is .Some(e) { fail e }
+}

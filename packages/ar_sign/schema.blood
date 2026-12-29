@@ -1,0 +1,41 @@
+/// OpenFX schema definition for `BF AR Sign` and combined catalogue helper for `packages/ofx_host`.
+/// Single source of truth driving OpenFX 1.4 registration and Resolve Fusion Effect `.setting` templates.
+namespace ar_sign
+
+pub fn ar_sign_plugin_def() -> design.OfxPluginDef {
+    design.OfxPluginDef {
+        id: "com.bloodshotfusion.BFARSign"
+        name: "BF AR Sign"
+        description: "Data-driven Bloodshot AR shop sign rig with live JSON hot-reload, editable 3D SDF typography, and .bsoc v2 foreground occlusion"
+        kind: "ar_sign"
+        group_name: "BFARSign"
+        template_name: "BF AR Sign"
+        asset_param: "SpecPath"
+        display_font_param: ""
+        pass_time: false
+        params: [
+            design.p_str("SpecPath", "spec_path", "Sign Spec JSON", "InputSpecPath", "", "Controls", 512),
+            design.p_str("BsocPath", "", "Occlusion Cache (.bsoc)", "InputBsocPath", "", "Controls", 512),
+            design.p_str("SignText", "text", "Text Override", "InputSignText", "", "Controls", 256),
+            design.p_dbl("CueFrame", "", "Reveal Frame (-1 = spec)", "InputCueFrame", -1.0, -1.0, 1000000.0, "Controls"),
+            design.p_dbl("CueDuration", "", "Reveal Duration (0 = spec)", "InputCueDuration", 0.0, 0.0, 300.0, "Controls"),
+            design.p_dbl("ClipStart", "", "Source Clip Start (-1 = spec)", "InputClipStart", -1.0, -1.0, 1000000.0, "Controls"),
+            design.p_dbl("SourceOffset", "", "Trim / Roll Offset", "InputSourceOffset", 0.0, -100000.0, 100000.0, "Controls"),
+            design.p_dbl("ProgressOverride", "", "Manual Progress (-1 = auto)", "InputProgressOverride", -1.0, -1.0, 1.0, "Controls"),
+            design.p_dbl("OcclusionStrength", "", "Occlusion Strength", "InputOcclusionStrength", 1.0, 0.0, 1.0, "Style"),
+            design.p_dbl("DepthScale", "depth_scale", "3D Depth Scale", "InputDepthScale", 1.0, 0.0, 3.0, "Style"),
+            design.p_dbl("EmissionScale", "emission_scale", "Emission Scale", "InputEmissionScale", 1.0, 0.0, 3.0, "Style"),
+            design.p_dbl("GlowScale", "glow_scale", "Board Spill Scale", "InputGlowScale", 1.0, 0.0, 3.0, "Style"),
+            design.p_dbl("ShadowScale", "shadow_scale", "Shadow Scale", "InputShadowScale", 1.0, 0.0, 3.0, "Style"),
+            design.p_dbl("RepairAlpha", "repair_alpha", "Repair Board Opacity", "InputRepairAlpha", 1.0, 0.0, 1.0, "Style"),
+            design.color_space_param(),
+        ]
+    }
+}
+
+/// Stock 6 Bloodshot Fusion plugins + `BF AR Sign` in one unified catalogue (zero duplicate ObjC classes).
+pub fn all_plugins_with_stock() -> Vec<design.OfxPluginDef> {
+    let out = design.stock_plugins()
+    out.push(ar_sign_plugin_def())
+    out
+}

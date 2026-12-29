@@ -41,7 +41,7 @@ priv fn cmd_templates(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails 
     let out_dir = arg_value(args, "--out", "build/templates")
     let schema_path = arg_value(args, "--schema", "")
     let plugins = if schema_path.is_empty() {
-        design.stock_plugins()
+        ar_sign.all_plugins_with_stock()
     } else {
         let raw = try { std.sys.Fs.read_text(schema_path)? } catch {
             _ => fail bloodshot.err(.Io, "cannot read schema JSON at $schema_path")
@@ -190,11 +190,38 @@ priv fn cmd_sync_tweet(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.
     for l in lines { say(l) }
 }
 
+priv fn cmd_ar_preview(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
+    let spec_path = arg_value(args, "--spec", "")
+    let out_path = arg_value(args, "--out", "")
+    let text_ov = arg_value(args, "--text", "")
+    let strip = arg_value(args, "--strip", "")
+    if spec_path.is_empty() || out_path.is_empty() {
+        fail bloodshot.err(.Cli, "usage: bf ar-preview --spec <sign.json> [--progress 1.0 | --strip 0.14,0.36,...] [--text \"...\"] --out <png_or_dir>")
+    }
+    let progresses: Vec<f32> = []
+    let out_paths: Vec<str> = []
+    if !strip.is_empty() {
+        try { std.sys.Fs.make_dir_all(out_path)? } catch { _ => fail bloodshot.err(.Io, "cannot create $out_path") }
+        let idx = 0u64
+        for tok in strip.split(",") {
+            let p = parse_f32_or(tok.trim(), 1.0)
+            progresses.push(p)
+            out_paths.push("$out_path/step_${idx}.png")
+            idx += 1
+        }
+    } else {
+        progresses.push(parse_f32_or(arg_value(args, "--progress", "1.0"), 1.0))
+        out_paths.push(out_path.clone())
+    }
+    ar_sign.render_sign_spec_pngs(spec_path, progresses, text_ov, out_paths)?
+    say("Rendered ${out_paths.len()} AR sign preview(s)")
+}
+
 pub fn run(args: Vec<str>) -> u8 needs {
-    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost
 } {
     if args.is_empty() {
-        say("usage: bf <templates|fetch|list|inspect|patch|sync-tweet> [flags]")
+        say("usage: bf <templates|fetch|list|inspect|patch|sync-tweet|ar-preview> [flags]")
         return 1u8
     }
     let sub = args[0]
@@ -211,6 +238,8 @@ pub fn run(args: Vec<str>) -> u8 needs {
             cmd_patch(args)?
         } else if sub == "sync-tweet" {
             cmd_sync_tweet(args)?
+        } else if sub == "ar-preview" {
+            cmd_ar_preview(args)?
         } else {
             fail bloodshot.err(.Cli, "unknown subcommand: $sub")
         }

@@ -1,0 +1,462 @@
+/// Idiomatic Bloodshot 0.0.26 composable AR Sign rig (`Scene<ArSignRig>` + `FieldSpec` + `Stage.image`).
+/// Zero hardcoded shop presets: every colour, bevel, rim, spill, crown, lean, layer, and reveal cue
+/// comes directly from a runtime `SignSpec` JSON with live Inspector overrides.
+namespace ar_sign
+
+/// Allocated inside v0.4's downstream show font-slot registry (`32..=63`).
+pub const SIGN_FONT_SLOT: u8 = 36u8
+
+pub struct ArSignOverrides {
+    pub text: str = ""
+    pub progress: f32 = 1.0
+    pub depth_scale: f32 = 1.0
+    pub emission_scale: f32 = 1.0
+    pub glow_scale: f32 = 1.0
+    pub shadow_scale: f32 = 1.0
+    pub repair_alpha: f32 = 1.0
+}
+
+pub fn parse_ar_sign_overrides(mut p: bloodshot.FilmParams) -> ArSignOverrides fails { bloodshot.Error } {
+    let text = p.text(bloodshot.TextParam { name: "text", initial: "", max_bytes: 256 })?
+    let progress = p.float(bloodshot.FloatParam { name: "progress", domain: .Edit, initial: 1.0, min: 0.0, max: 1.0 })?
+    let depth_scale = p.float(bloodshot.FloatParam { name: "depth_scale", domain: .Look, initial: 1.0, min: 0.0, max: 3.0 })?
+    let emission_scale = p.float(bloodshot.FloatParam { name: "emission_scale", domain: .Look, initial: 1.0, min: 0.0, max: 3.0 })?
+    let glow_scale = p.float(bloodshot.FloatParam { name: "glow_scale", domain: .Look, initial: 1.0, min: 0.0, max: 3.0 })?
+    let shadow_scale = p.float(bloodshot.FloatParam { name: "shadow_scale", domain: .Look, initial: 1.0, min: 0.0, max: 3.0 })?
+    let repair_alpha = p.float(bloodshot.FloatParam { name: "repair_alpha", domain: .Look, initial: 1.0, min: 0.0, max: 1.0 })?
+    ArSignOverrides {
+        text
+        progress: progress.to_f32()
+        depth_scale: depth_scale.to_f32()
+        emission_scale: emission_scale.to_f32()
+        glow_scale: glow_scale.to_f32()
+        shadow_scale: shadow_scale.to_f32()
+        repair_alpha: repair_alpha.to_f32()
+    }
+}
+
+/// Idiomatic Bloodshot `FieldSpec` bake kernels (`field_seed` + `field_derive`).
+priv const AR_SIGN_BAKE_MSL: str = "
+kernel void field_seed(
+    texture2d<half, access::write> model [[texture(0)]],
+    device const float *sdf              [[buffer(3)]],
+    uint2 p                              [[thread_position_in_grid]])
+{
+    uint w = model.get_width();
+    uint h = model.get_height();
+    if (p.x >= w || p.y >= h) return;
+    float d = sdf[p.y * w + p.x];
+    float cov = clamp(0.5f - d, 0.0f, 1.0f);
+    model.write(half4(half(d), half(cov), 0.0h, 1.0h), p);
+}
+
+kernel void field_derive(
+    texture2d<half, access::read> model   [[texture(0)]],
+    texture2d<half, access::write> deriv  [[texture(2)]],
+    uint2 p                               [[thread_position_in_grid]])
+{
+    uint w = model.get_width();
+    uint h = model.get_height();
+    if (p.x >= w || p.y >= h) return;
+    uint xm = (p.x > 0u) ? (p.x - 1u) : 0u;
+    uint xp = (p.x + 1u < w) ? (p.x + 1u) : (w - 1u);
+    uint ym = (p.y > 0u) ? (p.y - 1u) : 0u;
+    uint yp = (p.y + 1u < h) ? (p.y + 1u) : (h - 1u);
+    float dx = float(model.read(uint2(xp, p.y)).x - model.read(uint2(xm, p.y)).x) * 0.5f;
+    float dy = float(model.read(uint2(p.x, yp)).x - model.read(uint2(p.x, ym)).x) * 0.5f;
+    float len = sqrt(dx * dx + dy * dy + 1e-6f);
+    float d0 = float(model.read(p).x);
+    deriv.write(half4(half(dx / len), half(dy / len), half(d0), 1.0h), p);
+}
+"
+
+/// Fully data-driven Bloodshot `FieldSpec` shader (zero hardcoded shop branches!).
+/// Composites in exact physical depth order:
+///   1. Repair board (`vi[64..]`, linear premultiplied)
+///   2. `Stage.image` layers already drawn in `img[idx]` (cutouts, lower plaques, delayed ornaments)
+///   3. 3D hero text (cast shadow, albedo-multiplied local board spill, bisected extruded flank,
+///      ink-width quadratic crown, beveled/rimmed/self-lit letter face, and animated enter transform).
+priv const AR_SIGN_VIEW_MSL: str = "
+inline float4 unpack_rgba8_srgb(float bits_f) {
+    uint v = as_type<uint>(bits_f);
+    return float4(
+        float(v & 255u) / 255.0f,
+        float((v >> 8u) & 255u) / 255.0f,
+        float((v >> 16u) & 255u) / 255.0f,
+        float((v >> 24u) & 255u) / 255.0f);
+}
+
+inline float4 sample_repair_lin(device const float *vi, uint rw, uint rh, float2 uv) {
+    float2 q = clamp(uv, float2(0.0f), float2(1.0f)) * float2(float(rw - 1u), float(rh - 1u));
+    uint x0 = uint(floor(q.x)), y0 = uint(floor(q.y));
+    uint x1 = min(x0 + 1u, rw - 1u), y1 = min(y0 + 1u, rh - 1u);
+    float2 f = q - float2(float(x0), float(y0));
+    float4 c00 = unpack_rgba8_srgb(vi[64u + y0 * rw + x0]);
+    float4 c10 = unpack_rgba8_srgb(vi[64u + y0 * rw + x1]);
+    float4 c01 = unpack_rgba8_srgb(vi[64u + y1 * rw + x0]);
+    float4 c11 = unpack_rgba8_srgb(vi[64u + y1 * rw + x1]);
+    float4 c = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    float3 lin = bm_to_lin(c.rgb);
+    return float4(lin * c.a, c.a);
+}
+
+inline float sstep_range(float t0, float t1, float x) {
+    if (t1 <= t0) return (x >= t0) ? 1.0f : 0.0f;
+    float u = clamp((x - t0) / (t1 - t0), 0.0f, 1.0f);
+    return u * u * (3.0f - 2.0f * u);
+}
+
+// Quadratic arch crown applied strictly across ink width [box_l .. box_r] (never canvas width).
+inline float2 apply_crown(float2 ref_p, float box_l, float box_r, float crown_px) {
+    if (fabs(crown_px) < 1e-4f) return ref_p;
+    float u = clamp((ref_p.x - box_l) / max(box_r - box_l, 1.0f), 0.0f, 1.0f);
+    float c = 2.0f * u - 1.0f;
+    float dy = -crown_px * (c * c - 0.35f);
+    return float2(ref_p.x, ref_p.y + dy);
+}
+
+inline float sample_sdf(texture2d<half> model, float2 ref_p, float ref_w, float ref_h, float box_l, float box_r, float crown_px) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 q = apply_crown(ref_p, box_l, box_r, crown_px);
+    float2 uv = (q + 0.5f) / float2(ref_w, ref_h);
+    if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) return 64.0f;
+    return float(model.sample(s, uv).x);
+}
+
+inline float2 sample_grad(texture2d<half> deriv, float2 ref_p, float ref_w, float ref_h, float box_l, float box_r, float crown_px) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 q = apply_crown(ref_p, box_l, box_r, crown_px);
+    float2 uv = (q + 0.5f) / float2(ref_w, ref_h);
+    float2 g = float2(deriv.sample(s, uv).xy);
+    return g / sqrt(dot(g, g) + 1e-6f);
+}
+
+kernel void ar_sign_view(
+    device uchar4 *img                [[buffer(0)]],
+    constant BmCustomUni &u           [[buffer(1)]],
+    device const float *vi            [[buffer(7)]],
+    texture2d<half> model             [[texture(0)]],
+    texture2d<half> deriv             [[texture(2)]],
+    uint2 tid                         [[thread_position_in_grid]])
+{
+    if (tid.x >= u.rw || tid.y >= u.rh) return;
+    uint gx = u.x0 + tid.x;
+    uint gy = u.y0 + tid.y;
+    if (gx >= u.w || gy >= u.h) return;
+
+    // 64-float declarative material & choreography header
+    float ref_w = vi[0], ref_h = vi[1];
+    uint  rep_w = uint(vi[2]), rep_h = uint(vi[3]);
+    float box_l = vi[4], box_t = vi[5], box_r = vi[6], box_b = vi[7];
+    float3 face_top_srgb = float3(vi[8], vi[9], vi[10]);
+    float3 face_bot_srgb = float3(vi[11], vi[12], vi[13]);
+    float3 bev_hi_srgb   = float3(vi[14], vi[15], vi[16]);
+    float3 bev_lo_srgb   = float3(vi[17], vi[18], vi[19]);
+    float  bev_hi_mix    = vi[20];
+    float  bev_lo_mix    = vi[21];
+    float3 side_hi_srgb  = float3(vi[22], vi[23], vi[24]);
+    float3 side_lo_srgb  = float3(vi[25], vi[26], vi[27]);
+    float3 rim_srgb      = float3(vi[28], vi[29], vi[30]);
+    float  rim_mix       = vi[31];
+    float3 glow_srgb     = float3(vi[32], vi[33], vi[34]);
+    float  glow_alb_base = vi[35];
+    float  glow_alb_gain = vi[36];
+    float  key_x         = vi[37], key_y = vi[38];
+    float  lift_px       = vi[39];
+    float  glow_rad      = vi[40];
+    float  shadow_soft   = vi[41];
+    float  lamp_mod      = vi[42];
+    float  lamp_freq     = vi[43];
+    float  emission_gain = vi[44];
+    float  sdf_to_ref    = (vi[45] > 0.01f) ? vi[45] : 1.0f;
+    float  rep_t0        = vi[46], rep_t1 = vi[47];
+    float  txt_f0        = vi[48], txt_f1 = vi[49];
+    float  txt_m0        = vi[50], txt_m1 = vi[51];
+    float2 txt_start_off = float2(vi[52], vi[53]);
+    float  txt_start_sc  = max(0.15f, vi[54]);
+    float  txt_rise_ray  = vi[55];
+    float2 reveal_dir    = float2(vi[56], vi[57]);
+    float  reveal_soft   = max(0.04f, vi[58]);
+
+    // Per-frame live uniforms
+    float progress     = clamp(u.params[0], 0.0f, 1.0f);
+    float depth_px     = u.params[1];
+    float bevel_px     = u.params[2];
+    float rim_px       = u.params[3];
+    float emission     = u.params[4];
+    float glow_str     = u.params[5];
+    float shadow_op    = u.params[6];
+    float repair_alpha = u.params[7];
+    float crown_px     = u.params[8];
+
+    float2 uv = (float2(gx, gy) + 0.5f) / float2(float(u.w), float(u.h));
+    float2 ref_p = uv * float2(ref_w, ref_h);
+
+    // Optional spatial directional reveal wipe (uniform fade when reveal_dir == [0, 0])
+    float local_prog = progress;
+    float rlen = length(reveal_dir);
+    if (rlen > 0.01f) {
+        float2 rdir = reveal_dir / rlen;
+        float2 box_uv = clamp((ref_p - float2(box_l, box_t)) / max(float2(box_r - box_l, box_b - box_t), float2(1.0f)), float2(0.0f), float2(1.0f));
+        float2 signed_uv = float2(rdir.x >= 0.0f ? box_uv.x : (1.0f - box_uv.x),
+                                  rdir.y >= 0.0f ? box_uv.y : (1.0f - box_uv.y));
+        float axis = dot(signed_uv, fabs(rdir)) / max(fabs(rdir.x) + fabs(rdir.y), 1e-4f);
+        float front = progress * (1.0f + reveal_soft) - axis;
+        local_prog = clamp(front / reveal_soft, 0.0f, 1.0f);
+    }
+
+    // 1. Base repair board (linear premultiplied)
+    float rep_prog = sstep_range(rep_t0, rep_t1, local_prog);
+    float4 rep = sample_repair_lin(vi, rep_w, rep_h, uv);
+    float rep_wgt = clamp(repair_alpha * rep_prog, 0.0f, 1.0f);
+    float3 comp_rgb = rep.rgb * rep_wgt;
+    float  comp_a   = rep.a * rep_wgt;
+
+    // 2. Composite Stage.image layers (original sign cutout, bilingual plaque, delayed ornament)
+    //    OVER the repair board in linear premultiplied space so they sit cleanly on the fascia!
+    uint idx = gy * u.stride + gx;
+    uchar4 ex = img[idx];
+    float ex_a = float(ex.w) / 255.0f;
+    if (rlen > 0.01f) ex_a *= sstep_range(0.0f, 0.40f, local_prog);
+    if (ex_a > 1e-4f) {
+        float ex_scale = (float(ex.w) > 0.5f) ? (ex_a / (float(ex.w) / 255.0f)) : 0.0f;
+        float3 ex_lin_premul = bm_to_lin(float3(float(ex.z), float(ex.y), float(ex.x)) / 255.0f) * ex_scale;
+        comp_rgb = ex_lin_premul + comp_rgb * (1.0f - ex_a);
+        comp_a   = ex_a + comp_a * (1.0f - ex_a);
+    }
+
+    // 3. Hero text choreography (independent fade-in & cubic ease-out rise/enlarge transform)
+    float letter_a = sstep_range(txt_f0, txt_f1, local_prog);
+    if (letter_a > 1e-4f) {
+        float m_raw = (txt_m1 > txt_m0) ? clamp((local_prog - txt_m0) / (txt_m1 - txt_m0), 0.0f, 1.0f) : 1.0f;
+        float m_ease = 1.0f - pow(1.0f - m_raw, 3.0f);
+        float cur_scale = mix(txt_start_sc, 1.0f, m_ease);
+        float2 cur_off = txt_start_off * (1.0f - m_ease);
+        float2 box_c = float2(0.5f * (box_l + box_r), 0.5f * (box_t + box_b));
+
+        float2 ray_dir = normalize(float2(key_x, -key_y));
+        float2 light_dir = normalize(float2(-key_x, key_y));
+
+        // Map screen ref_p into hero SDF local coordinates (preserving crisp scale-invariant bevels)
+        float2 sample_p = box_c + (ref_p - (box_c + cur_off)) / cur_scale + ray_dir * ((1.0f - m_ease) * txt_rise_ray);
+        float eff_depth = depth_px * mix(0.35f, 1.0f, m_ease) * cur_scale;
+        float eff_lift  = lift_px * m_ease * cur_scale;
+
+        float d_face = sample_sdf(model, sample_p, ref_w, ref_h, box_l, box_r, crown_px) * sdf_to_ref * cur_scale;
+        float aa = max(0.45f, (ref_w / float(u.w)) * 0.85f);
+        float face_cov = smoothstep(aa, -aa, d_face);
+
+        // 3a. Cast shadow on board + layers
+        float2 shad_p = sample_p - (ray_dir * (eff_depth + eff_lift * 1.35f)) / cur_scale;
+        float d_shad = sample_sdf(model, shad_p, ref_w, ref_h, box_l, box_r, crown_px) * sdf_to_ref * cur_scale;
+        float shad_blur = max(2.0f, shadow_soft * 12.0f);
+        float shad_mask = smoothstep(shad_blur, -shad_blur * 0.35f, d_shad) * (1.0f - face_cov);
+        float shad_dark = clamp(shad_mask * shadow_op * letter_a, 0.0f, 0.85f);
+        comp_rgb = comp_rgb * (1.0f - shad_dark);
+        comp_a   = comp_a + (1.0f - comp_a) * shad_dark;
+
+        // 3b. Local albedo-multiplied board spill / halo
+        if (glow_str > 1e-4f && glow_rad > 0.5f && d_face > -1.0f) {
+            float g_dist = max(0.0f, d_face);
+            float halo = exp(-g_dist / max(glow_rad * 0.48f, 1.0f)) * smoothstep(glow_rad * 2.2f, 0.0f, g_dist);
+            halo *= glow_str * letter_a * (1.0f - face_cov);
+            float3 board_alb = (comp_a > 0.05f) ? (comp_rgb / max(comp_a, 0.05f)) : float3(0.25f);
+            float board_luma = dot(board_alb, float3(0.2126f, 0.7152f, 0.0722f));
+            float alb_scale = glow_alb_base + glow_alb_gain * board_luma;
+            float3 spill = bm_to_lin(glow_srgb) * (halo * alb_scale * (0.45f + 0.55f * comp_a));
+            comp_rgb += spill;
+            comp_a = max(comp_a, clamp(halo * 0.45f, 0.0f, 1.0f));
+        }
+
+        // 3c. Ray-marched + bisected 3D extruded side wall
+        float side_cov = 0.0f;
+        float side_t = 0.0f;
+        if (eff_depth > 0.25f && face_cov < 0.995f) {
+            const int STEPS = 18;
+            float hit_t = -1.0f;
+            float prev_t = 0.0f;
+            for (int i = 1; i <= STEPS; i++) {
+                float t = (float(i) / float(STEPS)) * eff_depth;
+                float d = sample_sdf(model, sample_p - (ray_dir * t) / cur_scale, ref_w, ref_h, box_l, box_r, crown_px) * sdf_to_ref * cur_scale;
+                if (d <= 0.0f) {
+                    float lo = prev_t, hi = t;
+                    for (int b = 0; b < 4; b++) {
+                        float mid = 0.5f * (lo + hi);
+                        float dm = sample_sdf(model, sample_p - (ray_dir * mid) / cur_scale, ref_w, ref_h, box_l, box_r, crown_px) * sdf_to_ref * cur_scale;
+                        if (dm <= 0.0f) hi = mid; else lo = mid;
+                    }
+                    hit_t = hi;
+                    break;
+                }
+                prev_t = t;
+            }
+            if (hit_t >= 0.0f) {
+                side_t = hit_t / max(eff_depth, 1e-4f);
+                float d_edge = sample_sdf(model, sample_p - (ray_dir * hit_t) / cur_scale, ref_w, ref_h, box_l, box_r, crown_px) * sdf_to_ref * cur_scale;
+                side_cov = smoothstep(aa * 1.15f, -aa * 0.85f, d_edge);
+            }
+        }
+
+        if (side_cov > 1e-4f) {
+            float2 wall_p = sample_p - (ray_dir * (side_t * eff_depth)) / cur_scale;
+            float2 wn = sample_grad(deriv, wall_p, ref_w, ref_h, box_l, box_r, crown_px);
+            float ndl = dot(wn, light_dir);
+            float dir_shade = mix(0.68f, 1.24f, clamp(ndl * 0.5f + 0.5f, 0.0f, 1.0f));
+            float seam = mix(0.80f, 1.0f, smoothstep(0.0f, 0.16f, side_t));
+            float3 wall_col = mix(bm_to_lin(side_hi_srgb), bm_to_lin(side_lo_srgb), side_t) * (dir_shade * seam);
+            float wa = side_cov * letter_a;
+            comp_rgb = wall_col * wa + comp_rgb * (1.0f - wa);
+            comp_a   = wa + comp_a * (1.0f - wa);
+        }
+
+        // 3d. Shaded 3D letter face (vertical gradient + lamp pools + nearest-edge bevel + mitred rim + backlight)
+        if (face_cov > 1e-4f) {
+            float2 n2 = sample_grad(deriv, sample_p, ref_w, ref_h, box_l, box_r, crown_px);
+            float ndl = dot(n2, light_dir);
+            float v_ink = clamp((sample_p.y - box_t) / max(box_b - box_t, 1.0f), 0.0f, 1.0f);
+            float3 face_base_srgb = mix(face_top_srgb, face_bot_srgb, v_ink);
+            if (lamp_mod > 0.01f) {
+                float u_x = clamp(ref_p.x / max(ref_w, 1.0f), 0.0f, 1.0f);
+                float pool = 0.5f * cos(u_x * lamp_freq * 6.2831853f - 1.1f) * exp(-v_ink * 1.4f);
+                face_base_srgb.b = clamp(face_base_srgb.b + pool * (9.0f / 255.0f) * lamp_mod, 0.0f, 1.0f);
+            }
+
+            float3 shaded = bm_to_lin(face_base_srgb);
+            float inside_px = max(0.0f, -d_face);
+            float bev_w = smoothstep(max(bevel_px * cur_scale, 0.5f) * 1.6f, 0.0f, inside_px);
+            float upper_lip = smoothstep(-0.05f, 0.85f, ndl) * bev_w;
+            float lower_lip = smoothstep(0.05f, -0.85f, ndl) * bev_w;
+            shaded = mix(shaded, bm_to_lin(bev_hi_srgb), upper_lip * bev_hi_mix);
+            shaded = mix(shaded, bm_to_lin(bev_lo_srgb), lower_lip * bev_lo_mix);
+
+            float rim_w = rim_px * cur_scale;
+            float rim_band = smoothstep(rim_w + aa, max(0.0f, rim_w - aa * 0.7f), inside_px);
+            float3 rim_shaded = bm_to_lin(rim_srgb) * mix(0.75f, 1.18f, clamp(ndl * 0.5f + 0.5f, 0.0f, 1.0f));
+            shaded = mix(shaded, rim_shaded, rim_band * rim_mix);
+
+            if (emission > 0.01f) {
+                float inner_glow = smoothstep(0.0f, max(bevel_px * cur_scale * 2.2f, 4.0f), inside_px);
+                shaded *= (1.0f + emission * emission_gain * inner_glow);
+            }
+
+            float fa = face_cov * letter_a;
+            comp_rgb = shaded * fa + comp_rgb * (1.0f - fa);
+            comp_a   = fa + comp_a * (1.0f - fa);
+        }
+    }
+
+    // Write premultiplied sRGB BGRA8 into Bloodshot's display ink layer (bypasses AgX highlight crushing!)
+    float out_a = clamp(comp_a, 0.0f, 1.0f);
+    float3 out_srgb = (out_a > 1e-5f) ? bm_to_srgb(comp_rgb / out_a) : float3(0.0f);
+    float3 out_premul = clamp(out_srgb * out_a, 0.0f, 1.0f);
+
+    img[idx] = uchar4(
+        uchar(out_premul.z * 255.0f + 0.5f),
+        uchar(out_premul.y * 255.0f + 0.5f),
+        uchar(out_premul.x * 255.0f + 0.5f),
+        uchar(out_a * 255.0f + 0.5f));
+}
+"
+
+/// Ready-to-draw Bloodshot AR Sign rig driven completely by `SignSpec` + live Inspector overrides.
+pub struct ArSignRig {
+    pub spec: SignSpec
+    pub ov: ArSignOverrides
+    pub field: bloodshot.gpu.FieldId
+    pub canvas_w: f32
+    pub canvas_h: f32
+    /// 1-based `ImageSpec` slots matching `spec.layers` in order (`0` if a layer path is empty).
+    pub layer_slots: Vec<u32>
+}
+
+impl bloodshot.Painter for ArSignRig {
+    fn draw(rig: ArSignRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let s = rig.spec
+        let ov = rig.ov
+        let m = s.material
+        let rect = ui.Rect.new(0.0, 0.0, rig.canvas_w, rig.canvas_h)
+        let uniforms = bloodshot.gpu.CustomParams.zero()
+            .vec4(0, ov.progress, m.depth * ov.depth_scale, m.bevel, m.rim)
+            .vec4(4, m.emission * ov.emission_scale, m.glow_str * ov.glow_scale, m.shadow_op * ov.shadow_scale, s.repair_alpha * ov.repair_alpha)
+            .vec4(8, s.crown_px, 0.0, 0.0, 0.0)
+        stage.shader(rect, rig.field.stamp(uniforms), (sample.t_ns.to_f64() * 1.0e-9).to_f32(), 1.0)
+
+        // Draw every declarative `Stage.image` layer in spec order (cutouts, plaques, delayed ornaments).
+        // Bloodshot renders `Stage.image` into the overlay buffer BEFORE `ar_sign_view` runs, so `ar_sign_view`
+        // composites them cleanly BETWEEN the repair board and the 3D hero letters!
+        for i in 0..s.layers.len() {
+            if i >= rig.layer_slots.len() { break }
+            let slot = rig.layer_slots[i]
+            if slot == 0u32 { continue }
+            let (op, lrect) = eval_layer(s.layers[i].clone(), ov.progress, s.ref_w, s.ref_h, rig.canvas_w, rig.canvas_h)
+            if op > 0.004 && lrect.w > 1.0 && lrect.h > 1.0 {
+                stage.image(slot, lrect, op)
+            }
+        }
+        let root = v.style(ui.Style { bg: .None })
+        v.stack("ar_sign_root", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { _ => }
+    }
+}
+
+/// Pack all declarative `SignMaterial` & choreography parameters into the 64-float shader header.
+pub fn build_material_header(s: SignSpec, rep_w: u32, rep_h: u32, sdf_w: u32) -> [f32; 64] {
+    let m = s.material
+    let b = vec4_or(s.box_rect, [52.0, 89.0, 963.0, 285.0])
+    let ft = vec3_or(m.face_top, [1.0, 0.96, 0.66])
+    let fb = vec3_or(m.face_bot, ft)
+    let bh = vec3_or(m.bevel_hi, [1.0, 1.0, 1.0])
+    let bl = vec3_or(m.bevel_lo, [0.75, 0.72, 0.68])
+    let sh = vec3_or(m.side_hi, [0.584, 0.392, 0.063])
+    let sl = vec3_or(m.side_lo, [sh[0] * 0.52, sh[1] * 0.52, sh[2] * 0.52])
+    let rm = vec3_or(m.rim_rgb, [0.965, 0.740, 0.205])
+    let gl = vec3_or(m.glow_rgb, ft)
+    let rf = vec2_or(s.repair_fade_in, [0.0, 0.45])
+    let tf = vec2_or(s.text_fade_in, [0.18, 0.72])
+    let tm = vec2_or(s.text_move_span, [0.18, 1.0])
+    let to = vec2_or(s.text_start_offset, [0.0, 0.0])
+    let rd = vec2_or(s.reveal_dir, [0.0, 0.0])
+
+    let h = [0.0f32; 64]
+    h[0] = s.ref_w; h[1] = s.ref_h
+    h[2] = rep_w.to_f32(); h[3] = rep_h.to_f32()
+    h[4] = b[0]; h[5] = b[1]; h[6] = b[2]; h[7] = b[3]
+    h[8] = ft[0]; h[9] = ft[1]; h[10] = ft[2]
+    h[11] = fb[0]; h[12] = fb[1]; h[13] = fb[2]
+    h[14] = bh[0]; h[15] = bh[1]; h[16] = bh[2]
+    h[17] = bl[0]; h[18] = bl[1]; h[19] = bl[2]
+    h[20] = m.bevel_hi_mix; h[21] = m.bevel_lo_mix
+    h[22] = sh[0]; h[23] = sh[1]; h[24] = sh[2]
+    h[25] = sl[0]; h[26] = sl[1]; h[27] = sl[2]
+    h[28] = rm[0]; h[29] = rm[1]; h[30] = rm[2]; h[31] = m.rim_mix
+    h[32] = gl[0]; h[33] = gl[1]; h[34] = gl[2]
+    h[35] = m.glow_albedo_base; h[36] = m.glow_albedo_gain
+    h[37] = m.key_x; h[38] = m.key_y
+    h[39] = m.lift; h[40] = m.glow_rad; h[41] = m.shadow_soft
+    h[42] = m.lamp_mod; h[43] = m.lamp_freq; h[44] = m.emission_gain
+    h[45] = s.ref_w / std.f32.max(1.0, sdf_w.to_f32())
+    h[46] = rf[0]; h[47] = rf[1]
+    h[48] = tf[0]; h[49] = tf[1]
+    h[50] = tm[0]; h[51] = tm[1]
+    h[52] = to[0]; h[53] = to[1]; h[54] = s.text_start_scale; h[55] = s.text_rise_along_ray
+    h[56] = rd[0]; h[57] = rd[1]; h[58] = s.reveal_soft
+    h
+}
+
+pub fn build_sign_field_table(
+    sdf_w: u32,
+    sdf_h: u32,
+    move sdf_data: Vec<f32>,
+    move view_input: Vec<f32>,
+) -> (bloodshot.gpu.FieldTable, bloodshot.gpu.FieldId) fails { bloodshot.Error } {
+    let fields = bloodshot.gpu.FieldTable {}
+    let fid = fields.add(bloodshot.gpu.FieldSpec {
+        width: sdf_w
+        height: sdf_h
+        input: move sdf_data
+        view_input: move view_input
+        bake: AR_SIGN_BAKE_MSL
+        view: AR_SIGN_VIEW_MSL
+        entry: "ar_sign_view"
+    })?
+    (move fields, fid)
+}
