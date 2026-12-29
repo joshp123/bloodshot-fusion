@@ -19,7 +19,7 @@ lines, still covering exactly the words you picked.
   </picture>
 </a>
 
-[Watch the layout change in 1080p](docs/media/examples/split.mp4) · [Try it in Resolve](#make-room-for-a-chart)
+[Watch the layout change · MP4](docs/media/examples/split.mp4) · [Blood source](examples/gallery/split.blood) · [Try it in Resolve](#make-room-for-a-chart)
 
 ## Generators
 
@@ -81,27 +81,49 @@ set **Fonts Folder** to the full path of the [assets](assets/) directory.
 
 ## Examples
 
-These seven clips come directly from the plug-in’s [Bloodshot renderer](packages/design/).
-The strip below each graphic shows an animated control. Select any preview
-for the six-second MP4 at 1080p and 50 fps.
+Each six-second clip has its own MP4 and a Blood file that defines the shot.
+The [shared renderer](examples/gallery/main.blood) draws the control strip. You can [render any example locally](#render-an-example-locally).
+In the excerpts below, `f` is the frame number at 50 fps. `phase` runs from
+zero to one over a range of frames and `slide` eases the same motion.
+
+| Example | Video | Blood |
+|---|---|---|
+| Quote and chart | [Play](docs/media/examples/split.mp4) | [split.blood](examples/gallery/split.blood) |
+| Photo zoom | [Play](docs/media/examples/picture.mp4) | [picture.blood](examples/gallery/picture.blood) |
+| Screenshot spotlight | [Play](docs/media/examples/spotlight.mp4) | [spotlight.blood](examples/gallery/spotlight.blood) |
+| Bars and columns | [Play](docs/media/examples/chart.mp4) | [chart.blood](examples/gallery/chart.blood) |
+| Scrolling passage | [Play](docs/media/examples/passage.mp4) | [passage.blood](examples/gallery/passage.blood) |
+| Three overlays | [Play](docs/media/examples/overlays.mp4) | [overlays.blood](examples/gallery/overlays.blood) |
+| NASA post | [Play](docs/media/examples/tweet.mp4) | [tweet.blood](examples/gallery/tweet.blood) |
 
 ### Make room for a chart
 
-To recreate the [opening clip](docs/media/examples/split.mp4), put
-`The market accounts for 31 of the 85 shots.` in **BF Passage**. Set
-**Text Size** to `49` and **Highlight Phrase** to `31 of the 85 shots`.
-Keyframe **Box Width** from `1150` to `532` and **Position X** from `0` to
-`-309` to hold the left edge still.
+The [opening clip](docs/media/examples/split.mp4) holds the left edge of
+**BF Passage** still by moving its centre half the change in width. **BF Chart**
+has its own reveal, so you can retime the entrance without touching the quote.
 
-On a second track, add [the chart below](#show-the-same-data-two-ways)
-at **Position X** `283`, **Box Width** `584` and **Max Height** `370`.
-You can now retime the chart's entrance without touching the quote.
+```blood
+let narrow = slide(f, 30.0, 88.0) - slide(f, 224.0, 286.0)
+let width = 1150.0 - 618.0 * narrow
+let quote = design.PassageCard {
+    quote_text: "The market accounts for 31 of the 85 shots."
+    source_title: "Edit log", highlight_phrase: "31 of the 85 shots"
+    box_width: width, text_size: 49.0
+    pos_x: (width - 1150.0) / 2.0, pos_y: -53.0
+}
+let bars = design.ChartCard {
+    title: "Shots by scene", data_spec: SHOTS
+    box_width: 584.0, max_height: 370.0, pos_x: 283.0, pos_y: -53.0
+    reveal: phase(f, 95.0, 148.0), focus: phase(f, 145.0, 172.0)
+}
+```
 
 ### Zoom in on a detail
 
-Both copies of [Earthrise](assets/earthrise.jpg) use the same target. Only
-the right copy zooms in. The ring grows and moves with Earth because the
-target is measured as a fraction of the original photograph.
+Both copies of [Earthrise](assets/earthrise.jpg) use the same target.
+In **BF Picture**, enable **Show Highlight** and choose **Ring / Pill**. Keyframe **Zoom**
+on the right copy. The ring follows Earth because the target coordinates are
+fractions of the original photograph.
 
 <a href="docs/media/examples/picture.mp4">
   <picture>
@@ -110,24 +132,24 @@ target is measured as a fraction of the original photograph.
   </picture>
 </a>
 
-[Watch the zoom](docs/media/examples/picture.mp4) · [Photograph by NASA / Bill Anders](https://science.nasa.gov/resource/apollo-8s-iconic-earthrise/)
+[Watch the zoom · MP4](docs/media/examples/picture.mp4) · [Blood source](examples/gallery/picture.blood) · [NASA / Bill Anders](https://science.nasa.gov/resource/apollo-8s-iconic-earthrise/)
 
-Set **Image Path** in BF Picture, turn on **Show Highlight** and choose
-**Ring / Pill** with the **Electric Lime** accent. Keyframe **Zoom** from
-`1` to `2` with these settings.
-
-| Inspector controls | Values |
-|---|---|
-| Target X, Target Y | `0.567`, `0.516` |
-| Target Width, Target Height | `0.21`, `0.21` |
-| Pan X, Pan Y | `0.567`, `0.59` |
+```blood
+let push = slide(f, 25.0, 142.0) - slide(f, 202.0, 286.0)
+let left = design.PictureCard {
+    box_width: 540.0, max_height: 540.0, pos_x: -285.0, pos_y: -53.0
+    theme: 2, corners: 19.0, pan_x: 0.567, pan_y: 0.59
+    highlight_on: true, highlight_style: 1, accent: 1
+    target_x: 0.567, target_y: 0.516, target_w: 0.21, target_h: 0.21
+}
+let right = design.PictureCard { pos_x: 285.0, zoom: 1.0 + push, ..left.clone() }
+```
 
 ### Pick out one number in a screenshot
 
 You can draw attention to one reading even if all you have is a screenshot.
-Open the [forecast image](docs/media/forecast.png) in **BF Picture**, enable
-**Show Highlight** and choose **Dim Spotlight**. The box follows the 16:00
-bar from its time label to the 86% at the top.
+Open the [forecast](docs/media/forecast.png) in **BF Picture** and choose
+**Dim Spotlight**. The box keeps the 16:00 bar, its time and its value together.
 
 <a href="docs/media/examples/spotlight.mp4">
   <picture>
@@ -136,12 +158,27 @@ bar from its time label to the 86% at the top.
   </picture>
 </a>
 
-[Watch the spotlight](docs/media/examples/spotlight.mp4) · [Picture controls](packages/design/picture.blood)
+[Watch the spotlight · MP4](docs/media/examples/spotlight.mp4) · [Blood source](examples/gallery/spotlight.blood)
+
+```blood
+let push = slide(f, 49.0, 144.0) - slide(f, 211.0, 283.0)
+let image = design.PictureCard {
+    box_width: 968.0, max_height: 552.0, pos_y: -53.0, corners: 20.0, theme: 2
+    zoom: 1.0 + 0.41 * push, pan_x: 0.6008, pan_y: 0.594
+    highlight_on: true, highlight_style: 2, accent: 0
+    target_x: 0.6008, target_y: 0.594, target_w: 0.094, target_h: 0.54
+    highlight_progress: phase(f, 12.0, 45.0) - phase(f, 260.0, 297.0)
+}
+```
 
 ### Show the same data two ways
 
-With the numbers available, use **BF Chart**. Switch **Orientation** to compare
-horizontal bars and vertical columns. The same data and timing drive both.
+Switch **Orientation** in **BF Chart** to compare bars and columns.
+Both use the same timing and the same **Data** field, called `SHOTS` in the examples.
+
+```text
+Harbour:12;Market:31:focus;Rooftop:18;Station:24
+```
 
 <a href="docs/media/examples/chart.mp4">
   <picture>
@@ -150,38 +187,28 @@ horizontal bars and vertical columns. The same data and timing drive both.
   </picture>
 </a>
 
-[Watch both layouts](docs/media/examples/chart.mp4) · [Chart source](packages/design/chart.blood)
-
-Set **Title** to `Shots by scene`, **Box Width** to `840` and **Max Height**
-to `514`. Paste this line into **Data**.
-
-```text
-Harbour:12;Market:31:focus;Rooftop:18;Station:24
-```
-
-Keyframe **Reveal** from `0` to `1` to grow the bars. Raise **Focus** to `1`
-to dim the rows without a `focus` flag. To add a label beside the value,
-change `Market:31:focus` to [`Market:31:focus:Most`](docs/media/chart.png).
-
-In Blood, the same settings live in a [`ChartCard`](packages/design/chart.blood).
+[Watch both layouts · MP4](docs/media/examples/chart.mp4) · [Blood source](examples/gallery/chart.blood)
 
 ```blood
-let chart = design.ChartCard {
-    title: "Shots by scene"
-    data_spec: "Harbour:12;Market:31:focus;Rooftop:18;Station:24"
-    box_width: 840.0
-    max_height: 514.0
-    focus: 1.0
+let vertical = f >= 150.0
+let local = if vertical { f - 150.0 } else { f }
+let card = design.ChartCard {
+    title: "Shots by scene", data_spec: SHOTS
+    orientation: if vertical { 1 } else { 0 }
+    box_width: 840.0, max_height: 514.0, pos_y: -53.0
+    reveal: phase(local, 4.0, 63.0), focus: phase(local, 71.0, 110.0)
 }
 ```
 
+**Reveal** grows the bars. **Focus** dims the rows without a `focus` flag.
+To add a label beside the value, change `Market:31:focus` to
+[`Market:31:focus:Most`](docs/media/chart.png).
+
 ### Follow a phrase as the text scrolls
 
-Paste the [opening paragraph under Generators](#generators) into **BF Passage**.
-Set **Box Width** to `980`, **Max Height** to `400` and **Text Size** to `47`.
-Set **Source** to `Bloodshot Fusion  /  Generators` and **Highlight Phrase** to
-`keyframe its controls in the Inspector`. Animate **Highlight Wipe**, then
-**Scroll**. You can retime the pause without moving a separate mask for each line.
+In **BF Passage**, set **Highlight Phrase** to the words you want to emphasise.
+Animate **Highlight Wipe**, then **Scroll**. You can retime the pause
+without moving a separate mask for each line.
 
 <a href="docs/media/examples/passage.mp4">
   <picture>
@@ -190,14 +217,24 @@ Set **Source** to `Bloodshot Fusion  /  Generators` and **Highlight Phrase** to
   </picture>
 </a>
 
-[Watch the passage scroll](docs/media/examples/passage.mp4) · [Passage source](packages/design/passage.blood)
+[Watch the passage scroll · MP4](docs/media/examples/passage.mp4) · [Blood source](examples/gallery/passage.blood)
+
+```blood
+let card = design.PassageCard {
+    quote_text: "Drag a generator onto a track above your\nfootage. Each copy is a separate clip.\nTrim it on the timeline, keyframe its controls in the Inspector or open the group on the Fusion page."
+    source_title: "Bloodshot Fusion  /  Generators"
+    highlight_phrase: "keyframe its controls in the Inspector"
+    highlight_progress: phase(f, 12.0, 80.0) - phase(f, 248.0, 299.0)
+    box_width: 980.0, max_height: 400.0, pos_y: -53.0, text_size: 47.0
+    scroll: scroll(f), scroll_vel: scroll(f + 0.5) - scroll(f - 0.5)
+}
+```
 
 ### Time three overlays independently
 
-The photographer's name disappears while the mission label and the outline
-remain. Put the name and role in **BF Speaker**. Use two **BF Note** clips,
-one set to **Solid Pill Card** and one to **Camera Highlight Box**. Each has
-its own **Reveal** control.
+The photographer's name disappears while the mission label and outline
+remain. Put the credit in **BF Speaker** and use two **BF Note** clips
+for the pill and the outline. Each has its own **Reveal** control.
 
 <a href="docs/media/examples/overlays.mp4">
   <picture>
@@ -206,22 +243,60 @@ its own **Reveal** control.
   </picture>
 </a>
 
-[Watch the three overlays](docs/media/examples/overlays.mp4) · [Speaker source](packages/design/speaker.blood) · [Note source](packages/design/note.blood)
+[Watch the three overlays · MP4](docs/media/examples/overlays.mp4) · [Blood source](examples/gallery/overlays.blood)
+
+```blood
+let label = design.NoteOverlay {
+    text: "Apollo 8", subtext: "24 Dec 1968", role: 3
+    text_size: 35.0, pos_x: -460.0, pos_y: -255.0
+    progress: phase(f, 4.0, 29.0) - phase(f, 256.0, 295.0)
+}
+let credit = design.SpeakerBadge {
+    name: "Bill Anders", handle: "Photographer, NASA"
+    text_size: 44.0, pos_x: -570.0, pos_y: 115.0
+    progress: phase(f, 38.0, 74.0) - phase(f, 163.0, 197.0)
+}
+let outline = design.NoteOverlay {
+    text: "Earth", role: 2, text_size: 38.0
+    box_width: 284.0, box_height: 202.0, corners: 24.0, pos_x: 97.0, pos_y: -62.0
+    progress: phase(f, 96.0, 132.0) - phase(f, 221.0, 253.0)
+}
+```
 
 ## Tweets
 
-In this example post, `Market 31` is inside the quoted post. Enter it in
-**Highlight Phrase**, choose **Amber Yellow** and narrow **Box Width** from `916` to
-`660`. The words move to the next line with the highlight still attached.
+This is [NASA’s comparison of Apollo 17 and Artemis II](https://x.com/NASA/status/2040175881360941184)
+rendered by **BF Tweet**. Both photographs stay in view when the card narrows.
+The amber highlight is an editorial addition. Counts reflect the saved post.
 
 <a href="docs/media/examples/tweet.mp4">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/media/examples/tweet-still.webp">
-    <img src="docs/media/examples/tweet.webp" alt="An amber highlight follows Market 31 onto a new line inside the quoted post." width="720">
+    <img src="docs/media/examples/tweet.webp" alt="NASA’s original text and two photographs of Earth stay together as Artemis II is highlighted and the post narrows." width="720">
   </picture>
 </a>
 
-[Watch the quote reflow](docs/media/examples/tweet.mp4) · [Tweet source](packages/design/tweet_card.blood)
+[Watch the NASA post · MP4](docs/media/examples/tweet.mp4) · [Blood source](examples/gallery/tweet.blood) · [Original post](https://x.com/NASA/status/2040175881360941184)
+
+```blood
+let wipe = phase(f, 12.0, 68.0) - phase(f, 234.0, 292.0)
+let narrow = slide(f, 72.0, 144.0) - slide(f, 186.0, 262.0)
+let width = (708.0 - 148.0 * narrow + 0.5).floor()
+let card = design.TweetCard {
+    url: "https://x.com/NASA/status/2040175881360941184"
+    text_size: 24.0
+    box_width: width
+    max_height: 590.0
+    pos_y: -53.0
+    highlight_phrase: "Artemis II"
+    highlight_progress: wipe
+    highlight_accent: 1
+}
+```
+
+The [post data](examples/gallery/tweet.blood) sets `government` for the grey
+badge and `pair_photos` to place two photos side by side at their original
+aspect ratios. Both options default to `false`.
 
 To move between posts, join adjacent BF Tweet clips with
 **[BF Scroll Reveal](packages/resolve_cli/templates.blood)**. They scroll
@@ -237,6 +312,30 @@ Supply these files on the machine running Resolve.
 
 To put the post directly on an existing clip, use the **BF Tweet** effect
 and enable **Composite Over Input Clip**.
+
+## Render an example locally
+
+From the repository root, build the [gallery](examples/gallery/) and run it with FFmpeg on your path. Replace
+`split` with any of the seven filenames above without the `.blood` extension.
+The renderer writes UHD frames to stdout. FFmpeg crops the centre and encodes
+the same 1080p view as the clips here.
+
+```sh
+mkdir -p build
+devenv shell -- blood build gallery.main -o build/gallery
+./build/gallery split | ffmpeg -f rawvideo -pixel_format bgra -video_size 3840x2160 \
+  -framerate 50 -i - -vf 'crop=2560:1440,scale=1920:1080:flags=lanczos+accurate_rnd:out_color_matrix=bt709:out_range=tv' \
+  -c:v libx264 -crf 14 -pix_fmt yuv420p -colorspace bt709 -movflags +faststart build/split.mp4
+```
+
+The first six examples use the repository assets. For `tweet`, put the Chirp
+fonts in `type/`, the SVGs in `posts/icons/` and these three images in `posts/`.
+
+| Filename | Source |
+|---|---|
+| `nasa.jpg` | [NASA account image](https://pbs.twimg.com/profile_images/1321163587679784960/0ZxKlEKB_200x200.jpg) |
+| `apollo.jpg` | [Earth, Apollo 17 · NASA](https://pbs.twimg.com/media/HFApJg2XUAARgza.jpg?name=orig) |
+| `artemis.jpg` | [Earth, Artemis II · NASA / Reid Wiseman](https://pbs.twimg.com/media/HFApJu1WcAA3OfN.jpg?name=orig) |
 
 ## CLI and MCP
 
@@ -256,11 +355,19 @@ The first [`sync`](packages/resolve_cli/edit.blood) places it on V2. Repeat that
 command after the patch and the text stays at `44`. Sync preserves trims, markers
 and Inspector edits, and reports a conflict if you changed the same control in both places.
 
-> [!WARNING]
-> The separate [`bf apply` command](packages/resolve_cli/edit.blood) defaults to
-> `create_fresh: true`. It attempts to delete and recreate the named Resolve project.
-> With `create_fresh: false`, it edits the currently open project and timeline.
-> Leave `delete_after` off to keep the project after rendering.
+### Apply a timeline manifest
+
+By default, [`bf apply --spec`](packages/resolve_cli/edit.blood) edits the open
+project and timeline. Their names must match the manifest. The command stops
+if you switch projects or timelines during the edit.
+
+- Set `create_fresh` to `true` to create a new project. Pick an unused name.
+  A name collision stops the command and leaves the existing project alone.
+- `delete_after` defaults to `false`. It requires `create_fresh: true` and a
+  render destination. Cleanup runs only after a successful render of the
+  project created by that invocation.
+- The two proof commands create uniquely named projects and keep them
+  unless you pass `--delete-after`.
 
 ## Stock and GPU kits
 
