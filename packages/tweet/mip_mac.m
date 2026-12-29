@@ -106,22 +106,30 @@ uint64_t bf_tweet_ensure_mip(
         if (meta_ptr && meta_len >= 1) meta_ptr[0] = (uint64_t)w;
         if (meta_ptr && meta_len >= 2) meta_ptr[1] = (uint64_t)h;
 
-        if (divisor <= 1 || w < (size_t)divisor * 64 || h < (size_t)divisor * 64) {
+        // Bit 0x100 requests an anti-aliased inscribed circular alpha mask (used for X avatars).
+        const bool circle = (divisor & 0x100u) != 0;
+        divisor = divisor & 0xFFu;
+        if (divisor == 0) divisor = 1;
+
+        if (!circle && (divisor <= 1 || w < (size_t)divisor * 64 || h < (size_t)divisor * 64)) {
             CFRelease(src);
             uint64_t n = path_len < out_cap ? path_len : out_cap;
             memcpy(out_ptr, path_ptr, (size_t)n);
             return n;
         }
+        if (circle && (divisor > 1 && (w < (size_t)divisor * 64 || h < (size_t)divisor * 64))) {
+            divisor = 1;
+        }
 
-        // Deterministic cache filename in /tmp/bf-mips keyed by path + mtime + size + divisor.
+        // Deterministic cache filename in /tmp/bf-mips keyed by path + mtime + size + divisor + circle.
         uint64_t key = fnv1a64(path_ptr, (size_t)path_len, 14695981039346656037uLL);
         int64_t mt = (int64_t)st.st_mtimespec.tv_sec;
         int64_t sz = (int64_t)st.st_size;
         key = fnv1a64(&mt, sizeof(mt), key);
         key = fnv1a64(&sz, sizeof(sz), key);
         mkdir("/tmp/bf-mips", 0755);
-        NSString *dstPath = [NSString stringWithFormat:@"/tmp/bf-mips/%016llx_d%u.png",
-                             (unsigned long long)key, divisor];
+        NSString *dstPath = [NSString stringWithFormat:@"/tmp/bf-mips/%016llx_d%u%s.png",
+                             (unsigned long long)key, divisor, circle ? "_c" : ""];
 
         struct stat dstSt;
         if (stat(dstPath.fileSystemRepresentation, &dstSt) == 0 && dstSt.st_size > 0) {
@@ -166,10 +174,26 @@ uint64_t bf_tweet_ensure_mip(
             memcpy(out_ptr, path_ptr, (size_t)n);
             return n;
         }
+        if (circle) {
+            CGContextSetAllowsAntialiasing(ctx, true);
+            CGContextSetShouldAntialias(ctx, true);
+            CGContextAddEllipseInRect(ctx, CGRectMake(0.0, 0.0, (CGFloat)rawW, (CGFloat)rawH));
+            CGContextClip(ctx);
+        }
         CGContextSetBlendMode(ctx, kCGBlendModeCopy);
         CGContextDrawImage(ctx, CGRectMake(0, 0, rawW, rawH), cg);
         CGContextRelease(ctx);
         CGImageRelease(cg);
+
+        if (divisor == 1) {
+            bool ok1 = write_rgba_png(dstPath, srcRgba, w, h);
+            free(srcRgba);
+            const char *chosen = ok1 ? dstPath.UTF8String : srcPath.UTF8String;
+            uint64_t n = strlen(chosen);
+            if (n > out_cap) n = out_cap;
+            memcpy(out_ptr, chosen, (size_t)n);
+            return n;
+        }
 
         // Convert premultiplied sRGB RGBA8 -> linear premultiplied float32 RGBA for Lanczos5 downscale.
         float *srcLin = (float *)malloc(w * h * 4 * sizeof(float));

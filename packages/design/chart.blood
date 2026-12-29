@@ -324,7 +324,7 @@ pub fn ReadyChart.draw(
                 let bar_col = if r.focus {
                     native_col
                 } else {
-                    lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.22), focus_u * 0.70)
+                    lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.55), focus_u)
                 }
                 let lbl_col = if r.focus { pal.ink } else { lerp_col(pal.ink, pal.quiet, focus_u * 0.75) }
 
@@ -418,7 +418,7 @@ pub fn ReadyChart.draw(
                     .Some(c) => c
                     .None => if r.focus { acc_col } else { base_bar }
                 }
-                let bar_col = if r.focus { native_col } else { lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.22), focus_u * 0.70) }
+                let bar_col = if r.focus { native_col } else { lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.62), focus_u) }
                 let lbl_col = if r.focus { pal.ink } else { lerp_col(pal.ink, pal.quiet, focus_u * 0.80) }
 
                 let _ = bloodshot.draw_panel(mut v, "col-$i", ui.Rect.new(col_x, col_y, col_w, ch), bloodshot.PanelSpec {

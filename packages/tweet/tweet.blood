@@ -56,10 +56,11 @@ pub struct Include {
     pub quoted_tweet: bool = true
     pub full_quote: bool = true
     pub picture: bool = true
+    pub fit_photo: bool = false
     pub community_note: bool = true
     pub view_metrics: bool = true
-    /// Optional card viewport height in CSS px (`> 0` caps single/paired photos so header + body +
-    /// whole unclipped photo remain visible together inside the card window).
+    /// Optional card viewport height in CSS px (used when `fit_photo` is true so tall portrait
+    /// photos fit cleanly alongside author header and body text inside the card window).
     pub window_css: f32 = 0.0
 }
 
@@ -114,6 +115,20 @@ pub fn PictureShelf.mip_slot(mut shelf: PictureShelf, file: str) -> MipSet needs
     let half = shelf.slot(p2)
     let quarter = shelf.slot(p4)
     MipSet { full, half, quarter, native_w, native_h }
+}
+
+/// Circular anti-aliased avatar mip chain (bit `0x100` in `ensure_mip` divisor).
+pub fn PictureShelf.avatar_slot(mut shelf: PictureShelf, file: str) -> MipSet needs { MipHost } {
+    let (p1, native_w, native_h) = ensure_mip_path(file, 0x101u32)
+    let (p2, _, _) = ensure_mip_path(file, 0x102u32)
+    let (p4, _, _) = ensure_mip_path(file, 0x104u32)
+    MipSet {
+        full: shelf.slot(p1)
+        half: shelf.slot(p2)
+        quarter: shelf.slot(p4)
+        native_w
+        native_h
+    }
 }
 
 pub enum Mark {
@@ -361,7 +376,7 @@ priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, highlight_phrase: st
     let left = PAD + 12.0
     let inner = t.width - 2.0 * left
     if !post.avatar.is_empty() {
-        t.marks.push(.Image { mips: shelf.mip_slot(post.avatar), rect: ui.Rect.new(left, top + 12.0, 22.0, 22.0) })
+        t.marks.push(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(left, top + 12.0, 22.0, 22.0) })
     }
     t.byline(post, left + 28.0, top + 14.0)
     let y0 = top + 40.0
@@ -401,7 +416,7 @@ priv fn Tweet.quote_strip(
 ) -> f32 needs { bloodshot.TextHost, MipHost } {
     let x = left + 14.0
     if !post.avatar.is_empty() {
-        t.marks.push(.Image { mips: shelf.mip_slot(post.avatar), rect: ui.Rect.new(x, top + 4.0, 20.0, 20.0) })
+        t.marks.push(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(x, top + 4.0, 20.0, 20.0) })
     }
     t.byline(post, x + 24.0, top + 4.0)
     let text_x = x
@@ -488,7 +503,7 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
     let col_w = std.num.max<f32>(220.0, width)
     let t = Tweet { width: col_w }
     if !post.avatar.is_empty() {
-        t.marks.push(.Image { mips: shelf.mip_slot(post.avatar), rect: ui.Rect.new(PAD, 12.0, 40.0, 40.0) })
+        t.marks.push(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(PAD, 12.0, 40.0, 40.0) })
     }
     let after_name = t.line(post.name, PAD + 48.0, 12.0, 15.0, CHIRP_BOLD, TEXT_INK)
     let _ = t.badge(post, after_name, 12.0)
@@ -511,13 +526,11 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
 
     if include.picture && !post.pictures.is_empty() {
         let inner = col_w - 2.0 * PAD
-        // When rendered inside a bounded card window (`window_css > 0`), cap photo height so the
-        // author header, body text, and entire unclipped photo fit together in one frame.
-        let metrics_reserve: f32 = if include.view_metrics { 84.0 } else { 26.0 }
-        let max_photo_css: f32 = if include.window_css > 0.0 {
-            std.num.clamp<f32>(include.window_css - y - metrics_reserve - 16.0, 96.0, 340.0)
+        let bounded = include.fit_photo && include.window_css > 0.0
+        let max_photo_css: f32 = if bounded {
+            std.num.max<f32>(96.0, include.window_css - y - 28.0)
         } else {
-            340.0
+            10000.0
         }
         if post.pair_photos && post.pictures.len() == 2 {
             let left = post.pictures[0]
@@ -543,7 +556,7 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
                 let draw_x = PAD + std.num.max<f32>(0.0, (inner - draw_w) * 0.5)
                 let rect = ui.Rect.new(draw_x, y, draw_w, height)
                 t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect })
-                t.marks.push(.Outline { rect, radius: 6.0 })
+                t.marks.push(.Outline { rect, radius: 2.0 })
                 y += height
             }
         }

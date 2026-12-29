@@ -201,10 +201,29 @@ priv struct PreflightReply {
     pub conflict_count: u64 = 0
 }
 
+@overflow(wrap)
+priv fn fnv1a_str(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn compute_srt_sig(srt_path: str) -> str needs { std.sys.Fs } fails { bloodshot.Error } {
+    if srt_path.is_empty() { return "" }
+    let body = try { std.sys.Fs.read_text(srt_path)? } catch {
+        _ => fail bloodshot.err(.Io, "cannot read subtitles SRT at $srt_path")
+    }
+    "$srt_path:${body.len()}:${fnv1a_str(body)}"
+}
+
 /// Read-only preflight before mutating ANY clip on the timeline:
-/// checks duplicate `BF_SYNC` IDs (plan + live timeline), occupied track ranges for new clips,
-/// and all 3-way scalar + handle-aware BezierSpline conflicts across every generator.
-priv fn preflight_plan(guard: str, plan: EditPlan, force: bool) -> str
+/// checks duplicate `BF_SYNC` IDs (plan + live timeline), occupied video/audio track ranges for
+/// new clips, changed/conflicting SRT subtitles, and all 3-way scalar + handle-aware BezierSpline
+/// conflicts across every generator.
+priv fn preflight_plan(guard: str, plan: EditPlan, srt_sig: str, force: bool) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
 {
     let seen_ids: Map<str, bool> = Map.new()
@@ -236,6 +255,7 @@ priv fn preflight_plan(guard: str, plan: EditPlan, force: bool) -> str
     let force_lua = if force { "true" } else { "false" }
 
     let srt_lua = lua_quote(plan.subtitles_srt)
+    let srt_sig_lua = lua_quote(srt_sig)
     let lua = """
 $guard
 $LUA_FIND_HELPER
@@ -243,6 +263,7 @@ local mp = proj:GetMediaPool()
 local start0 = tl:GetStartFrame()
 local force_sync = $force_lua
 local want_srt = $srt_lua
+local want_srt_sig = $srt_sig_lua
 local planned_media = from_json(${lua_quote(media_json)}) or {}
 local planned_gens = from_json(${lua_quote(gens_json)}) or {}
 
@@ -310,21 +331,23 @@ local overlaps = {}
 local conflicts = {}
 local virtual_ends = {}
 
--- 1b. Check subtitle track conflict if an unrelated subtitle track already exists when want_srt is set.
+-- 1b. Check subtitle track conflict if an unrelated or modified SRT exists when want_srt is set.
 if want_srt ~= "" and not force_sync then
   local existing_subs = tl:GetItemListInTrack("subtitle", 1) or {}
   if #existing_subs > 0 then
-    local function has_mpi_path(folder)
-      for _, c in ipairs(folder:GetClipList() or {}) do
-        if c:GetClipProperty("File Path") == want_srt then return true end
+    local stored_srt_sig = nil
+    for _, rec in pairs(by_id) do
+      if type(rec.meta.srt_sig) == "string" and rec.meta.srt_sig ~= "" then
+        stored_srt_sig = rec.meta.srt_sig
+        break
       end
-      for _, sub in ipairs(folder:GetSubFolderList() or {}) do
-        if has_mpi_path(sub) then return true end
-      end
-      return false
     end
-    if not has_mpi_path(mp:GetRootFolder()) then
-      overlaps[#overlaps + 1] = { id = "subtitles", kind = "subtitle", track = 1, occupied_by = "existing subtitle track (" .. tostring(#existing_subs) .. " items)", wanted = want_srt }
+    if stored_srt_sig ~= want_srt_sig then
+      overlaps[#overlaps + 1] = {
+        id = "subtitles", kind = "subtitle", track = 1,
+        occupied_by = stored_srt_sig or ("existing subtitle track (" .. tostring(#existing_subs) .. " items)"),
+        wanted = want_srt_sig,
+      }
     end
   end
 end
@@ -590,10 +613,11 @@ priv struct SyncGeneratorReply {
     pub conflict_count: u64 = 0
 }
 
-priv fn sync_generator_clip(guard: str, g: PlannedGenerator, force: bool) -> (str, u64)
+priv fn sync_generator_clip(guard: str, g: PlannedGenerator, srt_sig: str, force: bool) -> (str, u64)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
 {
     let force_lua = if force { "true" } else { "false" }
+    let srt_sig_lua = lua_quote(srt_sig)
     let (tr_name, tr_frames, tr_h, tr_y, tr_r, tr_g, tr_b): (str, i64, f64, f64, f64, f64, f64) = match g.transition {
         .Some(tr) => (tr.name.clone(), tr.frames, tr.card_height.to_f64(), tr.card_pos_y.to_f64(), tr.paper.r.to_f64(), tr.paper.g.to_f64(), tr.paper.b.to_f64())
         .None => ("", 20, 846.0, -90.0, 1.0, 1.0, 1.0)
@@ -732,21 +756,20 @@ if existing then
     emeta.last = new_last
     emeta.splines = new_splines
     emeta.spline_specs = new_specs
+    if $srt_sig_lua ~= "" then emeta.srt_sig = $srt_sig_lua end
     enode:SetData("BF_SYNC", emeta)
   end)
   ecomp:Unlock()
   if not ok then error(err) end
 
-  -- 3. Idempotent transition check (re-applies and configures Look card geometry if name or Look changed).
+  -- 3. Idempotent transition check (never double-add via AddTransition when already applied;
+  --    Resolve's Scripting API exposes AddTransition for creation only, not in-place lookup).
   local tr_applied = emeta.transition or ""
-  local tr_sig = string.format("%s:%d:%.1f:%.1f:%.3f,%.3f,%.3f", tr_name, tr_frames, $tr_h, $tr_y, $tr_r, $tr_g, $tr_b)
-  local prev_tr_sig = emeta.transition_sig or ""
-  if tr_name ~= "" and (tr_applied ~= tr_name or (prev_tr_sig ~= "" and prev_tr_sig ~= tr_sig) or force_sync) then
+  if tr_name ~= "" and tr_applied ~= tr_name then
     local tr = existing:AddTransition({ type = tr_name, category = "fusion", position = "start", alignment = "center", duration = tr_frames })
     if tr then
       ecomp:Lock()
       emeta.transition = tr_name
-      emeta.transition_sig = tr_sig
       enode:SetData("BF_SYNC", emeta)
       if type(tr) == "userdata" and tr.GetFusionCompByIndex then
         local tc = tr:GetFusionCompByIndex(1)
@@ -782,17 +805,29 @@ else
     assert(prev_item, "after_id '" .. after_id .. "' not found on timeline")
     rec_frame = prev_item:GetEnd()
   end
-  local safe_f = math.floor(tl:GetEndFrame()) + 100
+  -- Park at the exact trailing edge of the timeline (`GetEndFrame()`). Verify `GetCurrentTimecode()`
+  -- settles on `want_tc` (a previous update's `comp.CurrentTime = 0` can queue a deferred UI playhead
+  -- jump in Resolve) and assert `item:GetStart() >= safe_f` so we can NEVER ripple-insert mid-timeline.
+  local safe_f = math.floor(tl:GetEndFrame())
   local ifps = math.max(1, math.floor(fps + 0.5))
   local ff = safe_f % ifps
   local ss = math.floor(safe_f / ifps) % 60
   local mm = math.floor(safe_f / (ifps * 60)) % 60
   local hh = math.floor(safe_f / (ifps * 3600))
-  tl:SetCurrentTimecode(string.format("%02d:%02d:%02d:%02d", hh, mm, ss, ff))
+  local want_tc = string.format("%02d:%02d:%02d:%02d", hh, mm, ss, ff)
+  for _ = 1, 5 do
+    assert(tl:SetCurrentTimecode(want_tc), "SetCurrentTimecode(end) failed")
+    if tl:GetCurrentTimecode() == want_tc then break end
+  end
   local item = tl:InsertFusionGeneratorIntoTimeline(gen_name)
   assert(item, "InsertFusionGeneratorIntoTimeline('" .. gen_name .. "') failed")
-  assert(item:SetPosition({ trackIndex = target_track, startFrame = rec_frame }), "SetPosition failed")
-  assert(item:SetEnd(rec_frame + ${g.duration_frames}), "SetEnd failed")
+  assert(item:GetStart() >= safe_f,
+    string.format("InsertFusionGeneratorIntoTimeline('%s') landed mid-timeline at %d (expected >= %d)",
+      gen_name, item:GetStart(), safe_f))
+  -- Resize AND configure inputs/splines BEFORE moving to the target track:
+  -- 1) prevents a default 5s clip from briefly colliding with adjacent clips in a shorter slot, and
+  -- 2) keeps `comp.CurrentTime = 0` inside `apply_one_spline` at `safe_f` rather than mid-timeline.
+  assert(item:SetEnd(item:GetStart() + ${g.duration_frames}), "SetEnd failed")
   item:SetName(${lua_quote(g.name)})
   local comp = item:GetFusionCompByIndex(1)
   assert(comp, "No Fusion comp on " .. gen_name)
@@ -814,10 +849,15 @@ else
       saved_splines[sp_k] = read_live_spline_sig(node, sp_k)
       saved_specs[sp_k] = desired_spline_sig(kf_list)
     end
-    node:SetData("BF_SYNC", { id = stable_id, last = desired, splines = saved_splines, spline_specs = saved_specs, transition = "" })
+    node:SetData("BF_SYNC", { id = stable_id, last = desired, splines = saved_splines, spline_specs = saved_specs, transition = "", srt_sig = $srt_sig_lua })
   end)
   comp:Unlock()
   if not ok then error(err) end
+
+  assert(item:SetPosition({ trackIndex = target_track, startFrame = rec_frame }), "SetPosition failed")
+  assert(item:GetStart() == rec_frame and item:GetEnd() == rec_frame + ${g.duration_frames},
+    string.format("Placement verification failed for %s: got [%d..%d], expected [%d..%d]",
+      stable_id, item:GetStart(), item:GetEnd(), rec_frame, rec_frame + ${g.duration_frames}))
 
   local tr_ok = false
   if tr_name ~= "" then
@@ -832,7 +872,6 @@ else
       if node then
         local m = node:GetData("BF_SYNC")
         m.transition = tr_name
-        m.transition_sig = string.format("%s:%d:%.1f:%.1f:%.3f,%.3f,%.3f", tr_name, tr_frames, $tr_h, $tr_y, $tr_r, $tr_g, $tr_b)
         node:SetData("BF_SYNC", m)
       end
       -- Also configure BF Scroll Reveal card geometry/paper if transition comp is accessible.
@@ -865,6 +904,33 @@ end
     (raw, parsed.conflict_count)
 }
 
+priv fn sync_markers(guard: str, markers: Vec<PlannedMarker>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    if markers.is_empty() { return "{\"action\":\"no_markers\"}" }
+    let entries: Vec<str> = []
+    for m in markers {
+        entries.push("{\"frame\":${m.frame},\"name\":${std.json.encode(m.name)},\"note\":${std.json.encode(m.note)},\"color\":${std.json.encode(m.color)}}")
+    }
+    let m_json = "[${std.text.join(entries, ",")}]"
+    let lua = """
+$guard
+local planned = from_json(${lua_quote(m_json)}) or {}
+local existing = tl:GetMarkers() or {}
+local added = 0
+for _, m in ipairs(planned) do
+  local f = math.floor(m.frame)
+  if not existing[f] then
+    if tl:AddMarker(f, m.color or "Cyan", m.name or "", m.note or "", 1) then
+      added = added + 1
+    end
+  end
+end
+result = { action = "markers", planned = #planned, added = added }
+"""
+    run_resolve_lua(lua)?
+}
+
 /// Sync an entire typed `EditPlan` idempotently into DaVinci Resolve, with optional 4K delivery.
 pub fn EditPlan.sync_to_resolve(plan: EditPlan, opts: SyncOptions) -> Vec<str>
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
@@ -872,9 +938,10 @@ pub fn EditPlan.sync_to_resolve(plan: EditPlan, opts: SyncOptions) -> Vec<str>
     let target = begin_sync_target(opts, plan.fps)?
     let guard = target.guard()
     let log: Vec<str> = []
+    let srt_sig = compute_srt_sig(plan.subtitles_srt)?
 
     // Read-only preflight before mutating ANY clip on the timeline.
-    log.push(preflight_plan(guard, plan, opts.force)?)
+    log.push(preflight_plan(guard, plan, srt_sig, opts.force)?)
 
     // Place native Resolve subtitles first so AppendToTimeline anchors at timeline start0 (90000).
     if !plan.subtitles_srt.is_empty() {
@@ -886,9 +953,12 @@ pub fn EditPlan.sync_to_resolve(plan: EditPlan, opts: SyncOptions) -> Vec<str>
         log.push(sync_media_clip(guard, mc)?)
     }
     for g in plan.generators {
-        let (reply, n_conf) = sync_generator_clip(guard, g, opts.force)?
+        let (reply, n_conf) = sync_generator_clip(guard, g, srt_sig, opts.force)?
         log.push(reply)
         total_conflicts += n_conf
+    }
+    if !plan.markers.is_empty() {
+        log.push(sync_markers(guard, plan.markers)?)
     }
 
     if total_conflicts > 0 && !opts.force {

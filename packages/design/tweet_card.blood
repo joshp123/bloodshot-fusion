@@ -30,6 +30,8 @@ pub struct TweetCard {
     /// Pin the author header at the top of the card while scrolling down.
     pub pin_author: bool = false
     pub include_picture: bool = true
+    /// Fit tall photos inside the card window alongside header and body text (off = full X column width).
+    pub fit_photo: bool = false
     pub include_community_note: bool = true
     pub show_view_metrics: bool = true
     /// Normalized scroll position 0.0 (top) .. 1.0 (bottom), directly keyframeable in Resolve.
@@ -116,6 +118,7 @@ pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.Pict
         quoted_tweet: card.include_quoted_tweet
         full_quote: card.full_quote
         picture: card.include_picture
+        fit_photo: card.fit_photo
         community_note: card.include_community_note
         view_metrics: card.show_view_metrics
         window_css: std.num.max<f32>(160.0, card.max_height) / scale
@@ -213,6 +216,7 @@ pub fn parse_tweet_controls(mut p: bloodshot.FilmParams) -> TweetCard fails { bl
         full_quote: param_bool(pdef, mut p, "full_quote")?
         pin_author: param_bool(pdef, mut p, "pin_author")?
         include_picture: param_bool(pdef, mut p, "include_picture")?
+        fit_photo: param_bool(pdef, mut p, "fit_photo")?
         include_community_note: param_bool(pdef, mut p, "include_community_note")?
         show_view_metrics: param_bool(pdef, mut p, "show_view_metrics")?
         scroll: param_f32(pdef, mut p, "scroll")?

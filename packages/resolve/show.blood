@@ -108,11 +108,19 @@ pub struct PlannedGenerator {
     pub transition: Option<PlannedTransition> = .None
 }
 
+pub struct PlannedMarker {
+    pub frame: i64
+    pub name: str
+    pub note: str = ""
+    pub color: str = "Cyan"
+}
+
 pub struct EditPlan {
     pub look: design.Look
     pub fps: u32
     pub media: Vec<PlannedMedia> = []
     pub generators: Vec<PlannedGenerator> = []
+    pub markers: Vec<PlannedMarker> = []
     pub subtitles_srt: str = ""
     pub total_frames: i64 = 0
 }
@@ -138,6 +146,7 @@ pub struct TweetPlacement {
     pub full_quote: bool = true
     pub pin_author: bool = false
     pub include_picture: bool = true
+    pub fit_photo: bool = false
     pub include_community_note: bool = true
     pub show_view_metrics: bool = true
     pub scroll: Option<Cue> = .None
@@ -180,9 +189,11 @@ pub struct TweetExchange {
     pub include_quoted_tweet: bool = true
     pub full_quote: bool = true
     pub include_picture: bool = true
+    pub fit_photo: bool = false
     pub include_community_note: bool = true
     pub show_view_metrics: bool = true
     pub transition_frames: i64 = 20
+    pub enforce_reading_pace: bool = true
 }
 
 pub struct ImageHighlight {
@@ -315,6 +326,7 @@ pub struct Show {
     pub captions: Vec<SpokenCue> = []
     pub media: Vec<PlannedMedia> = []
     pub generators: Vec<PlannedGenerator> = []
+    pub markers: Vec<PlannedMarker> = []
     pub subtitles_srt: str = ""
     priv clip_ends: Map<str, i64> = Map.new()
     priv total_frames: i64 = 0
@@ -327,6 +339,12 @@ pub fn Show.new(move look: design.Look, fps: u32 = 25u32) -> Show {
 /// Attach a native `.srt` subtitle file to import onto Resolve's Subtitle track.
 pub fn Show.subtitles(mut show: Show, srt_path: str) {
     show.subtitles_srt = srt_path.clone()
+}
+
+/// Add a Resolve timeline marker (e.g. Cyan section cue) at `at`.
+pub fn Show.marker(mut show: Show, at: At, name: str, note: str = "", color: str = "Cyan") fails { bloodshot.Error } {
+    let (at_f, _) = show.resolve_at(at)?
+    show.markers.push(PlannedMarker { frame: at_f, name: name.clone(), note: note.clone(), color: color.clone() })
 }
 
 /// Load a caption cue sheet (`frame\ttext` with optional `|` line separators) for `Show.said(...)`.
@@ -566,6 +584,7 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
         j_bool("InputFullQuote", tp.full_quote),
         j_bool("InputPinAuthor", tp.pin_author),
         j_bool("InputIncludePicture", tp.include_picture),
+        j_bool("InputFitPhoto", tp.fit_photo),
         j_bool("InputIncludeNote", tp.include_community_note),
         j_bool("InputShowViews", tp.show_view_metrics),
         j_str("InputHighlightPhrase", tp.highlight_phrase),
@@ -614,6 +633,20 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
     })
 }
 
+priv fn strip_posts_prefix(post: tweet.Post, prefix: str) -> tweet.Post {
+    let clean_avatar = if post.avatar.starts_with(prefix) { post.avatar[prefix.len()..post.avatar.len()].clone() } else { post.avatar.clone() }
+    let clean_pics: Vec<tweet.Picture> = []
+    for p in post.pictures {
+        let f = if p.file.starts_with(prefix) { p.file[prefix.len()..p.file.len()].clone() } else { p.file.clone() }
+        clean_pics.push(tweet.Picture { file: f, ..p.clone() })
+    }
+    let clean_quoted: Vec<tweet.Post> = []
+    for q in post.quoted {
+        clean_quoted.push(strip_posts_prefix(q, prefix))
+    }
+    tweet.Post { avatar: clean_avatar, pictures: clean_pics, quoted: clean_quoted, ..post.clone() }
+}
+
 /// Place a two-clip quote-tweet exchange: quoted tweet first, chained seamlessly into the main reply
 /// via `BF Scroll Reveal` (two independent clips so Speed Editor trims/rolls work cleanly), plus a
 /// continuous V1 `Look.backdrop` media span when `Look.backdrop` is `.Image`.
@@ -631,20 +664,12 @@ pub fn Show.tweet_exchange(mut show: Show, tx: TweetExchange)
         }
         tx.quoted_url.clone()
     } else if !main_post.quoted.is_empty() {
-        // Materialise embedded quoted post as `<main_id>-quoted.json` (normalising relative media paths)
-        // and pass the full `.json` path so `x_fetch.ensure_post` accepts it without re-fetching.
+        // Materialise embedded quoted post as `<main_id>-quoted.json` (normalising relative media
+        // paths recursively so nested quotes + thumbnails survive) and pass the full `.json` path.
         let q_id = "${tweet.extract_status_id(tx.url)}-quoted"
         let q_path = "$posts_dir/$q_id.json"
         if !(std.sys.Fs.exists(q_path) ?? false) {
-            let prefix = "$posts_dir/"
-            let raw_q = main_post.quoted[0].clone()
-            let clean_avatar = if raw_q.avatar.starts_with(prefix) { raw_q.avatar[prefix.len()..raw_q.avatar.len()].clone() } else { raw_q.avatar.clone() }
-            let clean_pics: Vec<tweet.Picture> = []
-            for p in raw_q.pictures {
-                let f = if p.file.starts_with(prefix) { p.file[prefix.len()..p.file.len()].clone() } else { p.file.clone() }
-                clean_pics.push(tweet.Picture { file: f, ..p.clone() })
-            }
-            let clean_q = tweet.Post { avatar: clean_avatar, pictures: clean_pics, ..raw_q }
+            let clean_q = strip_posts_prefix(main_post.quoted[0], "$posts_dir/")
             try { std.sys.write_text(q_path, std.json.encode(clean_q))? } catch {
                 _ => fail bloodshot.err(.Io, "failed to write $q_path")
             }
@@ -683,12 +708,14 @@ pub fn Show.tweet_exchange(mut show: Show, tx: TweetExchange)
         full_quote: tx.full_quote
         pin_author: tx.pin_author
         include_picture: tx.include_picture
+        fit_photo: tx.fit_photo
         include_community_note: tx.include_community_note
         show_view_metrics: tx.show_view_metrics
         scroll: tx.quoted_scroll
         scroll_stops: tx.quoted_scroll_stops.clone()
         highlight_phrase: tx.highlight_phrase.clone()
         highlight: quoted_hl_cue
+        enforce_reading_pace: tx.enforce_reading_pace
     })?
 
     show.tweet(TweetPlacement {
@@ -705,6 +732,7 @@ pub fn Show.tweet_exchange(mut show: Show, tx: TweetExchange)
         full_quote: tx.full_quote
         pin_author: tx.pin_author
         include_picture: tx.include_picture
+        fit_photo: tx.fit_photo
         include_community_note: tx.include_community_note
         show_view_metrics: tx.show_view_metrics
         scroll: tx.main_scroll
@@ -713,6 +741,7 @@ pub fn Show.tweet_exchange(mut show: Show, tx: TweetExchange)
         highlight: main_hl_cue
         transition: "BF Scroll Reveal"
         transition_frames: tx.transition_frames
+        enforce_reading_pace: tx.enforce_reading_pace
     })?
 
     if tx.place_backdrop_clip {
@@ -1021,6 +1050,7 @@ pub fn Show.finish(move show: Show) -> EditPlan {
         fps: show.fps
         media: show.media
         generators: show.generators
+        markers: show.markers
         subtitles_srt: show.subtitles_srt
         total_frames: show.total_frames
     }

@@ -249,7 +249,21 @@ priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Pos
         if (try { cur.field("quote")? }) is .Ok(q) {
             let qid = cursor_opt_str(q, "id")
             if !qid.is_empty() {
-                quoted.push(decode_fx_tweet(q, posts_dir, depth + 1)?)
+                // Public fxtwitter omits nested quotes when a quoted tweet is embedded inside another
+                // status (2-level quote chains). Fetch `qid` directly at depth 0 so its
+                // full nested quote and media survive, and cache `<qid>.json` for standalone use.
+                let q_has_nested = (try { q.field("quote")?.field("id")?.as_str()? }).is_ok()
+                let q_post = if depth == 0 && !q_has_nested {
+                    (try { fetch_via_fxtwitter_at(posts_dir, qid, depth + 1)? }).ok()
+                        ?? decode_fx_tweet(q, posts_dir, depth + 1)?
+                } else {
+                    decode_fx_tweet(q, posts_dir, depth + 1)?
+                }
+                let q_dst = "$posts_dir/$qid.json"
+                if !(std.sys.Fs.exists(q_dst) ?? false) {
+                    write_post_json(q_dst, q_post)?
+                }
+                quoted.push(q_post)
             }
         }
     }
@@ -312,8 +326,19 @@ pub fn probe_opentrawl_cli(status_id: str) -> Option<str> needs { std.sys.Proces
     .Some(opened.stdout)
 }
 
-/// Fetch a tweet from public fxtwitter JSON API and write `<posts_dir>/<id>.json` + media.
-priv fn fetch_via_fxtwitter(posts_dir: str, status_id: str) -> Post
+priv fn write_post_json(dst: str, post: Post) needs { std.sys.Fs } fails { Error } {
+    let encoded = std.json.encode(post)
+    let tmp = "$dst.tmp"
+    try {
+        std.sys.write_text(tmp, encoded)?
+        std.sys.Fs.rename(tmp, dst)?
+    } catch {
+        _ => fail fail_msg("failed to write tweet JSON at $dst")
+    }
+}
+
+/// Fetch a tweet from public fxtwitter JSON API at a given recursion depth.
+priv fn fetch_via_fxtwitter_at(posts_dir: str, status_id: str, depth: u64) -> Post
     needs { std.sys.Fs, std.sys.Process } fails { Error }
 {
     let url = "https://api.fxtwitter.com/i/status/$status_id"
@@ -329,7 +354,14 @@ priv fn fetch_via_fxtwitter(posts_dir: str, status_id: str) -> Post
     let tw = try { root.field("tweet")? } catch {
         _ => fail fail_msg("unexpected JSON response from $url")
     }
-    decode_fx_tweet(tw, posts_dir, 0)?
+    decode_fx_tweet(tw, posts_dir, depth)?
+}
+
+/// Fetch a tweet from public fxtwitter JSON API and write `<posts_dir>/<id>.json` + media.
+priv fn fetch_via_fxtwitter(posts_dir: str, status_id: str) -> Post
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    fetch_via_fxtwitter_at(posts_dir, status_id, 0)?
 }
 
 /// Ensure `<posts_dir>/<id>.json` (and its avatars/media + recursive quoted tweets) exists locally.
@@ -363,16 +395,7 @@ pub fn ensure_post(posts_dir: str, url_or_id: str) -> str
             }
         }
     }
-    // Also save embedded quoted posts as standalone `<qid>.json` when possible is already embedded
-    // inside `post.quoted`; write atomically via temp file + rename.
-    let encoded = std.json.encode(post)
-    let tmp = "$dst.tmp"
-    try {
-        std.sys.write_text(tmp, encoded)?
-        std.sys.Fs.rename(tmp, dst)?
-    } catch {
-        _ => fail fail_msg("failed to write tweet JSON at $dst")
-    }
+    write_post_json(dst, post)?
     dst
 }
 
