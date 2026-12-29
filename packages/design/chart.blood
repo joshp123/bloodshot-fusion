@@ -3,9 +3,9 @@
 /// CoreText typography, staggered reveal, focus dimming, and bar-locked verdict pills.
 ///
 /// Inline `data_spec` format (directly editable in Resolve's Inspector):
-///   "Label:Value[:focus][:Verdict];Label2:Value2;..."
+///   "Label:Value[:focus][:Verdict][:#RRGGBB];Label2:Value2;..."
 /// Example:
-///   "Carbon:84;Neon:96:focus:Best;Opus:79;Sonnet:72"
+///   "Carbon:11:::#10B882;Neon:14:focus:Gemini 4:#10B882;Opus:31:focus:Claude 5.6:#FF774B;Astra:64:focus:GPT-6.3:#0B0B1D"
 namespace design
 
 pub struct ChartRow {
@@ -13,6 +13,7 @@ pub struct ChartRow {
     pub value: f32
     pub focus: bool
     pub verdict: str
+    pub custom_color: Option<ui.Color> = .None
     pub label_w_h: f32 = 0.0
     pub label_w_v: f32 = 0.0
     pub verdict_w_h: f32 = 0.0
@@ -46,6 +47,7 @@ pub fn ChartCard.layout(cc: ChartCard) -> ReadyChart needs { bloodshot.TextHost 
         max_right_w_h = std.num.max<f32>(max_right_w_h, row_right)
         rows.push(ChartRow {
             label: r.label.clone(), value: r.value, focus: r.focus, verdict: r.verdict.clone(),
+            custom_color: r.custom_color,
             label_w_h: lw_h, label_w_v: lw_v, verdict_w_h: vw_h, verdict_w_v: vw_v, val_w_max,
         })
     }
@@ -101,6 +103,23 @@ pub fn parse_chart_controls(mut p: bloodshot.FilmParams) -> ChartCard fails { bl
     }
 }
 
+priv fn hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i32() }
+    else { -1i32 }
+}
+
+priv fn parse_hex_color(raw: str) -> Option<ui.Color> {
+    let s = raw.trim()
+    if s.len() != 7 || s.byte(0) != 35u8 { return .None }
+    let r0 = hex_nibble(s.byte(1)); let r1 = hex_nibble(s.byte(2))
+    let g0 = hex_nibble(s.byte(3)); let g1 = hex_nibble(s.byte(4))
+    let b0 = hex_nibble(s.byte(5)); let b1 = hex_nibble(s.byte(6))
+    if r0 < 0i32 || r1 < 0i32 || g0 < 0i32 || g1 < 0i32 || b0 < 0i32 || b1 < 0i32 { return .None }
+    .Some(ui.Color.srgb((r0 * 16i32 + r1).to_u8(), (g0 * 16i32 + g1).to_u8(), (b0 * 16i32 + b1).to_u8(), 1.0))
+}
+
 priv fn parse_rows(spec: str) -> Vec<ChartRow> {
     let rows: Vec<ChartRow> = []
     for entry in spec.split(";") {
@@ -112,7 +131,8 @@ priv fn parse_rows(spec: str) -> Vec<ChartRow> {
         let val_f64 = std.num.parse_f64(parts[1].trim()) catch { _ => 0.0 }
         let is_focus = parts.len() >= 3 && (parts[2].trim() == "focus" || parts[2].trim() == "1" || parts[2].trim() == "true")
         let verdict = if parts.len() >= 4 { parts[3].trim().clone() } else { "" }
-        rows.push(ChartRow { label, value: std.num.max<f32>(0.0, val_f64.to_f32()), focus: is_focus, verdict })
+        let custom_color: Option<ui.Color> = if parts.len() >= 5 { parse_hex_color(parts[4]) } else { .None }
+        rows.push(ChartRow { label, value: std.num.max<f32>(0.0, val_f64.to_f32()), focus: is_focus, verdict, custom_color })
     }
     rows
 }
@@ -206,10 +226,14 @@ pub fn ReadyChart.draw(
                 let row_y = plot_top + i.to_f32() * row_step + (row_step - bar_h) * 0.5
                 let bw = std.num.max<f32>(8.0, bar_max_w * (r.value / max_val) * grow)
 
+                let native_col = match r.custom_color {
+                    .Some(c) => c
+                    .None => if r.focus { acc_col } else { base_bar }
+                }
                 let bar_col = if r.focus {
-                    lerp_col(acc_col, acc_col, 1.0)
+                    native_col
                 } else {
-                    lerp_col(base_bar, muted_bar, focus_u)
+                    lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.55), focus_u)
                 }
                 let lbl_col = if r.focus { pal.ink } else { lerp_col(pal.ink, pal.quiet, focus_u * 0.75) }
 
@@ -262,35 +286,39 @@ pub fn ReadyChart.draw(
                 }
             }
         } else {
-            // Vertical column layout
+            // Vertical column layout (capped column width so 3-bar or 9-bar charts never look stretched).
             let plot_left = card.x + pad_x
             let plot_w = card.w - 2.0 * pad_x
-            let base_y = plot_bottom - 48.0
-            let col_max_h = std.num.max<f32>(80.0, base_y - plot_top - 48.0)
+            let base_y = plot_bottom - 52.0
+            let col_max_h = std.num.max<f32>(120.0, base_y - plot_top - 78.0)
             let slot_w = plot_w / n.to_f32()
-            let col_w = std.num.clamp<f32>(slot_w * 0.58, 28.0, 120.0)
+            let col_w = std.num.clamp<f32>(slot_w * 0.60, 38.0, 96.0)
 
             // Subtle horizontal gridlines
             for g in 1..4 {
                 let gy = base_y - col_max_h * (g.to_f32() / 3.0)
                 let _ = bloodshot.draw_panel(mut v, "grid-$g", ui.Rect.new(plot_left, gy, plot_w, 1.5), bloodshot.PanelSpec { fill: pal.rule })
             }
-            let _ = bloodshot.draw_panel(mut v, "axis", ui.Rect.new(plot_left, base_y, plot_w, 2.5), bloodshot.PanelSpec { fill: pal.ink })
+            let _ = bloodshot.draw_panel(mut v, "axis", ui.Rect.new(plot_left, base_y, plot_w, 3.0), bloodshot.PanelSpec { fill: pal.ink })
 
             for i in 0..n {
                 let r = rows[i]
-                let stagger = i.to_f32() * 0.06
-                let local_t = std.num.clamp<f32>((cc.reveal - stagger) / std.num.max<f32>(0.25, 1.0 - n.to_f32() * 0.05), 0.0, 1.0)
+                let stagger = i.to_f32() * 0.045
+                let local_t = std.num.clamp<f32>((cc.reveal - stagger) / std.num.max<f32>(0.25, 1.0 - n.to_f32() * 0.04), 0.0, 1.0)
                 let grow = bloodshot.ease_at(bloodshot.Ease.snap(), local_t)
-                let ch = std.num.max<f32>(6.0, col_max_h * (r.value / max_val) * grow)
+                let ch = std.num.max<f32>(8.0, col_max_h * (r.value / max_val) * grow)
                 let col_x = plot_left + i.to_f32() * slot_w + (slot_w - col_w) * 0.5
                 let col_y = base_y - ch
 
-                let bar_col = if r.focus { acc_col } else { lerp_col(base_bar, muted_bar, focus_u) }
-                let lbl_col = if r.focus { pal.ink } else { lerp_col(pal.ink, pal.quiet, focus_u * 0.75) }
+                let native_col = match r.custom_color {
+                    .Some(c) => c
+                    .None => if r.focus { acc_col } else { base_bar }
+                }
+                let bar_col = if r.focus { native_col } else { lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.62), focus_u) }
+                let lbl_col = if r.focus { pal.ink } else { lerp_col(pal.ink, pal.quiet, focus_u * 0.80) }
 
                 let _ = bloodshot.draw_panel(mut v, "col-$i", ui.Rect.new(col_x, col_y, col_w, ch), bloodshot.PanelSpec {
-                    radius: 8.0
+                    radius: 10.0
                     fill: bar_col
                 })
                 let val_str = format_val(r.value * grow, cc.unit)
@@ -305,27 +333,29 @@ pub fn ReadyChart.draw(
                 let lw = r.label_w_v
                 bloodshot.draw_text(mut v, mut stage, "clbl-$i", r.label, bloodshot.TextSpec {
                     x: col_x + (col_w - lw) * 0.5
-                    y: base_y + 14.0
+                    y: base_y + 16.0
                     size_pt: 22.0
                     face: DISPLAY_FONT
                     ink: lbl_col
                 })
                 if !r.verdict.is_empty() && grow > 0.7 {
-                    let vp = if focus_u > 0.01 { focus_u } else { 1.0 }
-                    let pw = r.verdict_w_v + 20.0
-                    let ph: f32 = 30.0
-                    let px = col_x + (col_w - pw) * 0.5
-                    let py = col_y - 72.0
-                    let _ = bloodshot.draw_pill(mut v, "cvp-$i", ui.Rect.new(px, py, pw, ph), bloodshot.PillSpec {
-                        fill: ui.Color { a: vp, ..pal.highlight }
-                    })
-                    bloodshot.draw_text(mut v, mut stage, "cvt-$i", r.verdict, bloodshot.TextSpec {
-                        x: px + 10.0
-                        y: py + 5.0
-                        size_pt: 18.0
-                        face: DISPLAY_FONT
-                        ink: ui.Color { a: vp, ..pal.ink }
-                    })
+                    let vp = if focus_u > 0.01 { focus_u } else { 0.0 }
+                    if vp > 0.02 {
+                        let pw = r.verdict_w_v + 20.0
+                        let ph: f32 = 30.0
+                        let px = col_x + (col_w - pw) * 0.5
+                        let py = col_y - 72.0
+                        let _ = bloodshot.draw_pill(mut v, "cvp-$i", ui.Rect.new(px, py, pw, ph), bloodshot.PillSpec {
+                            fill: ui.Color { a: vp, ..pal.highlight }
+                        })
+                        bloodshot.draw_text(mut v, mut stage, "cvt-$i", r.verdict, bloodshot.TextSpec {
+                            x: px + 10.0
+                            y: py + 5.0
+                            size_pt: 18.0
+                            face: DISPLAY_FONT
+                            ink: ui.Color { a: vp, ..pal.ink }
+                        })
+                    }
                 }
             }
         }

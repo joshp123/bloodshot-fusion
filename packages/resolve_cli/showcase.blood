@@ -26,7 +26,7 @@ impl bloodshot.Painter for ShowcaseRig {
     fn draw(rig: ShowcaseRig, _sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         let root = v.style(ui.Style { bg: rig.ground })
         v.stack("frame", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            rig.ready.draw(rig.icons, rig.scroll, rig.scroll_vel, mut stage, mut v)
+            rig.ready.draw(rig.icons, rig.scroll, rig.scroll_vel, 0.0, design.tweet_highlight_color(0i32), mut stage, mut v)
             if !rig.label.is_empty() {
                 let bar = ui.Rect.new(120.0, 962.0, 1680.0, 74.0)
                 let _ = bloodshot.draw_panel(mut v, "hud-bg", bar, bloodshot.PanelSpec {

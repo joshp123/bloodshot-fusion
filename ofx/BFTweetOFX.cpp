@@ -316,6 +316,9 @@ public:
         _includeNote = fetchBooleanParam("IncludeNote");
         _showViews = fetchBooleanParam("ShowViews");
         _scroll = fetchDoubleParam("Scroll");
+        _highlightPhrase = fetchStringParam("HighlightPhrase");
+        _highlightProgress = fetchDoubleParam("HighlightProgress");
+        _highlightAccent = fetchChoiceParam("HighlightAccent");
         _colorSpace = fetchChoiceParam("ColorSpace");
         _compositeOver = fetchBooleanParam("CompositeOverInput");
     }
@@ -348,6 +351,16 @@ public:
             const double scrollPrev = _scroll->getValueAtTime(p_Args.time - 0.5);
             const double scrollNext = _scroll->getValueAtTime(p_Args.time + 0.5);
             const double scrollVel = scrollNext - scrollPrev;
+            std::string hlPhrase;
+            _highlightPhrase->getValueAtTime(p_Args.time, hlPhrase);
+            std::string hlClean;
+            hlClean.reserve(hlPhrase.size());
+            for (char c : hlPhrase) {
+                if (c != '\r' && c != '\n') hlClean.push_back(c);
+            }
+            const double hlProg = _highlightProgress->getValueAtTime(p_Args.time);
+            int hlAcc = 0;
+            _highlightAccent->getValueAtTime(p_Args.time, hlAcc);
             _colorSpace->getValueAtTime(p_Args.time, tp.colorSpace);
             tp.compositeOver = _compositeOver->getValueAtTime(p_Args.time) ? 1 : 0;
 
@@ -368,7 +381,10 @@ public:
                << "include_community_note=" << (incNote ? "true" : "false") << "\n"
                << "show_view_metrics=" << (showViews ? "true" : "false") << "\n"
                << "scroll=" << scroll << "\n"
-               << "scroll_vel=" << scrollVel << "\n";
+               << "scroll_vel=" << scrollVel << "\n"
+               << "highlight_phrase=" << hlClean << "\n"
+               << "highlight_progress=" << hlProg << "\n"
+               << "highlight_accent=" << hlAcc << "\n";
             tp.controls = ss.str();
 
             proc.setDstImg(dst.get());
@@ -401,6 +417,9 @@ private:
     OFX::BooleanParam* _includeNote;
     OFX::BooleanParam* _showViews;
     OFX::DoubleParam* _scroll;
+    OFX::StringParam* _highlightPhrase;
+    OFX::DoubleParam* _highlightProgress;
+    OFX::ChoiceParam* _highlightAccent;
     OFX::ChoiceParam* _colorSpace;
     OFX::BooleanParam* _compositeOver;
 };
@@ -474,6 +493,16 @@ public:
         addDbl("PosY", "Position Y (px)", -90.0, -540.0, 540.0);
         addDbl("Corners", "Corner Radius (px)", 18.0, 0.0, 48.0);
         addDbl("Scroll", "Scroll (0-1)", 0.0, 0.0, 1.0);
+        addStr("HighlightPhrase", "Highlight Phrase", "");
+        addDbl("HighlightProgress", "Highlight Wipe (0-1)", 1.0, 0.0, 1.0);
+        auto* ha = p_Desc.defineChoiceParam("HighlightAccent");
+        ha->setLabels("Highlight Colour", "Highlight Colour", "Highlight Colour");
+        ha->appendOption("Electric Lime");
+        ha->appendOption("Amber Yellow");
+        ha->appendOption("Soft Blue");
+        ha->appendOption("Coral");
+        ha->setDefault(0);
+        page->addChild(*ha);
 
         addBool("IncludeQuote", "Show Quoted Tweet", true);
         addBool("IncludePicture", "Show Picture", true);

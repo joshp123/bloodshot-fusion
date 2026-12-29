@@ -9,6 +9,8 @@ pub struct CardRig {
     pub icons: tweet.Icons
     pub scroll: f32
     pub scroll_vel: f32
+    pub highlight_progress: f32
+    pub highlight_color: ui.Color
     pub ground: Option<ui.Color>
 }
 
@@ -16,7 +18,7 @@ impl bloodshot.Painter for CardRig {
     fn draw(rig: CardRig, _sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         let root = v.style(ui.Style { bg: rig.ground })
         v.stack("frame", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            rig.ready.draw(rig.icons, rig.scroll, rig.scroll_vel, mut stage, mut v)
+            rig.ready.draw(rig.icons, rig.scroll, rig.scroll_vel, rig.highlight_progress, rig.highlight_color, mut stage, mut v)
         }
     }
 }
@@ -111,7 +113,7 @@ priv fn open_session(
         audio: []
         images: images.clone()
         fonts: fonts.clone()
-        rig: CardRig { ready: ready.clone(), icons: assets.icons.clone(), scroll: 0.0, scroll_vel: 0.0, ground: .None }
+        rig: CardRig { ready: ready.clone(), icons: assets.icons.clone(), scroll: 0.0, scroll_vel: 0.0, highlight_progress: 0.0, highlight_color: tweet_highlight_color(0i32), ground: .None }
     }
     let reader = bloodshot.SceneReader.open(scene, spec)?
     TweetSession {
@@ -143,6 +145,7 @@ priv fn card_layout_eq(a: TweetCard, b: TweetCard) -> bool {
         && a.include_picture == b.include_picture
         && a.include_community_note == b.include_community_note
         && a.show_view_metrics == b.show_view_metrics
+        && a.highlight_phrase == b.highlight_phrase
 }
 
 /// Open a cached Bloodshot tweet renderer session. Returns opaque handle (> 0) or 0 on error.
@@ -246,7 +249,15 @@ pub fn bf_tweet_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
                     audio: []
                     images: images.clone()
                     fonts: fonts.clone()
-                    rig: CardRig { ready: mut_ready.clone(), icons: icons.clone(), scroll: q_card.scroll, scroll_vel: q_card.scroll_vel, ground }
+                    rig: CardRig {
+                        ready: mut_ready.clone()
+                        icons: icons.clone()
+                        scroll: q_card.scroll
+                        scroll_vel: q_card.scroll_vel
+                        highlight_progress: q_card.highlight_progress
+                        highlight_color: tweet_highlight_color(q_card.highlight_accent)
+                        ground
+                    }
                 }
                 if need_reopen {
                     let old_r = move mut_reader

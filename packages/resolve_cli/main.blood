@@ -260,6 +260,12 @@ pub fn run(args: Vec<str>) -> u8 needs {
                 fail bloodshot.err(.Cli, "proof-taxes requires --posts and --fonts")
             }
             run_resolve_taxes_proof(posts, fonts, deliver)?
+        } else if sub == "apply" {
+            let spec = arg_value(args, "--spec", "")
+            if spec.is_empty() {
+                fail bloodshot.err(.Cli, "apply requires --spec <manifest.json>")
+            }
+            apply_manifest(spec)?
         } else if sub == "proof-design-system" {
             let posts = arg_value(args, "--posts", "")
             let fonts = arg_value(args, "--fonts", "")

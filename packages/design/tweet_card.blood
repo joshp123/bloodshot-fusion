@@ -27,6 +27,24 @@ pub struct TweetCard {
     pub scroll: f32 = 0.0
     /// Instantaneous normalized scroll velocity (delta scroll per frame) for 180-degree motion blur.
     pub scroll_vel: f32 = 0.0
+    /// Optional word-locked phrase to highlight inside main text, embedded quote text, or note.
+    pub highlight_phrase: str = ""
+    /// Keyframeable 0.0..1.0 animated wipe progress for the phrase highlight.
+    pub highlight_progress: f32 = 1.0
+    /// 0 = Electric Lime, 1 = Amber Yellow, 2 = Soft Blue, 3 = Coral
+    pub highlight_accent: i32 = 0i32
+}
+
+pub fn tweet_highlight_color(idx: i32) -> ui.Color {
+    if idx == 1i32 {
+        ui.Color.srgb(255u8, 226u8, 74u8, 0.78)
+    } else if idx == 2i32 {
+        ui.Color.srgb(96u8, 165u8, 250u8, 0.42)
+    } else if idx == 3i32 {
+        ui.Color.srgb(255u8, 119u8, 75u8, 0.50)
+    } else {
+        ui.Color.srgb(202u8, 255u8, 56u8, 0.78)
+    }
 }
 
 /// Laid-out card ready to paint at any scroll fraction.
@@ -96,7 +114,7 @@ pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.Pict
         community_note: card.include_community_note
         view_metrics: card.show_view_metrics
     }
-    let laid = tweet.lay_out(post, col_css, inc, mut shelf)
+    let laid = tweet.lay_out(post, col_css, inc, card.highlight_phrase, mut shelf)
 
     let card_w = laid.width * scale
     let full_h = laid.height * scale
@@ -126,6 +144,8 @@ pub fn ReadyCard.draw(
     icons: tweet.Icons,
     scroll_frac: f32,
     scroll_vel: f32,
+    highlight_progress: f32,
+    highlight_color: ui.Color,
     mut stage: bloodshot.Stage,
     mut v: ui.View<bloodshot.PreviewMsg>,
 ) {
@@ -141,7 +161,7 @@ pub fn ReadyCard.draw(
     let raw_blur = -scroll_vel * rc.scroll_range_css * rc.scale * px_scale * 0.28
     let blur_px = std.num.clamp<f32>(raw_blur, -26.0, 26.0)
     rc.look.paint_card(mut stage, mut v, rc.paper, 1.0, more_below, blur_px) { mut stage, mut v =>
-        rc.laid.draw(mut stage, mut v, icons, "tweet", rc.paper, scroll_css, rc.scale)
+        rc.laid.draw(mut stage, mut v, icons, "tweet", rc.paper, scroll_css, rc.scale, highlight_progress, highlight_color)
     }
 }
 
@@ -162,6 +182,9 @@ pub fn parse_controls(mut p: bloodshot.FilmParams) -> TweetCard fails { bloodsho
     let views = p.boolean(bloodshot.BoolParam { name: "show_view_metrics", initial: true })?
     let scroll = p.float(bloodshot.FloatParam { name: "scroll", domain: .Edit, initial: 0.0, min: 0.0, max: 1.0 })?
     let scroll_vel = p.float(bloodshot.FloatParam { name: "scroll_vel", domain: .Edit, initial: 0.0, min: -10.0, max: 10.0 })?
+    let highlight_phrase = p.text(bloodshot.TextParam { name: "highlight_phrase", initial: "", max_bytes: 512 })?
+    let highlight_progress = p.float(bloodshot.FloatParam { name: "highlight_progress", domain: .Edit, initial: 1.0, min: 0.0, max: 1.0 })?
+    let highlight_accent = p.float(bloodshot.FloatParam { name: "highlight_accent", domain: .Look, initial: 0.0, min: 0.0, max: 3.0 })?
 
     TweetCard {
         url
@@ -179,5 +202,8 @@ pub fn parse_controls(mut p: bloodshot.FilmParams) -> TweetCard fails { bloodsho
         show_view_metrics: views
         scroll: scroll.to_f32()
         scroll_vel: scroll_vel.to_f32()
+        highlight_phrase
+        highlight_progress: highlight_progress.to_f32()
+        highlight_accent: highlight_accent.to_i32()
     }
 }

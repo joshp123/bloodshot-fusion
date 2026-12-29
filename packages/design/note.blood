@@ -1,21 +1,23 @@
 /// Layer 1 + Layer 2 Standalone Overlay / Aside / Camera Highlight primitive (`BF Note`).
 /// Transparent overlay over live camera footage or slides:
-/// - Role 0: Editorial Aside Pill (bold punchline/callout pill)
-/// - Role 1: Section Label / Kicker tag (clean rectangular tag + optional subtext)
-/// - Role 2: Camera Callout Box (rounded highlight outline for pointing at objects on camera)
+/// - Role 0: Sticker Aside (outlined display lettering with optional tilt & hard offset shadow)
+/// - Role 1: Sticker Label / Source (upright outlined display lettering)
+/// - Role 2: Camera Callout Box (rounded highlight outline + optional floating tag)
+/// - Role 3: Solid Pill Card (clean rounded pill card + optional subtext)
 namespace design
 
 pub struct NoteOverlay {
     pub text: str = "Key takeaway"
     pub subtext: str = ""
-    /// 0 = Aside Pill, 1 = Section Label, 2 = Camera Highlight Box
+    /// 0 = Sticker Aside, 1 = Sticker Label, 2 = Camera Callout Box, 3 = Solid Pill Card
     pub role: i32 = 0i32
     pub pos_x: f32 = 0.0
-    pub pos_y: f32 = -360.0
+    pub pos_y: f32 = -220.0
     pub box_width: f32 = 520.0
     pub box_height: f32 = 220.0
-    pub text_size: f32 = 40.0
+    pub text_size: f32 = 56.0
     pub corners: f32 = 18.0
+    pub tilt_deg: f32 = -2.0
     pub theme: i32 = 3i32
     pub progress: f32 = 1.0
 }
@@ -23,13 +25,14 @@ pub struct NoteOverlay {
 pub fn parse_note_controls(mut p: bloodshot.FilmParams) -> NoteOverlay fails { bloodshot.Error } {
     let text = p.text(bloodshot.TextParam { name: "text", initial: "Key takeaway", max_bytes: 256 })?
     let subtext = p.text(bloodshot.TextParam { name: "subtext", initial: "", max_bytes: 256 })?
-    let role = p.float(bloodshot.FloatParam { name: "role", domain: .Look, initial: 0.0, min: 0.0, max: 2.0 })?
+    let role = p.float(bloodshot.FloatParam { name: "role", domain: .Look, initial: 0.0, min: 0.0, max: 3.0 })?
     let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: 0.0, min: -960.0, max: 960.0 })?
-    let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: -360.0, min: -540.0, max: 540.0 })?
+    let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: -220.0, min: -540.0, max: 540.0 })?
     let box_width = p.float(bloodshot.FloatParam { name: "box_width", domain: .Look, initial: 520.0, min: 80.0, max: 1840.0 })?
     let box_height = p.float(bloodshot.FloatParam { name: "box_height", domain: .Look, initial: 220.0, min: 60.0, max: 1020.0 })?
-    let text_size = p.float(bloodshot.FloatParam { name: "text_size", domain: .Look, initial: 40.0, min: 18.0, max: 96.0 })?
+    let text_size = p.float(bloodshot.FloatParam { name: "text_size", domain: .Look, initial: 56.0, min: 18.0, max: 120.0 })?
     let corners = p.float(bloodshot.FloatParam { name: "corners", domain: .Look, initial: 18.0, min: 0.0, max: 60.0 })?
+    let tilt_deg = p.float(bloodshot.FloatParam { name: "tilt_deg", domain: .Look, initial: -2.0, min: -15.0, max: 15.0 })?
     let theme = p.float(bloodshot.FloatParam { name: "theme", domain: .Look, initial: 3.0, min: 0.0, max: 4.0 })?
     let progress = p.float(bloodshot.FloatParam { name: "progress", domain: .Edit, initial: 1.0, min: 0.0, max: 1.0 })?
 
@@ -42,6 +45,7 @@ pub fn parse_note_controls(mut p: bloodshot.FilmParams) -> NoteOverlay fails { b
         box_height: box_height.to_f32()
         text_size: text_size.to_f32()
         corners: corners.to_f32()
+        tilt_deg: tilt_deg.to_f32()
         theme: theme.to_i32()
         progress: progress.to_f32()
     }
@@ -49,17 +53,28 @@ pub fn parse_note_controls(mut p: bloodshot.FilmParams) -> NoteOverlay fails { b
 
 pub struct ReadyNote {
     pub overlay: NoteOverlay
+    pub lines: Vec<str>
+    pub line_ws: Vec<f32>
     pub text_w: f32
     pub sub_w: f32
     pub tag_w: f32
 }
 
 pub fn NoteOverlay.layout(no: NoteOverlay) -> ReadyNote needs { bloodshot.TextHost } {
+    let clean = no.text.replace("\\n", "\n")
+    let lines: Vec<str> = []
+    let line_ws: Vec<f32> = []
+    let max_w: f32 = 0.0
+    for ln in clean.split("\n") {
+        let w = if ln.is_empty() { 0.0 } else { bloodshot.exact_advance(ln, no.text_size, DISPLAY_FONT) }
+        max_w = std.num.max<f32>(max_w, w)
+        lines.push(ln.clone())
+        line_ws.push(w)
+    }
     let sub_size = no.text_size * 0.58
-    let text_w = if no.text.is_empty() { 0.0 } else { bloodshot.exact_advance(no.text, no.text_size, DISPLAY_FONT) }
     let sub_w = if no.subtext.is_empty() { 0.0 } else { bloodshot.exact_advance(no.subtext, sub_size, tweet.CHIRP) }
-    let tag_w = if no.text.is_empty() { 0.0 } else { bloodshot.exact_advance(no.text, no.text_size * 0.7, DISPLAY_FONT) }
-    ReadyNote { overlay: no.clone(), text_w, sub_w, tag_w }
+    let tag_w = if clean.is_empty() { 0.0 } else { bloodshot.exact_advance(clean, no.text_size * 0.7, DISPLAY_FONT) }
+    ReadyNote { overlay: no.clone(), lines, line_ws, text_w: max_w, sub_w, tag_w }
 }
 
 pub fn ReadyNote.draw(
@@ -75,13 +90,66 @@ pub fn ReadyNote.draw(
     let cx = FRAME_W * 0.5 + no.pos_x
     let cy = FRAME_H * 0.5 + no.pos_y
 
+    if no.role == 0i32 || no.role == 1i32 {
+        // Role 0 (Sticker Aside, tilted + hard offset shadow) or Role 1 (Sticker Label, upright).
+        // Uses Bloodshot's GPU dilated DropShadow (radius=0, spread>0) for crisp vector-grade ink outline.
+        let line_h = no.text_size * 1.06
+        let total_h = rn.lines.len().to_f32() * line_h
+        let start_y = cy - total_h * 0.5
+        let rise = (1.0 - p) * 24.0
+        let rot = if no.role == 0i32 { no.tilt_deg } else { 0.0 }
+        let px_scale = stage.output.scale.factor().to_f32()
+        let outline_px = std.num.clamp<f32>(no.text_size * 0.065 * px_scale, 3.0, 11.0)
+        let ink_col = ui.Color.srgb(11u8, 11u8, 29u8, 1.0)
+
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+            ty: rise
+            rotate_deg: rot
+            anchor_x: cx
+            anchor_y: cy
+            opacity: p
+        })
+        stage.bleed_begin(v)
+        for i in 0..rn.lines.len() {
+            let ln = rn.lines[i]
+            if !ln.is_empty() {
+                bloodshot.draw_text(mut v, mut stage, "st-$i", ln, bloodshot.TextSpec {
+                    x: cx - rn.line_ws[i] * 0.5
+                    y: start_y + i.to_f32() * line_h
+                    size_pt: no.text_size
+                    face: DISPLAY_FONT
+                    ink: pal.paper
+                })
+            }
+        }
+        stage.bleed_end(v)
+        stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+            radius_px: 0.0
+            spread_px: outline_px
+            dx_px: 0.0
+            dy_px: 0.0
+            tint: ink_col
+        }))
+        if no.role == 0i32 {
+            stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+                radius_px: 0.0
+                spread_px: 0.0
+                dx_px: 6.0 * px_scale
+                dy_px: 11.0 * px_scale
+                tint: ink_col
+            }))
+        }
+        stage.layer_end(v)
+        return
+    }
+
     if no.role == 2i32 {
         // Role 2: Camera highlight outline box + optional floating label above it.
         let rect = ui.Rect.new(cx - no.box_width * 0.5, cy - no.box_height * 0.5, no.box_width, no.box_height)
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: p })
         let _ = bloodshot.draw_panel(mut v, "nt-box", rect, bloodshot.PanelSpec {
             radius: no.corners
-            fill: ui.Color { a: 0.08, ..pal.paper }
+            fill: ui.Color { a: 0.06, ..pal.paper }
             border: pal.paper
             border_w: 6.0
         })
@@ -102,12 +170,12 @@ pub fn ReadyNote.draw(
         return
     }
 
-    // Role 0 (Aside Pill) or Role 1 (Section Label)
+    // Role 3: Solid Pill Card
     let sub_size = no.text_size * 0.58
     let tw = rn.text_w
     let sw = rn.sub_w
-    let pad_x: f32 = if no.role == 0i32 { 40.0 } else { 32.0 }
-    let pad_y: f32 = if no.role == 0i32 { 20.0 } else { 18.0 }
+    let pad_x: f32 = 40.0
+    let pad_y: f32 = 20.0
     let w = std.num.max<f32>(tw, sw) + 2.0 * pad_x
     let h = if no.subtext.is_empty() {
         no.text_size + 2.0 * pad_y
@@ -116,7 +184,7 @@ pub fn ReadyNote.draw(
     }
     let rise = (1.0 - p) * 28.0
     let rect = ui.Rect.new(cx - w * 0.5, cy - h * 0.5 + rise, w, h)
-    let rad = if no.role == 0i32 { h * 0.5 } else { no.corners }
+    let rad = h * 0.5
 
     let look = Look { card_paper: pal.paper, corners: rad, shadow_radius: 16.0 }
     look.paint_card(mut stage, mut v, rect, p, false, 0.0) { mut stage, mut v =>

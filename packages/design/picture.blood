@@ -85,13 +85,15 @@ pub struct ReadyPicture {
     pub card: PictureCard
     pub mips: tweet.MipSet
     pub highlight_label_w: f32
+    pub title_w: f32
     pub credit_w: f32
 }
 
 pub fn PictureCard.layout(pc: PictureCard, mips: tweet.MipSet) -> ReadyPicture needs { bloodshot.TextHost } {
     let highlight_label_w = if pc.highlight_label.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.highlight_label, 24.0, DISPLAY_FONT) }
+    let title_w = if pc.title.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.title, 28.0, DISPLAY_FONT) }
     let credit_w = if pc.credit.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.credit, 20.0, tweet.CHIRP) }
-    ReadyPicture { card: pc.clone(), mips, highlight_label_w, credit_w }
+    ReadyPicture { card: pc.clone(), mips, highlight_label_w, title_w, credit_w }
 }
 
 pub fn ReadyPicture.draw(
@@ -104,10 +106,13 @@ pub fn ReadyPicture.draw(
     let pal = palette_by_index(pc.theme)
     let (acc_col, acc_ink) = accent_by_index(pc.accent)
     let has_header = !pc.title.is_empty() || !pc.credit.is_empty()
-    let header_h: f32 = if has_header { 66.0 } else { 0.0 }
-
     let nat_w = std.num.max<f32>(1.0, mips.native_w)
     let nat_h = std.num.max<f32>(1.0, mips.native_h)
+    let est_avail_h = std.num.max<f32>(120.0, pc.max_height - if has_header { 66.0 } else { 0.0 })
+    let est_w = std.num.max<f32>(nat_w * std.num.min<f32>(pc.box_width / nat_w, est_avail_h / nat_h), if has_header { std.num.min<f32>(pc.box_width, 520.0) } else { 1.0 })
+    let stack_header = !pc.title.is_empty() && !pc.credit.is_empty() && est_w < rp.title_w + rp.credit_w + 84.0
+    let header_h: f32 = if !has_header { 0.0 } else if stack_header { 94.0 } else { 66.0 }
+
     let avail_h = std.num.max<f32>(120.0, pc.max_height - header_h)
     let fit_scale = std.num.min<f32>(pc.box_width / nat_w, avail_h / nat_h)
     let img_fit_w = nat_w * fit_scale
@@ -242,7 +247,7 @@ pub fn ReadyPicture.draw(
         if !pc.title.is_empty() {
             bloodshot.draw_text(mut v, mut stage, "pic-title", pc.title, bloodshot.TextSpec {
                 x: card.x + 28.0
-                y: card.y + 18.0
+                y: card.y + if stack_header { 16.0 } else { 18.0 }
                 size_pt: 28.0
                 face: DISPLAY_FONT
                 ink: pal.ink
@@ -251,8 +256,8 @@ pub fn ReadyPicture.draw(
         if !pc.credit.is_empty() {
             let cw = rp.credit_w
             bloodshot.draw_text(mut v, mut stage, "pic-credit", pc.credit, bloodshot.TextSpec {
-                x: card.x + card.w - cw - 28.0
-                y: card.y + 23.0
+                x: if stack_header { card.x + 28.0 } else { card.x + card.w - cw - 28.0 }
+                y: card.y + if stack_header { 54.0 } else { 23.0 }
                 size_pt: 20.0
                 face: tweet.CHIRP
                 ink: pal.quiet

@@ -78,7 +78,7 @@ priv fn open_graphic_session(
 ) -> GraphicSession needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
     let fonts = register_design_fonts(fonts_dir)
     let shelf = tweet.PictureShelf { images: [] }
-    let mips = if kind == "picture" && !asset_path.is_empty() {
+    let mips = if (kind == "picture" || kind == "speaker") && !asset_path.is_empty() {
         shelf.mip_slot(asset_path)
     } else {
         tweet.MipSet { full: 0u32, half: 0u32, quarter: 0u32, native_w: 1920.0, native_h: 1080.0 }
@@ -95,7 +95,7 @@ priv fn open_graphic_session(
     } else if kind == "passage" {
         .Passage { ready: (PassageCard {}).layout() }
     } else if kind == "speaker" {
-        .Speaker { ready: (SpeakerBadge {}).layout() }
+        .Speaker { ready: (SpeakerBadge { badge_image: asset_path.clone() }).layout(mips) }
     } else {
         .Note { ready: (NoteOverlay {}).layout() }
     }
@@ -175,7 +175,7 @@ pub fn bf_graphic_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
             } else if kind == "passage" {
                 .Passage { ready: parse_passage_controls(mut p)?.layout() }
             } else if kind == "speaker" {
-                .Speaker { ready: parse_speaker_controls(mut p)?.layout() }
+                .Speaker { ready: parse_speaker_controls(mut p)?.layout(mips) }
             } else {
                 .Note { ready: parse_note_controls(mut p)?.layout() }
             }

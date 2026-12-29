@@ -475,8 +475,10 @@ public:
     explicit BFSpeakerEffect(OfxImageEffectHandle h) : OFX::ImageEffect(h) {
         _dst = fetchClip(kOfxImageEffectOutputClipName); _src = fetchClip(kOfxImageEffectSimpleSourceClipName);
         _fonts = fetchStringParam("FontsDir"); _name = fetchStringParam("Name"); _handle = fetchStringParam("Handle");
+        _badge = fetchStringParam("BadgeImage");
         _side = fetchChoiceParam("Side"); _px = fetchDoubleParam("PosX"); _py = fetchDoubleParam("PosY");
-        _ts = fetchDoubleParam("TextSize"); _corners = fetchDoubleParam("Corners"); _theme = fetchChoiceParam("Theme");
+        _ts = fetchDoubleParam("TextSize"); _corners = fetchDoubleParam("Corners"); _tilt = fetchDoubleParam("TiltDeg");
+        _theme = fetchChoiceParam("Theme");
         _prog = fetchDoubleParam("Progress"); _cs = fetchChoiceParam("ColorSpace"); _over = fetchBooleanParam("CompositeOverInput");
     }
     void render(const OFX::RenderArguments& a) override {
@@ -485,21 +487,24 @@ public:
         std::unique_ptr<OFX::Image> src(_src ? _src->fetchImage(a.time) : nullptr);
         GraphicRenderParams gp; gp.kind = "speaker";
         _fonts->getValueAtTime(a.time, gp.fontsDir);
+        _badge->getValueAtTime(a.time, gp.assetPath);
         std::string name, handle; int side = 0, theme = 1;
         _name->getValueAtTime(a.time, name); _handle->getValueAtTime(a.time, handle);
         _side->getValueAtTime(a.time, side); _theme->getValueAtTime(a.time, theme);
         _cs->getValueAtTime(a.time, gp.colorSpace); gp.compositeOver = _over->getValueAtTime(a.time) ? 1 : 0;
         std::ostringstream ss; ss.precision(6);
-        ss << "name=" << sanitizeLineVal(name) << "\nhandle=" << sanitizeLineVal(handle) << "\nside=" << side
+        ss << "name=" << sanitizeLineVal(name) << "\nhandle=" << sanitizeLineVal(handle)
+           << "\nbadge_image=" << sanitizeLineVal(gp.assetPath) << "\nside=" << side
            << "\npos_x=" << _px->getValueAtTime(a.time) << "\npos_y=" << _py->getValueAtTime(a.time)
            << "\ntext_size=" << _ts->getValueAtTime(a.time) << "\ncorners=" << _corners->getValueAtTime(a.time)
+           << "\ntilt_deg=" << _tilt->getValueAtTime(a.time)
            << "\ntheme=" << theme << "\nprogress=" << _prog->getValueAtTime(a.time) << "\n";
         gp.controls = ss.str();
         proc.setDstImg(dst.get()); proc.setSrcImg(src.get()); proc.setGPURenderArgs(a); proc.setRenderWindow(a.renderWindow); proc.setParams(gp); proc.process();
     }
 private:
-    OFX::Clip *_dst, *_src; OFX::StringParam *_fonts, *_name, *_handle;
-    OFX::DoubleParam *_px, *_py, *_ts, *_corners, *_prog; OFX::ChoiceParam *_side, *_theme, *_cs; OFX::BooleanParam *_over;
+    OFX::Clip *_dst, *_src; OFX::StringParam *_fonts, *_name, *_handle, *_badge;
+    OFX::DoubleParam *_px, *_py, *_ts, *_corners, *_tilt, *_prog; OFX::ChoiceParam *_side, *_theme, *_cs; OFX::BooleanParam *_over;
 };
 
 class BFSpeakerFactory : public OFX::PluginFactoryHelper<BFSpeakerFactory> {
@@ -509,9 +514,11 @@ public:
     void describeInContext(OFX::ImageEffectDescriptor& d, OFX::ContextEnum) override {
         auto* pg = setupCommonClipsAndPage(d);
         addStr(d, pg, "FontsDir", "Fonts Folder", ""); addStr(d, pg, "Name", "Name", "Speaker"); addStr(d, pg, "Handle", "Handle / Role", "@handle");
+        addStr(d, pg, "BadgeImage", "Sticker Badge PNG", "");
         auto* s = d.defineChoiceParam("Side"); s->setLabels("Anchor Side", "Anchor Side", "Anchor Side"); s->appendOption("Left"); s->appendOption("Right"); s->setDefault(0); pg->addChild(*s);
         addDbl(d, pg, "PosX", "Position X (px)", -680, -920, 920); addDbl(d, pg, "PosY", "Position Y (px)", 340, -500, 500);
-        addDbl(d, pg, "TextSize", "Text Size (px)", 40, 20, 72); addDbl(d, pg, "Corners", "Corner Radius (px)", 16, 0, 40);
+        addDbl(d, pg, "TextSize", "Text Size (px)", 40, 20, 96); addDbl(d, pg, "Corners", "Corner Radius (px)", 16, 0, 40);
+        addDbl(d, pg, "TiltDeg", "Tilt Angle (deg)", 0, -15, 15);
         addThemeChoice(d, pg, 1); addDbl(d, pg, "Progress", "Reveal (0-1)", 1.0, 0.0, 1.0); addOutputParams(d, pg);
     }
     OFX::ImageEffect* createInstance(OfxImageEffectHandle h, OFX::ContextEnum) override { return new BFSpeakerEffect(h); }
@@ -527,7 +534,8 @@ public:
         _fonts = fetchStringParam("FontsDir"); _text = fetchStringParam("Text"); _sub = fetchStringParam("Subtext");
         _role = fetchChoiceParam("Role"); _px = fetchDoubleParam("PosX"); _py = fetchDoubleParam("PosY");
         _bw = fetchDoubleParam("BoxWidth"); _bh = fetchDoubleParam("BoxHeight"); _ts = fetchDoubleParam("TextSize");
-        _corners = fetchDoubleParam("Corners"); _theme = fetchChoiceParam("Theme"); _prog = fetchDoubleParam("Progress");
+        _corners = fetchDoubleParam("Corners"); _tilt = fetchDoubleParam("TiltDeg");
+        _theme = fetchChoiceParam("Theme"); _prog = fetchDoubleParam("Progress");
         _cs = fetchChoiceParam("ColorSpace"); _over = fetchBooleanParam("CompositeOverInput");
     }
     void render(const OFX::RenderArguments& a) override {
@@ -545,26 +553,30 @@ public:
            << "\npos_x=" << _px->getValueAtTime(a.time) << "\npos_y=" << _py->getValueAtTime(a.time)
            << "\nbox_width=" << _bw->getValueAtTime(a.time) << "\nbox_height=" << _bh->getValueAtTime(a.time)
            << "\ntext_size=" << _ts->getValueAtTime(a.time) << "\ncorners=" << _corners->getValueAtTime(a.time)
+           << "\ntilt_deg=" << _tilt->getValueAtTime(a.time)
            << "\ntheme=" << theme << "\nprogress=" << _prog->getValueAtTime(a.time) << "\n";
         gp.controls = ss.str();
         proc.setDstImg(dst.get()); proc.setSrcImg(src.get()); proc.setGPURenderArgs(a); proc.setRenderWindow(a.renderWindow); proc.setParams(gp); proc.process();
     }
 private:
     OFX::Clip *_dst, *_src; OFX::StringParam *_fonts, *_text, *_sub;
-    OFX::DoubleParam *_px, *_py, *_bw, *_bh, *_ts, *_corners, *_prog; OFX::ChoiceParam *_role, *_theme, *_cs; OFX::BooleanParam *_over;
+    OFX::DoubleParam *_px, *_py, *_bw, *_bh, *_ts, *_corners, *_tilt, *_prog; OFX::ChoiceParam *_role, *_theme, *_cs; OFX::BooleanParam *_over;
 };
 
 class BFNoteFactory : public OFX::PluginFactoryHelper<BFNoteFactory> {
 public:
     BFNoteFactory() : OFX::PluginFactoryHelper<BFNoteFactory>("com.bloodshotfusion.BFNote", 1, 0) {}
-    void describe(OFX::ImageEffectDescriptor& d) override { setupCommonDesc(d, "BF Bloodshot Note", "Native Bloodshot editorial aside pill, section label, or camera highlight box"); }
+    void describe(OFX::ImageEffectDescriptor& d) override { setupCommonDesc(d, "BF Bloodshot Note", "Native Bloodshot editorial sticker aside, label, camera box, or pill card"); }
     void describeInContext(OFX::ImageEffectDescriptor& d, OFX::ContextEnum) override {
         auto* pg = setupCommonClipsAndPage(d);
         addStr(d, pg, "FontsDir", "Fonts Folder", ""); addStr(d, pg, "Text", "Text", "Key takeaway"); addStr(d, pg, "Subtext", "Subtext", "");
-        auto* r = d.defineChoiceParam("Role"); r->setLabels("Role", "Role", "Role"); r->appendOption("Aside Pill"); r->appendOption("Section Label"); r->appendOption("Camera Highlight Box"); r->setDefault(0); pg->addChild(*r);
-        addDbl(d, pg, "PosX", "Position X (px)", 0, -960, 960); addDbl(d, pg, "PosY", "Position Y (px)", -360, -540, 540);
+        auto* r = d.defineChoiceParam("Role"); r->setLabels("Role", "Role", "Role");
+        r->appendOption("Sticker Aside"); r->appendOption("Sticker Label"); r->appendOption("Camera Highlight Box"); r->appendOption("Solid Pill Card");
+        r->setDefault(0); pg->addChild(*r);
+        addDbl(d, pg, "PosX", "Position X (px)", 0, -960, 960); addDbl(d, pg, "PosY", "Position Y (px)", -220, -540, 540);
         addDbl(d, pg, "BoxWidth", "Box Width (px)", 520, 80, 1840); addDbl(d, pg, "BoxHeight", "Box Height (px)", 220, 60, 1020);
-        addDbl(d, pg, "TextSize", "Text Size (px)", 40, 18, 96); addDbl(d, pg, "Corners", "Corner Radius (px)", 18, 0, 60);
+        addDbl(d, pg, "TextSize", "Text Size (px)", 56, 18, 120); addDbl(d, pg, "Corners", "Corner Radius (px)", 18, 0, 60);
+        addDbl(d, pg, "TiltDeg", "Tilt Angle (deg)", -2, -15, 15);
         addThemeChoice(d, pg, 3); addDbl(d, pg, "Progress", "Reveal (0-1)", 1.0, 0.0, 1.0); addOutputParams(d, pg);
     }
     OFX::ImageEffect* createInstance(OfxImageEffectHandle h, OFX::ContextEnum) override { return new BFNoteEffect(h); }

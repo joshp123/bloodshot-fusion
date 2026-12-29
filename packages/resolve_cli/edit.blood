@@ -636,3 +636,159 @@ result = {"render_seconds": render_s, "render_status": status, "media_pool_clips
     say(run_resolve_script(deliver, false, 120u32)?)
     say("4/4 Done.")
 }
+
+/// Generic declarative timeline manifest applied idempotently via compiled Blood (`bf apply --spec`).
+/// Allows any private show repo or episode script to drive Resolve without baking show assets into `bloodshot-fusion`.
+@derive(std.Json)
+pub struct MediaClipSpec {
+    pub path: str
+    pub track: u32 = 1u32
+    pub at_frame: i64 = 0
+    pub duration_frames: i64 = 125
+    pub source_start: i64 = 0
+    pub source_end: i64 = 124
+}
+
+@derive(std.Json)
+pub struct GeneratorSpec {
+    pub id: str
+    pub name: str
+    pub generator: str
+    pub tool_prefix: str
+    pub track: u32 = 2u32
+    pub at_frame: i64 = 0
+    pub duration_frames: i64 = 120
+    pub inputs_json: str = "{}"
+    pub splines_json: str = "{}"
+}
+
+@derive(std.Json)
+pub struct TransitionSpec {
+    pub track: u32 = 2u32
+    pub right_clip_id: str
+    pub name: str = "BF Scroll Reveal"
+    pub duration_frames: i64 = 20
+}
+
+@derive(std.Json)
+pub struct TimelineManifest {
+    pub project: str
+    pub timeline: str = "Main"
+    pub width: i64 = 3840
+    pub height: i64 = 2160
+    pub fps: i64 = 25
+    pub total_frames: i64 = 250
+    pub create_fresh: bool = true
+    pub delete_after: bool = false
+    pub deliver_dir: str = ""
+    pub deliver_name: str = ""
+    pub media_clips: Vec<MediaClipSpec> = []
+    pub generators: Vec<GeneratorSpec> = []
+    pub transitions: Vec<TransitionSpec> = []
+}
+
+pub fn apply_manifest(spec_path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
+    let raw = try { std.sys.Fs.read_text(spec_path)? } catch {
+        _ => fail bloodshot.err(.Io, "cannot read manifest at $spec_path")
+    }
+    let m = try { std.json.decode<TimelineManifest>(raw)? } catch {
+        _ => fail bloodshot.err(.InvalidInput, "invalid TimelineManifest JSON at $spec_path")
+    }
+
+    if m.create_fresh {
+        say("1/4 Creating ${m.width}x${m.height} @ ${m.fps}fps DWG timeline '${m.timeline}'...")
+        let setup = """
+pm = resolve.GetProjectManager()
+pm.DeleteProject(${std.json.encode(m.project)})
+proj = pm.CreateProject(${std.json.encode(m.project)})
+proj.SetSettings({
+    "timelineResolutionWidth": "${m.width}", "timelineResolutionHeight": "${m.height}", "timelineFrameRate": "${m.fps}",
+    "colorScienceMode": "davinciYRGBColorManagedv2", "rcmPresetMode": "Custom",
+    "colorSpaceTimeline": "DaVinci WG/Intermediate", "colorSpaceOutput": "Rec.709-A",
+})
+mp = proj.GetMediaPool()
+tl = mp.CreateEmptyTimeline(${std.json.encode(m.timeline)})
+for _ in range(4): tl.AddTrack("video")
+result = {"start0": tl.GetStartFrame(), "project": ${std.json.encode(m.project)}}
+"""
+        say(run_resolve_script(setup, false, 30u32)?)
+    }
+
+    for mc in m.media_clips {
+        let place_media = """
+proj = resolve.GetProjectManager().GetCurrentProject()
+tl = proj.GetCurrentTimeline()
+mp = proj.GetMediaPool()
+start0 = tl.GetStartFrame()
+imported = mp.ImportMedia([${std.json.encode(mc.path)}])
+assert imported and imported[0], "ImportMedia failed"
+clip = mp.AppendToTimeline([{"mediaPoolItem": imported[0], "startFrame": ${mc.source_start}, "endFrame": ${mc.source_end}, "trackIndex": ${mc.track}, "recordFrame": start0 + ${mc.at_frame}, "mediaType": 1}])[0]
+if clip.GetDuration() < ${mc.duration_frames}:
+    clip.SetEnd(start0 + ${mc.at_frame} + ${mc.duration_frames})
+result = {"media": imported[0].GetName(), "start": clip.GetStart(), "end": clip.GetEnd()}
+"""
+        say(run_resolve_script(place_media, false, 30u32)?)
+    }
+
+    say("2/4 Syncing ${m.generators.len()} native Fusion Generators via Blood sync_generator()...")
+    for g in m.generators {
+        say(sync_generator(g.id, g.name, g.generator, g.tool_prefix, g.track, g.at_frame, g.duration_frames, g.inputs_json, g.splines_json, false)?)
+    }
+
+    for tr in m.transitions {
+        let add_tr = """
+import json
+tl = resolve.GetProjectManager().GetCurrentProject().GetCurrentTimeline()
+target_id = ${std.json.encode(tr.right_clip_id)}
+right = None
+for it in (tl.GetItemListInTrack("video", ${tr.track}) or []):
+    for ci in range(1, (it.GetFusionCompCount() or 0) + 1):
+        comp = it.GetFusionCompByIndex(ci)
+        if not comp: continue
+        for tool in (comp.GetToolList(False) or {}).values():
+            c = tool.GetInput("Comments") or ""
+            if isinstance(c, str) and c.startswith("BF_SYNC:"):
+                if json.loads(c[8:]).get("id") == target_id:
+                    right = it
+                    break
+        if right: break
+    if right: break
+assert right is not None, f"Transition target '{target_id}' not found"
+tr = right.AddTransition({"type": ${std.json.encode(tr.name)}, "category": "fusion", "position": "start", "alignment": "center", "duration": ${tr.duration_frames}})
+result = {"transition": ${std.json.encode(tr.name)}, "ok": bool(tr), "target": target_id}
+"""
+        say(run_resolve_script(add_tr, false, 30u32)?)
+    }
+
+    if !m.deliver_dir.is_empty() && !m.deliver_name.is_empty() {
+        say("3/4 Delivering ${m.deliver_name}.mp4 (${m.total_frames} frames @ ${m.width}x${m.height})...")
+        let del_flag = if m.delete_after { "True" } else { "False" }
+        let deliver = """
+import time
+pm = resolve.GetProjectManager()
+proj = pm.GetCurrentProject()
+tl = proj.GetCurrentTimeline()
+mp = proj.GetMediaPool()
+start0 = tl.GetStartFrame()
+proj.SetCurrentRenderFormatAndCodec("mp4", "H264")
+proj.SetRenderSettings({
+    "TargetDir": ${std.json.encode(m.deliver_dir)},
+    "CustomName": ${std.json.encode(m.deliver_name)},
+    "FormatWidth": ${m.width}, "FormatHeight": ${m.height}, "FrameRate": "${m.fps}", "VideoQuality": 0,
+    "MarkIn": start0, "MarkOut": start0 + ${m.total_frames - 1},
+})
+t0 = time.time()
+job = proj.AddRenderJob()
+proj.StartRendering([job])
+while proj.IsRenderingInProgress(): time.sleep(0.5)
+render_s = round(time.time() - t0, 2)
+status = proj.GetRenderJobStatus(job)
+pool = [c.GetName() for c in mp.GetRootFolder().GetClipList()]
+if $del_flag:
+    pm.DeleteProject(${std.json.encode(m.project)})
+result = {"render_seconds": render_s, "render_status": status, "media_pool_clips": pool}
+"""
+        say(run_resolve_script(deliver, false, 180u32)?)
+    }
+    say("4/4 Done.")
+}

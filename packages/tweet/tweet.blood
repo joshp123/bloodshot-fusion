@@ -109,6 +109,7 @@ pub fn PictureShelf.mip_slot(mut shelf: PictureShelf, file: str) -> MipSet needs
 
 pub enum Mark {
     Line { text: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color }
+    Highlight { rect: ui.Rect, frac_lo: f32, frac_hi: f32, radius: f32 }
     Image { mips: MipSet, rect: ui.Rect }
     FillBox { rect: ui.Rect, radius: f32, ink: ui.Color }
     Outline { rect: ui.Rect, radius: f32 }
@@ -168,23 +169,112 @@ priv fn Post.resolve_paths(mut post: Post, folder: str) needs { std.sys.Fs } {
     }
 }
 
-/// Greedy word wrap using exact CoreText/Chirp advances, preserving explicit line breaks.
-priv fn wrap(text: str, width: f32, size: f32) -> Vec<str> needs { bloodshot.TextHost } {
-    let lines: Vec<str> = []
+priv struct TrackedLine {
+    pub text: str
+    pub start_off: u64
+    pub end_off: u64
+}
+
+/// Greedy word wrap with exact byte offsets per line so phrase highlights track across wraps.
+priv fn wrap_tracked(text: str, width: f32, size: f32) -> Vec<TrackedLine> needs { bloodshot.TextHost } {
+    let lines: Vec<TrackedLine> = []
+    let cursor: u64 = 0
     for paragraph in text.split("\n") {
         let line = ""
+        let line_start = cursor
+        let para_pos = cursor
+        let first = true
         for word in paragraph.split(" ") {
-            let longer = if line.is_empty() { word.clone() } else { "$line $word" }
-            if !line.is_empty() && bloodshot.exact_advance(longer, size, CHIRP) > width {
-                lines.push(move line)
+            let word_len = word.len()
+            let longer = if first { word.clone() } else { "$line $word" }
+            if !first && bloodshot.exact_advance(longer, size, CHIRP) > width {
+                lines.push(TrackedLine { text: move line, start_off: line_start, end_off: para_pos })
                 line = word.clone()
+                line_start = para_pos + 1
             } else {
                 line = move longer
             }
+            if first {
+                para_pos += word_len
+                first = false
+            } else {
+                para_pos += 1 + word_len
+            }
         }
-        lines.push(move line)
+        lines.push(TrackedLine { text: move line, start_off: line_start, end_off: para_pos })
+        cursor = para_pos + 1
     }
     lines
+}
+
+priv fn find_sub_byte(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len() + 1
+    for i in 0..limit {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn slice_str(s: str, lo: u64, hi: u64) -> str {
+    let end = std.num.min<u64>(hi, s.len())
+    if lo >= end { return "" }
+    let bytes: Vec<u8> = []
+    for i in lo..end { bytes.push(s.byte(i)) }
+    std.text.from_utf8_slice(bytes) catch { _ => "" }
+}
+
+priv fn Tweet.emit_highlights(
+    mut t: Tweet,
+    source_text: str,
+    lines: Vec<TrackedLine>,
+    max_lines: u64,
+    x: f32,
+    y0: f32,
+    line_step: f32,
+    size: f32,
+    phrase: str,
+) needs { bloodshot.TextHost } {
+    let clean_phrase = phrase.trim()
+    if clean_phrase.is_empty() { return }
+    let .Some(h0) = find_sub_byte(source_text, clean_phrase) else { return }
+    let h1 = h0 + clean_phrase.len()
+    let total = std.num.max<u64>(1, h1 - h0).to_f32()
+    let shown = std.num.min<u64>(lines.len(), max_lines)
+    for i in 0..shown {
+        let ln = lines[i]
+        let ov0 = std.num.max<u64>(ln.start_off, h0)
+        let ov1 = std.num.min<u64>(ln.end_off, h1)
+        if ov1 > ov0 {
+            let pre = slice_str(ln.text, 0, ov0 - ln.start_off)
+            let mid = slice_str(ln.text, ov0 - ln.start_off, ov1 - ln.start_off)
+            let x_rel = bloodshot.exact_advance(pre, size, CHIRP) - 2.0
+            let w_full = bloodshot.exact_advance(mid, size, CHIRP) + 4.0
+            let ly = y0 + i.to_f32() * line_step
+            t.marks.push(.Highlight {
+                rect: ui.Rect.new(x + x_rel, ly - 1.5, w_full, size * 1.24)
+                frac_lo: (ov0 - h0).to_f32() / total
+                frac_hi: (ov1 - h0).to_f32() / total
+                radius: 3.0
+            })
+        }
+    }
+}
+
+/// Greedy word wrap using exact CoreText/Chirp advances, preserving explicit line breaks.
+priv fn wrap(text: str, width: f32, size: f32) -> Vec<str> needs { bloodshot.TextHost } {
+    let out: Vec<str> = []
+    for ln in wrap_tracked(text, width, size) {
+        out.push(ln.text.clone())
+    }
+    out
 }
 
 priv fn is_x_link_token(tok: str) -> bool {
@@ -236,19 +326,21 @@ priv fn Tweet.byline(mut t: Tweet, post: Post, x: f32, y: f32) needs { bloodshot
     let _ = t.line(meta, after_badge + 4.0, y, 15.0, CHIRP, QUIET_INK)
 }
 
-priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, mut shelf: PictureShelf) -> f32 needs { bloodshot.TextHost, MipHost } {
+priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, highlight_phrase: str, mut shelf: PictureShelf) -> f32 needs { bloodshot.TextHost, MipHost } {
     let left = PAD + 12.0
     let inner = t.width - 2.0 * left
     if !post.avatar.is_empty() {
         t.marks.push(.Image { mips: shelf.mip_slot(post.avatar), rect: ui.Rect.new(left, top + 12.0, 22.0, 22.0) })
     }
     t.byline(post, left + 28.0, top + 14.0)
-    let y = top + 40.0
-    let lines = wrap(post.text, inner, 15.0)
+    let y0 = top + 40.0
+    let lines = wrap_tracked(post.text, inner, 15.0)
     let shown = std.num.min<u64>(lines.len(), QUOTE_LINE_LIMIT)
+    t.emit_highlights(post.text, lines.clone(), shown, left, y0, 20.0, 15.0, highlight_phrase)
+    let y = y0
     for i in 0..shown {
         let cut = i + 1 == shown && lines.len() > shown
-        let text = if cut { "${lines[i].trim()}…" } else { lines[i].clone() }
+        let text = if cut { "${lines[i].text.trim()}…" } else { lines[i].text.clone() }
         t.styled_line(text, left, y, 15.0)
         y += 20.0
     }
@@ -290,18 +382,20 @@ priv fn Tweet.quote_strip(mut t: Tweet, post: Post, left: f32, top: f32, width: 
     top + 96.0
 }
 
-priv fn Tweet.community_note_box(mut t: Tweet, note: str, top: f32) -> f32 needs { bloodshot.TextHost } {
+priv fn Tweet.community_note_box(mut t: Tweet, note: str, top: f32, highlight_phrase: str) -> f32 needs { bloodshot.TextHost } {
     let left = PAD + 14.0
     let inner = t.width - 2.0 * left
-    let lines = wrap(note, inner, 15.0)
+    let lines = wrap_tracked(note, inner, 15.0)
     let box_h = 40.0 + lines.len().to_f32() * 20.0 + 14.0
     let rect = ui.Rect.new(PAD, top, t.width - 2.0 * PAD, box_h)
     t.marks.push(.FillBox { rect, radius: 12.0, ink: NOTE_BG })
     t.marks.push(.Outline { rect, radius: 12.0 })
     let _ = t.line("Readers added context", left, top + 12.0, 15.0, CHIRP_BOLD, TEXT_INK)
-    let y = top + 38.0
-    for line in lines {
-        t.styled_line(line, left, y, 15.0)
+    let y0 = top + 38.0
+    t.emit_highlights(note, lines.clone(), lines.len(), left, y0, 20.0, 15.0, highlight_phrase)
+    let y = y0
+    for ln in lines {
+        t.styled_line(ln.text, left, y, 15.0)
         y += 20.0
     }
     top + box_h
@@ -339,7 +433,9 @@ priv fn Tweet.metrics(mut t: Tweet, post: Post, top: f32) -> f32 needs { bloodsh
 }
 
 /// Lay out `post` at `width` CSS pixels. Always preserves body text above any photo.
-pub fn lay_out(post: Post, width: f32, include: Include, mut shelf: PictureShelf) -> Tweet needs { bloodshot.TextHost, MipHost } {
+/// Optional `highlight_phrase` attaches word-locked highlight marks across main text, quote text,
+/// and community notes so highlights reflow and scroll seamlessly with the words.
+pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, mut shelf: PictureShelf) -> Tweet needs { bloodshot.TextHost, MipHost } {
     let col_w = std.num.max<f32>(220.0, width)
     let t = Tweet { width: col_w }
     if !post.avatar.is_empty() {
@@ -350,12 +446,15 @@ pub fn lay_out(post: Post, width: f32, include: Include, mut shelf: PictureShelf
     let _ = t.line(post.handle, PAD + 48.0, 32.0, 15.0, CHIRP, QUIET_INK)
     t.header_bottom = 62.0
 
-    let y: f32 = 66.0
-    for text in wrap(post.text, col_w - 2.0 * PAD, X_BODY_PX) {
-        for word in text.split(" ") {
+    let y0: f32 = 66.0
+    let body_lines = wrap_tracked(post.text, col_w - 2.0 * PAD, X_BODY_PX)
+    t.emit_highlights(post.text, body_lines.clone(), body_lines.len(), PAD, y0, 24.0, X_BODY_PX, highlight_phrase)
+    let y = y0
+    for ln in body_lines {
+        for word in ln.text.split(" ") {
             if !word.is_empty() { t.words += 1 }
         }
-        t.styled_line(text, PAD, y, X_BODY_PX)
+        t.styled_line(ln.text, PAD, y, X_BODY_PX)
         y += 24.0
     }
     t.body_bottom = y
@@ -378,13 +477,13 @@ pub fn lay_out(post: Post, width: f32, include: Include, mut shelf: PictureShelf
     t.quote_top = y + 12.0
     if include.quoted_tweet && !post.quoted.is_empty() {
         for quoted in post.quoted {
-            y = t.quote_box(quoted, y + 12.0, mut shelf)
+            y = t.quote_box(quoted, y + 12.0, highlight_phrase, mut shelf)
         }
     }
 
     t.note_top = y + 12.0
     if include.community_note && !post.community_note.is_empty() {
-        y = t.community_note_box(post.community_note, y + 12.0)
+        y = t.community_note_box(post.community_note, y + 12.0, highlight_phrase)
     }
 
     t.height = if include.view_metrics { t.metrics(post, y + 14.0) } else { y + 16.0 }
@@ -402,12 +501,27 @@ pub fn Tweet.draw(
     window: ui.Rect,
     scroll_css: f32,
     scale: f32,
+    highlight_progress: f32,
+    highlight_color: ui.Color,
 ) {
     let place = Placement { x: window.x, y: window.y - scroll_css * scale, scale }
     let vis_top = scroll_css - 32.0
     let vis_bottom = scroll_css + window.h / scale + 32.0
+    let hl_p = bloodshot.ease_at(bloodshot.Ease.whip(), std.num.clamp<f32>(highlight_progress, 0.0, 1.0))
     for i in 0..t.marks.len() {
         match t.marks[i] {
+            .Highlight { rect, frac_lo, frac_hi, radius } => {
+                if hl_p > 0.005 && rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
+                    let span = std.num.max<f32>(0.001, frac_hi - frac_lo)
+                    let seg_p = std.num.clamp<f32>((hl_p - frac_lo) / span, 0.0, 1.0)
+                    if seg_p > 0.005 {
+                        let sweep = ui.Rect.new(rect.x, rect.y, rect.w * seg_p, rect.h)
+                        panel(mut stage, mut v, "$key-hl-$i", place.rect(sweep), ui.Style {
+                            radius: radius * scale, corners: .Squircle, bg: .Some(highlight_color)
+                        })
+                    }
+                }
+            }
             .Line { text, x, y, size, face, ink } => {
                 if y + size >= vis_top && y <= vis_bottom && !text.is_empty() {
                     bloodshot.draw_text(mut v, mut stage, "$key-$i", text, bloodshot.TextSpec {

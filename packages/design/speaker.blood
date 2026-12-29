@@ -1,16 +1,21 @@
 /// Layer 1 + Layer 2 Speaker Badge / Lower-Third primitive (`BF Speaker`).
-/// Transparent overlay badge with snappy slide-in reveal, accent bar, name + handle/role.
+/// Supports both:
+/// - Clean generic lower-third card (when `badge_image` is empty)
+/// - Custom show sticker art (e.g. a full-frame transparent torn-paper badge PNG) with automatic
+///   horizontal mirroring for Right side, matching text rotation (`tilt_deg`), and unified placement.
 namespace design
 
 pub struct SpeakerBadge {
     pub name: str = "Speaker"
     pub handle: str = "@handle"
+    pub badge_image: str = ""
     /// 0 = Left, 1 = Right
     pub side: i32 = 0i32
     pub pos_x: f32 = -680.0
     pub pos_y: f32 = 340.0
     pub text_size: f32 = 40.0
     pub corners: f32 = 16.0
+    pub tilt_deg: f32 = 0.0
     pub theme: i32 = 1i32
     pub progress: f32 = 1.0
 }
@@ -18,21 +23,24 @@ pub struct SpeakerBadge {
 pub fn parse_speaker_controls(mut p: bloodshot.FilmParams) -> SpeakerBadge fails { bloodshot.Error } {
     let name = p.text(bloodshot.TextParam { name: "name", initial: "Speaker", max_bytes: 128 })?
     let handle = p.text(bloodshot.TextParam { name: "handle", initial: "@handle", max_bytes: 128 })?
+    let badge_image = p.text(bloodshot.TextParam { name: "badge_image", initial: "", max_bytes: 512 })?
     let side = p.float(bloodshot.FloatParam { name: "side", domain: .Look, initial: 0.0, min: 0.0, max: 1.0 })?
     let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: -680.0, min: -920.0, max: 920.0 })?
     let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: 340.0, min: -500.0, max: 500.0 })?
-    let text_size = p.float(bloodshot.FloatParam { name: "text_size", domain: .Look, initial: 40.0, min: 20.0, max: 72.0 })?
+    let text_size = p.float(bloodshot.FloatParam { name: "text_size", domain: .Look, initial: 40.0, min: 20.0, max: 96.0 })?
     let corners = p.float(bloodshot.FloatParam { name: "corners", domain: .Look, initial: 16.0, min: 0.0, max: 40.0 })?
+    let tilt_deg = p.float(bloodshot.FloatParam { name: "tilt_deg", domain: .Look, initial: 0.0, min: -15.0, max: 15.0 })?
     let theme = p.float(bloodshot.FloatParam { name: "theme", domain: .Look, initial: 1.0, min: 0.0, max: 4.0 })?
     let progress = p.float(bloodshot.FloatParam { name: "progress", domain: .Edit, initial: 1.0, min: 0.0, max: 1.0 })?
 
     SpeakerBadge {
-        name, handle
+        name, handle, badge_image
         side: side.to_i32()
         pos_x: pos_x.to_f32()
         pos_y: pos_y.to_f32()
         text_size: text_size.to_f32()
         corners: corners.to_f32()
+        tilt_deg: tilt_deg.to_f32()
         theme: theme.to_i32()
         progress: progress.to_f32()
     }
@@ -40,15 +48,22 @@ pub fn parse_speaker_controls(mut p: bloodshot.FilmParams) -> SpeakerBadge fails
 
 pub struct ReadySpeaker {
     pub badge: SpeakerBadge
+    pub mips: tweet.MipSet
     pub name_w: f32
     pub handle_w: f32
+    pub sticker_name_w: f32
+    pub sticker_handle_w: f32
 }
 
-pub fn SpeakerBadge.layout(sb: SpeakerBadge) -> ReadySpeaker needs { bloodshot.TextHost } {
+pub fn SpeakerBadge.layout(sb: SpeakerBadge, mips: tweet.MipSet) -> ReadySpeaker needs { bloodshot.TextHost } {
     let sub_size = sb.text_size * 0.62
     let name_w = bloodshot.exact_advance(sb.name, sb.text_size, DISPLAY_FONT)
     let handle_w = if sb.handle.is_empty() { 0.0 } else { bloodshot.exact_advance(sb.handle, sub_size, tweet.CHIRP) }
-    ReadySpeaker { badge: sb.clone(), name_w, handle_w }
+    let s_name_sz = sb.text_size * 1.05
+    let s_handle_sz = sb.text_size * 0.90
+    let sticker_name_w = bloodshot.exact_advance(sb.name, s_name_sz, DISPLAY_FONT)
+    let sticker_handle_w = if sb.handle.is_empty() { 0.0 } else { bloodshot.exact_advance(sb.handle, s_handle_sz, DISPLAY_FONT) }
+    ReadySpeaker { badge: sb.clone(), mips, name_w, handle_w, sticker_name_w, sticker_handle_w }
 }
 
 pub fn ReadySpeaker.draw(
@@ -61,6 +76,73 @@ pub fn ReadySpeaker.draw(
     if p <= 0.005 { return }
 
     let pal = palette_by_index(sb.theme)
+    let slide_dir: f32 = if sb.side == 1i32 { 1.0 } else { -1.0 }
+
+    // Custom full-frame sticker badge mode (e.g. torn-paper show badge with automatic Right-side mirror).
+    if rs.mips.full > 0u32 {
+        let slide = (1.0 - p) * 90.0 * slide_dir
+        let sx = if sb.side == 1i32 { -1.0 } else { 1.0 }
+        let px_scale = stage.output.scale.factor().to_f32()
+        let slot = select_mip(rs.mips, FRAME_W, px_scale)
+
+        // Layer 1: Sticker art, flipped horizontally on Right side and shifted by (pos_x, pos_y).
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+            tx: sb.pos_x + slide
+            ty: sb.pos_y
+            sx
+            sy: 1.0
+            anchor_x: FRAME_W * 0.5
+            anchor_y: FRAME_H * 0.5
+            opacity: p
+        })
+        stage.bleed_begin(v)
+        stage.image(slot, ui.Rect.new(0.0, 0.0, FRAME_W, FRAME_H), 1.0)
+        stage.bleed_end(v)
+        stage.layer_end(v)
+
+        // Layer 2: Display Name + Accent Handle rotated to match the sticker angle.
+        let s_name_sz = sb.text_size * 1.05
+        let s_handle_sz = sb.text_size * 0.90
+        let cx = if sb.side == 1i32 { 1489.0 } else { 431.0 }
+        let cy = 516.0
+        let rot = if sb.tilt_deg.abs() > 0.01 {
+            if sb.side == 1i32 { sb.tilt_deg } else { -sb.tilt_deg }
+        } else {
+            if sb.side == 1i32 { 3.0 } else { -3.0 }
+        }
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+            tx: sb.pos_x + slide
+            ty: sb.pos_y
+            rotate_deg: rot
+            anchor_x: cx
+            anchor_y: cy
+            opacity: p
+        })
+        stage.bleed_begin(v)
+        let name_col = ui.Color.srgb(255u8, 249u8, 233u8, 1.0)
+        let handle_col = pal.accent
+        bloodshot.draw_text(mut v, mut stage, "sp-sname", sb.name, bloodshot.TextSpec {
+            x: cx - rs.sticker_name_w * 0.5
+            y: cy - s_name_sz - 6.0
+            size_pt: s_name_sz
+            face: DISPLAY_FONT
+            ink: name_col
+        })
+        if !sb.handle.is_empty() {
+            bloodshot.draw_text(mut v, mut stage, "sp-shandle", sb.handle, bloodshot.TextSpec {
+                x: cx - rs.sticker_handle_w * 0.5
+                y: cy + 12.0
+                size_pt: s_handle_sz
+                face: DISPLAY_FONT
+                ink: handle_col
+            })
+        }
+        stage.bleed_end(v)
+        stage.layer_end(v)
+        return
+    }
+
+    // Generic card badge mode (when no custom sticker art is supplied).
     let sub_size = sb.text_size * 0.62
     let name_w = rs.name_w
     let handle_w = rs.handle_w
@@ -74,7 +156,6 @@ pub fn ReadySpeaker.draw(
         sb.text_size + sub_size + 10.0 + 2.0 * pad_y
     }
 
-    let slide_dir: f32 = if sb.side == 1i32 { 1.0 } else { -1.0 }
     let slide = (1.0 - p) * 64.0 * slide_dir
     let cx = FRAME_W * 0.5 + sb.pos_x
     let cy = FRAME_H * 0.5 + sb.pos_y
