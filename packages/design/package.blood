@@ -13,6 +13,9 @@ Package {
             "bf_tweet_render",
             "bf_tweet_close",
             "bf_tweet_info",
+            "bf_graphic_open",
+            "bf_graphic_render",
+            "bf_graphic_close",
         ]
     }
 }

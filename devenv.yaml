@@ -1,3 +1,7 @@
+# Note for agents: upstream `anomalyco/blood` and `anomalyco/bloodshot` move
+# very quickly (multiple commits per day). Check upstream heads daily (or hourly
+# during active graphics work) and bump these pinned commits when new primitives,
+# font/Metal improvements, or compiler fixes land.
 inputs:
   nixpkgs:
     url: github:cachix/devenv-nixpkgs/rolling

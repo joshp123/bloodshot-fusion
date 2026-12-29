@@ -1,0 +1,226 @@
+/// Persistent, cached generic C ABI boundary for the remaining Bloodshot design-system primitives:
+///   kind = "picture" | "chart" | "passage" | "speaker" | "note"
+/// Shares the exact same 16-bit linear 4K Metal `SceneReader`, Lanczos5 mipmaps, and CoreText fonts
+/// as `bf_tweet_*`.
+namespace design
+
+pub enum GraphicRig {
+    Picture { ready: ReadyPicture }
+    Chart { ready: ReadyChart }
+    Passage { ready: ReadyPassage }
+    Speaker { ready: ReadySpeaker }
+    Note { ready: ReadyNote }
+}
+
+impl bloodshot.Painter for GraphicRig {
+    fn draw(rig: GraphicRig, _sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let root = v.style(ui.Style { bg: .None })
+        v.stack("frame", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            match rig {
+                .Picture { ready } => ready.draw(mut stage, mut v)
+                .Chart { ready } => ready.draw(mut stage, mut v)
+                .Passage { ready } => ready.draw(mut stage, mut v)
+                .Speaker { ready } => ready.draw(mut stage, mut v)
+                .Note { ready } => ready.draw(mut stage, mut v)
+            }
+        }
+    }
+}
+
+priv linear struct GraphicSession {
+    reader: bloodshot.SceneReader
+    kind: str
+    spec: bloodshot.CanvasSpec
+    tl: bloodshot.CompiledTimeline
+    fonts: Vec<bloodshot.FontSpec>
+    images: Vec<bloodshot.ImageSpec>
+    mips: tweet.MipSet
+}
+
+priv fn make_graphic_spec(width_px: u32, height_px: u32) -> bloodshot.CanvasSpec fails { bloodshot.Error } {
+    let w = width_px & 0xFFFFFFFEu32
+    let h = height_px & 0xFFFFFFFEu32
+    if w < 16u32 || w > 7680u32 || h < 16u32 || h > 7680u32 {
+        fail bloodshot.err(.InvalidInput, "unsupported output size ${width_px}x${height_px}")
+    }
+    let scale = if w >= 2880u32 { bloodshot.BackingScale.Retina2x } else { bloodshot.BackingScale.OneX }
+    bloodshot.CanvasSpec {
+        width_px: bloodshot.EvenPx(w)
+        height_px: bloodshot.EvenPx(h)
+        scale
+        fps: bloodshot.Fps(25u32)
+        shutter_samples: bloodshot.SubSamples(1u8)
+        shutter_deg: bloodshot.ShutterDeg(0u16)
+        deep: true
+    }
+}
+
+priv fn parse_graphic_params(controls_text: str) -> bloodshot.FilmParams needs { std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let args: Vec<str> = []
+    for line in controls_text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            args.push("--set")
+            args.push(trimmed.clone())
+        }
+    }
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { _ => fail bloodshot.err(.InvalidInput, "bad FilmParams") }
+    params.apply_cli_overrides()?
+    params
+}
+
+priv fn open_graphic_session(
+    kind: str,
+    asset_path: str,
+    fonts_dir: str,
+    width_px: u32,
+    height_px: u32,
+) -> GraphicSession needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
+    let fonts = register_design_fonts(fonts_dir)
+    let shelf = tweet.PictureShelf { images: [] }
+    let mips = if kind == "picture" && !asset_path.is_empty() {
+        shelf.mip_slot(asset_path)
+    } else {
+        tweet.MipSet { full: 0u32, half: 0u32, quarter: 0u32, native_w: 1920.0, native_h: 1080.0 }
+    }
+    let spec = make_graphic_spec(width_px, height_px)?
+    let seq = bloodshot.Seq.new()
+    seq.seek(bloodshot.sec(1.0))
+    let tl = seq.compile_timeline()?
+    let images = shelf.images.clone()
+    let seed_rig: GraphicRig = if kind == "picture" {
+        .Picture { ready: (PictureCard { image_path: asset_path.clone() }).layout(mips) }
+    } else if kind == "chart" {
+        .Chart { ready: (ChartCard {}).layout() }
+    } else if kind == "passage" {
+        .Passage { ready: (PassageCard {}).layout() }
+    } else if kind == "speaker" {
+        .Speaker { ready: (SpeakerBadge {}).layout() }
+    } else {
+        .Note { ready: (NoteOverlay {}).layout() }
+    }
+    let scene = bloodshot.Scene<GraphicRig> {
+        title: "BF Graphic"
+        duration_ns: bloodshot.sec(1.0)
+        tl: tl.clone()
+        spec
+        auto_glide: false
+        audio: []
+        images: images.clone()
+        fonts: fonts.clone()
+        rig: seed_rig
+    }
+    let reader = bloodshot.SceneReader.open(scene, spec)?
+    GraphicSession {
+        reader: move reader
+        kind: kind.clone()
+        spec
+        tl
+        fonts
+        images
+        mips
+    }
+}
+
+@export("bf_graphic_open")
+pub fn bf_graphic_open(
+    kind: [u8],
+    asset_path: [u8],
+    fonts_dir: [u8],
+    width_px: u32,
+    height_px: u32,
+) -> u64 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        let opened = try {
+            let k = std.text.from_utf8_slice(kind) catch { _ => fail bloodshot.err(.InvalidInput, "bad kind UTF-8") }
+            let a = std.text.from_utf8_slice(asset_path) catch { _ => fail bloodshot.err(.InvalidInput, "bad asset UTF-8") }
+            let f = std.text.from_utf8_slice(fonts_dir) catch { _ => fail bloodshot.err(.InvalidInput, "bad fonts UTF-8") }
+            open_graphic_session(k, a, f, width_px, height_px)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bf_graphic_open: ${e.detail}")
+                return 0u64
+            }
+        }
+        match std.hot.try_box_new_shared(move opened) {
+            .Ok(h) => h
+            .Err(s) => {
+                let GraphicSession { reader, .. } = move s
+                reader.close()
+                0u64
+            }
+        }
+    }
+}
+
+@export("bf_graphic_render")
+pub fn bf_graphic_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        let taken = match std.hot.try_box_take<GraphicSession>(handle) {
+            .Some(s) => move s
+            .None => {
+                std.sys.Stdio.eprintln("bf_graphic_render: invalid handle")
+                return 1i32
+            }
+        }
+        let GraphicSession { reader, kind, spec, tl, fonts, images, mips } = move taken
+
+        let status: i32 = try {
+            let txt = std.text.from_utf8_slice(controls) catch { _ => fail bloodshot.err(.InvalidInput, "bad controls UTF-8") }
+            let p = parse_graphic_params(txt)?
+            let rig: GraphicRig = if kind == "picture" {
+                .Picture { ready: parse_picture_controls(mut p)?.layout(mips) }
+            } else if kind == "chart" {
+                .Chart { ready: parse_chart_controls(mut p)?.layout() }
+            } else if kind == "passage" {
+                .Passage { ready: parse_passage_controls(mut p)?.layout() }
+            } else if kind == "speaker" {
+                .Speaker { ready: parse_speaker_controls(mut p)?.layout() }
+            } else {
+                .Note { ready: parse_note_controls(mut p)?.layout() }
+            }
+            let scene = bloodshot.Scene<GraphicRig> {
+                title: "BF Graphic"
+                duration_ns: bloodshot.sec(1.0)
+                tl: tl.clone()
+                spec
+                auto_glide: false
+                audio: []
+                images: images.clone()
+                fonts: fonts.clone()
+                rig
+            }
+            reader.read_bgra(scene, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, mut pixels)?
+            0i32
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bf_graphic_render ($kind): ${e.detail}")
+                2i32
+            }
+        }
+
+        let put_back = GraphicSession { reader: move reader, kind, spec, tl, fonts, images, mips }
+        match std.hot.try_box_put(handle, move put_back) {
+            .None => status
+            .Some(s) => {
+                let GraphicSession { reader: r, .. } = move s
+                r.close()
+                3i32
+            }
+        }
+    }
+}
+
+@export("bf_graphic_close")
+pub fn bf_graphic_close(handle: u64) -> i32 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        match std.hot.try_box_into_inner<GraphicSession>(handle) {
+            .Some(s) => {
+                let GraphicSession { reader, .. } = move s
+                reader.close()
+                0i32
+            }
+            .None => 1i32
+        }
+    }
+}

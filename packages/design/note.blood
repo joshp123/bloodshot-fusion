@@ -1,0 +1,140 @@
+/// Layer 1 + Layer 2 Standalone Overlay / Aside / Camera Highlight primitive (`BF Note`).
+/// Transparent overlay over live camera footage or slides:
+/// - Role 0: Editorial Aside Pill (bold punchline/callout pill)
+/// - Role 1: Section Label / Kicker tag (clean rectangular tag + optional subtext)
+/// - Role 2: Camera Callout Box (rounded highlight outline for pointing at objects on camera)
+namespace design
+
+pub struct NoteOverlay {
+    pub text: str = "Key takeaway"
+    pub subtext: str = ""
+    /// 0 = Aside Pill, 1 = Section Label, 2 = Camera Highlight Box
+    pub role: i32 = 0i32
+    pub pos_x: f32 = 0.0
+    pub pos_y: f32 = -360.0
+    pub box_width: f32 = 520.0
+    pub box_height: f32 = 220.0
+    pub text_size: f32 = 40.0
+    pub corners: f32 = 18.0
+    pub theme: i32 = 3i32
+    pub progress: f32 = 1.0
+}
+
+pub fn parse_note_controls(mut p: bloodshot.FilmParams) -> NoteOverlay fails { bloodshot.Error } {
+    let text = p.text(bloodshot.TextParam { name: "text", initial: "Key takeaway", max_bytes: 256 })?
+    let subtext = p.text(bloodshot.TextParam { name: "subtext", initial: "", max_bytes: 256 })?
+    let role = p.float(bloodshot.FloatParam { name: "role", domain: .Look, initial: 0.0, min: 0.0, max: 2.0 })?
+    let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: 0.0, min: -960.0, max: 960.0 })?
+    let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: -360.0, min: -540.0, max: 540.0 })?
+    let box_width = p.float(bloodshot.FloatParam { name: "box_width", domain: .Look, initial: 520.0, min: 80.0, max: 1840.0 })?
+    let box_height = p.float(bloodshot.FloatParam { name: "box_height", domain: .Look, initial: 220.0, min: 60.0, max: 1020.0 })?
+    let text_size = p.float(bloodshot.FloatParam { name: "text_size", domain: .Look, initial: 40.0, min: 18.0, max: 96.0 })?
+    let corners = p.float(bloodshot.FloatParam { name: "corners", domain: .Look, initial: 18.0, min: 0.0, max: 60.0 })?
+    let theme = p.float(bloodshot.FloatParam { name: "theme", domain: .Look, initial: 3.0, min: 0.0, max: 4.0 })?
+    let progress = p.float(bloodshot.FloatParam { name: "progress", domain: .Edit, initial: 1.0, min: 0.0, max: 1.0 })?
+
+    NoteOverlay {
+        text, subtext
+        role: role.to_i32()
+        pos_x: pos_x.to_f32()
+        pos_y: pos_y.to_f32()
+        box_width: box_width.to_f32()
+        box_height: box_height.to_f32()
+        text_size: text_size.to_f32()
+        corners: corners.to_f32()
+        theme: theme.to_i32()
+        progress: progress.to_f32()
+    }
+}
+
+pub struct ReadyNote {
+    pub overlay: NoteOverlay
+    pub text_w: f32
+    pub sub_w: f32
+    pub tag_w: f32
+}
+
+pub fn NoteOverlay.layout(no: NoteOverlay) -> ReadyNote needs { bloodshot.TextHost } {
+    let sub_size = no.text_size * 0.58
+    let text_w = if no.text.is_empty() { 0.0 } else { bloodshot.exact_advance(no.text, no.text_size, DISPLAY_FONT) }
+    let sub_w = if no.subtext.is_empty() { 0.0 } else { bloodshot.exact_advance(no.subtext, sub_size, tweet.CHIRP) }
+    let tag_w = if no.text.is_empty() { 0.0 } else { bloodshot.exact_advance(no.text, no.text_size * 0.7, DISPLAY_FONT) }
+    ReadyNote { overlay: no.clone(), text_w, sub_w, tag_w }
+}
+
+pub fn ReadyNote.draw(
+    rn: ReadyNote,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    let no = rn.overlay
+    let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(no.progress, 0.0, 1.0))
+    if p <= 0.005 { return }
+
+    let pal = palette_by_index(no.theme)
+    let cx = FRAME_W * 0.5 + no.pos_x
+    let cy = FRAME_H * 0.5 + no.pos_y
+
+    if no.role == 2i32 {
+        // Role 2: Camera highlight outline box + optional floating label above it.
+        let rect = ui.Rect.new(cx - no.box_width * 0.5, cy - no.box_height * 0.5, no.box_width, no.box_height)
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: p })
+        let _ = bloodshot.draw_panel(mut v, "nt-box", rect, bloodshot.PanelSpec {
+            radius: no.corners
+            fill: ui.Color { a: 0.08, ..pal.paper }
+            border: pal.paper
+            border_w: 6.0
+        })
+        if !no.text.is_empty() {
+            let lw = rn.tag_w + 36.0
+            let lh = no.text_size * 0.7 + 20.0
+            let lr = ui.Rect.new(cx - lw * 0.5, rect.y - lh - 14.0, lw, lh)
+            let _ = bloodshot.draw_pill(mut v, "nt-tag", lr, bloodshot.PillSpec { fill: pal.paper })
+            bloodshot.draw_text(mut v, mut stage, "nt-tag-txt", no.text, bloodshot.TextSpec {
+                x: lr.x + 18.0
+                y: lr.y + 9.0
+                size_pt: no.text_size * 0.7
+                face: DISPLAY_FONT
+                ink: pal.ink
+            })
+        }
+        stage.layer_end(v)
+        return
+    }
+
+    // Role 0 (Aside Pill) or Role 1 (Section Label)
+    let sub_size = no.text_size * 0.58
+    let tw = rn.text_w
+    let sw = rn.sub_w
+    let pad_x: f32 = if no.role == 0i32 { 40.0 } else { 32.0 }
+    let pad_y: f32 = if no.role == 0i32 { 20.0 } else { 18.0 }
+    let w = std.num.max<f32>(tw, sw) + 2.0 * pad_x
+    let h = if no.subtext.is_empty() {
+        no.text_size + 2.0 * pad_y
+    } else {
+        no.text_size + sub_size + 10.0 + 2.0 * pad_y
+    }
+    let rise = (1.0 - p) * 28.0
+    let rect = ui.Rect.new(cx - w * 0.5, cy - h * 0.5 + rise, w, h)
+    let rad = if no.role == 0i32 { h * 0.5 } else { no.corners }
+
+    let look = Look { card_paper: pal.paper, corners: rad, shadow_radius: 16.0 }
+    look.paint_card(mut stage, mut v, rect, p, false, 0.0) { mut stage, mut v =>
+        bloodshot.draw_text(mut v, mut stage, "nt-txt", no.text, bloodshot.TextSpec {
+            x: rect.x + (rect.w - tw) * 0.5
+            y: rect.y + pad_y
+            size_pt: no.text_size
+            face: DISPLAY_FONT
+            ink: pal.ink
+        })
+        if !no.subtext.is_empty() {
+            bloodshot.draw_text(mut v, mut stage, "nt-sub", no.subtext, bloodshot.TextSpec {
+                x: rect.x + (rect.w - sw) * 0.5
+                y: rect.y + pad_y + no.text_size + 8.0
+                size_pt: sub_size
+                face: tweet.CHIRP
+                ink: pal.quiet
+            })
+        }
+    }
+}

@@ -4,7 +4,138 @@ namespace design
 
 pub const FRAME_W: f32 = 1920.0
 pub const FRAME_H: f32 = 1080.0
+pub const DISPLAY_FONT: u8 = 18u8
 priv const FADE_PX: f32 = 34.0
+
+/// Generic surface and accent tokens; show packages override these with brand colours.
+@derive(Copy)
+pub struct Palette {
+    pub paper: ui.Color
+    pub ink: ui.Color
+    pub quiet: ui.Color
+    pub rule: ui.Color
+    pub accent: ui.Color
+    pub accent_ink: ui.Color
+    pub highlight: ui.Color
+}
+
+pub fn palette_by_index(idx: i32) -> Palette {
+    if idx == 1i32 {
+        // Warm editorial cream
+        Palette {
+            paper: ui.Color.srgb(255u8, 249u8, 233u8, 1.0)
+            ink: ui.Color.srgb(12u8, 11u8, 29u8, 1.0)
+            quiet: ui.Color.srgb(88u8, 92u8, 110u8, 1.0)
+            rule: ui.Color.srgb(218u8, 212u8, 196u8, 1.0)
+            accent: ui.Color.srgb(34u8, 64u8, 220u8, 1.0)
+            accent_ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            highlight: ui.Color.srgb(202u8, 255u8, 56u8, 1.0)
+        }
+    } else if idx == 2i32 {
+        // Deep dark slate
+        Palette {
+            paper: ui.Color.srgb(16u8, 20u8, 32u8, 1.0)
+            ink: ui.Color.srgb(245u8, 247u8, 252u8, 1.0)
+            quiet: ui.Color.srgb(154u8, 165u8, 186u8, 1.0)
+            rule: ui.Color.srgb(48u8, 56u8, 76u8, 1.0)
+            accent: ui.Color.srgb(202u8, 255u8, 56u8, 1.0)
+            accent_ink: ui.Color.srgb(12u8, 14u8, 22u8, 1.0)
+            highlight: ui.Color.srgb(255u8, 85u8, 44u8, 1.0)
+        }
+    } else if idx == 3i32 {
+        // Electric lime badge
+        Palette {
+            paper: ui.Color.srgb(202u8, 255u8, 56u8, 1.0)
+            ink: ui.Color.srgb(12u8, 11u8, 29u8, 1.0)
+            quiet: ui.Color.srgb(44u8, 50u8, 42u8, 1.0)
+            rule: ui.Color.srgb(166u8, 214u8, 38u8, 1.0)
+            accent: ui.Color.srgb(12u8, 11u8, 29u8, 1.0)
+            accent_ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            highlight: ui.Color.srgb(255u8, 85u8, 44u8, 1.0)
+        }
+    } else if idx == 4i32 {
+        // Cobalt blue surface
+        Palette {
+            paper: ui.Color.srgb(34u8, 64u8, 220u8, 1.0)
+            ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            quiet: ui.Color.srgb(208u8, 218u8, 255u8, 1.0)
+            rule: ui.Color.srgb(82u8, 108u8, 236u8, 1.0)
+            accent: ui.Color.srgb(202u8, 255u8, 56u8, 1.0)
+            accent_ink: ui.Color.srgb(12u8, 11u8, 29u8, 1.0)
+            highlight: ui.Color.srgb(255u8, 85u8, 44u8, 1.0)
+        }
+    } else {
+        // Clean crisp white paper (default)
+        Palette {
+            paper: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            ink: ui.Color.srgb(15u8, 20u8, 25u8, 1.0)
+            quiet: ui.Color.srgb(83u8, 100u8, 113u8, 1.0)
+            rule: ui.Color.srgb(207u8, 217u8, 222u8, 1.0)
+            accent: ui.Color.srgb(34u8, 64u8, 220u8, 1.0)
+            accent_ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            highlight: ui.Color.srgb(255u8, 85u8, 44u8, 1.0)
+        }
+    }
+}
+
+pub fn accent_by_index(idx: i32) -> (ui.Color, ui.Color) {
+    if idx == 1i32 {
+        (ui.Color.srgb(202u8, 255u8, 56u8, 1.0), ui.Color.srgb(12u8, 11u8, 29u8, 1.0))
+    } else if idx == 2i32 {
+        (ui.Color.srgb(255u8, 85u8, 44u8, 1.0), ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+    } else {
+        (ui.Color.srgb(34u8, 64u8, 220u8, 1.0), ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+    }
+}
+
+/// Build font table including optional Display font (`Display.ttf`/`Display.otf`,
+/// `LeagueSpartan-ExtraBold.ttf`, or `Chirp-Bold.woff2` fallback).
+pub fn design_fonts(fonts_dir: str) -> Vec<bloodshot.FontSpec> needs { std.sys.Fs } {
+    let regular = "$fonts_dir/Chirp-Regular.woff2"
+    let bold = "$fonts_dir/Chirp-Bold.woff2"
+    let display_ttf = "$fonts_dir/Display.ttf"
+    let display_otf = "$fonts_dir/Display.otf"
+    let spartan = "$fonts_dir/LeagueSpartan-ExtraBold.ttf"
+    let display = if std.sys.Fs.exists(display_ttf) ?? false {
+        display_ttf
+    } else if std.sys.Fs.exists(display_otf) ?? false {
+        display_otf
+    } else if std.sys.Fs.exists(spartan) ?? false {
+        spartan
+    } else {
+        bold.clone()
+    }
+    let out: Vec<bloodshot.FontSpec> = []
+    if std.sys.Fs.exists(regular) ?? false {
+        out.push(bloodshot.FontSpec { slot: tweet.CHIRP, spec: regular })
+    }
+    if std.sys.Fs.exists(bold) ?? false {
+        out.push(bloodshot.FontSpec { slot: tweet.CHIRP_BOLD, spec: bold })
+    }
+    if std.sys.Fs.exists(display) ?? false {
+        out.push(bloodshot.FontSpec { slot: DISPLAY_FONT, spec: display })
+    }
+    out
+}
+
+pub fn register_design_fonts(fonts_dir: str) -> Vec<bloodshot.FontSpec> needs { std.sys.Fs, bloodshot.TextHost } {
+    let fonts = design_fonts(fonts_dir)
+    for f in fonts {
+        let _ = bloodshot.register_font_file(f.spec, f.slot)
+    }
+    fonts
+}
+
+pub fn select_mip(mips: tweet.MipSet, dst_w_pt: f32, px_scale: f32) -> u32 {
+    let dst_px = dst_w_pt * px_scale
+    if mips.native_w >= dst_px * 3.2 {
+        mips.quarter
+    } else if mips.native_w >= dst_px * 1.6 {
+        mips.half
+    } else {
+        mips.full
+    }
+}
 
 @derive(Copy, Eq)
 pub enum BackdropMode {
@@ -95,7 +226,7 @@ pub fn Look.paint_card(
     }
 }
 
-priv fn Look.rounded_mask(look: Look, stage: bloodshot.Stage, card: ui.Rect) -> bloodshot.gpu.LayerEffect {
+pub fn Look.rounded_mask(look: Look, stage: bloodshot.Stage, card: ui.Rect) -> bloodshot.gpu.LayerEffect {
     let px = stage.output.scale.factor().to_f32()
     bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
         shape: .RoundedBox

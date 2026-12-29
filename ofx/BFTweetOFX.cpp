@@ -27,6 +27,10 @@ extern "C" void BFTweetRunMetalComposite(
     void* p_CmdQ, int p_Width, int p_Height, int p_ColorSpace, int p_CompositeOver,
     const float* p_Input, void* p_BgraMtlBuf, float* p_Output);
 
+// Shared across all Bloodshot OpenFX plugins (BFTweet + BF{Picture,Chart,Passage,Speaker,Note})
+// because all plugins serialize access to the shared per-device Metal upload buffer.
+std::mutex g_BFMetalDispatchMutex;
+
 namespace {
 
 using FnOpen = uint64_t (*)(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, uint32_t, uint32_t);
@@ -176,9 +180,6 @@ struct RenderCache {
 };
 
 static RenderCache g_Cache;
-// Serializes shared MTLBuffer upload + Metal composite across concurrent Fusion threads
-// (e.g. during 2-input transitions where outgoing and incoming tweet clips render simultaneously).
-static std::mutex s_MetalDispatchMutex;
 
 inline float srgbToLinear(float v) {
     if (v <= 0.0f) return 0.0f;
@@ -210,7 +211,7 @@ public:
         const int h = bounds.y2 - bounds.y1;
         if (w <= 0 || h <= 0) return;
 
-        std::lock_guard<std::mutex> metalLock(s_MetalDispatchMutex);
+        std::lock_guard<std::mutex> metalLock(g_BFMetalDispatchMutex);
         const size_t byteLen = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
         void* mtlBuf = nullptr;
         uint8_t* uploadPtr = BFTweetAcquireMetalUploadBuffer(_pMetalCmdQ, byteLen, &mtlBuf);
@@ -507,7 +508,10 @@ public:
 
 } // namespace
 
+extern void BFRegisterDesignSystemPlugins(OFX::PluginFactoryArray& arr);
+
 void OFX::Plugin::getPluginIDs(OFX::PluginFactoryArray& p_FactoryArray) {
     static BFTweetFactory factory;
     p_FactoryArray.push_back(&factory);
+    BFRegisterDesignSystemPlugins(p_FactoryArray);
 }

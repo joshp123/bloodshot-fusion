@@ -47,12 +47,17 @@ priv fn cmd_templates(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails 
         std.sys.Fs.make_dir_all(fx_dir)?
         std.sys.Fs.make_dir_all(tr_dir)?
         std.sys.write_text("$gen_dir/BF Tweet.setting", tweet_generator_setting(ofx_id))?
+        std.sys.write_text("$gen_dir/BF Picture.setting", picture_generator_setting())?
+        std.sys.write_text("$gen_dir/BF Chart.setting", chart_generator_setting())?
+        std.sys.write_text("$gen_dir/BF Passage.setting", passage_generator_setting())?
+        std.sys.write_text("$gen_dir/BF Speaker.setting", speaker_generator_setting())?
+        std.sys.write_text("$gen_dir/BF Note.setting", note_generator_setting())?
         std.sys.write_text("$fx_dir/BF Tweet.setting", tweet_effect_setting(ofx_id))?
         std.sys.write_text("$tr_dir/BF Scroll Reveal.setting", scroll_reveal_transition_setting())?
     } catch {
         _ => fail bloodshot.err(.Io, "failed to write templates under $out_dir")
     }
-    say("Wrote $gen_dir/BF Tweet.setting, $fx_dir/BF Tweet.setting, and $tr_dir/BF Scroll Reveal.setting")
+    say("Wrote all 6 Fusion Generators (Tweet, Picture, Chart, Passage, Speaker, Note) + Effect + Scroll Reveal Transition under $out_dir")
 }
 
 priv fn cmd_sync(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
@@ -255,6 +260,14 @@ pub fn run(args: Vec<str>) -> u8 needs {
                 fail bloodshot.err(.Cli, "proof-taxes requires --posts and --fonts")
             }
             run_resolve_taxes_proof(posts, fonts, deliver)?
+        } else if sub == "proof-design-system" {
+            let posts = arg_value(args, "--posts", "")
+            let fonts = arg_value(args, "--fonts", "")
+            let deliver = arg_value(args, "--deliver", "/tmp/bf-ds/deliver")
+            if posts.is_empty() || fonts.is_empty() {
+                fail bloodshot.err(.Cli, "proof-design-system requires --posts and --fonts")
+            }
+            run_design_system_proof(posts, fonts, deliver)?
         } else if sub == "inspect" {
             cmd_inspect(args)?
         } else if sub == "patch" {

@@ -104,6 +104,7 @@ uint64_t bf_tweet_ensure_mip(
         uint32_t orient = [props[(NSString *)kCGImagePropertyOrientation] unsignedIntValue];
         if (orient >= 5 && orient <= 8) { size_t tmp = w; w = h; h = tmp; }
         if (meta_ptr && meta_len >= 1) meta_ptr[0] = (uint64_t)w;
+        if (meta_ptr && meta_len >= 2) meta_ptr[1] = (uint64_t)h;
 
         if (divisor <= 1 || w < (size_t)divisor * 64 || h < (size_t)divisor * 64) {
             CFRelease(src);

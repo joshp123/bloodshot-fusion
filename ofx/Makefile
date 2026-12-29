@@ -15,17 +15,20 @@ all: $(BUNDLE)/Contents/MacOS/BFTweet.ofx
 ../build/ofx/BFTweetOFX.o: BFTweetOFX.cpp | ../build/ofx
 	$(CXX) -c "$<" -o "$@" $(CXXFLAGS)
 
+../build/ofx/BFGraphicsOFX.o: BFGraphicsOFX.cpp | ../build/ofx
+	$(CXX) -c "$<" -o "$@" $(CXXFLAGS)
+
 ../build/ofx/BFTweetMetal.o: BFTweetMetal.mm | ../build/ofx
 	$(CXX) -c "$<" -o "$@" $(CXXFLAGS)
 
-$(BUNDLE)/Contents/MacOS/BFTweet.ofx: ../build/ofx/BFTweetOFX.o ../build/ofx/BFTweetMetal.o Info.plist ../build/libbf_tweet.dylib | ../build/ofx
+$(BUNDLE)/Contents/MacOS/BFTweet.ofx: ../build/ofx/BFTweetOFX.o ../build/ofx/BFGraphicsOFX.o ../build/ofx/BFTweetMetal.o Info.plist ../build/libbf_tweet.dylib | ../build/ofx
 	for n in $(SUPPORT_NAMES); do \
 		if [ ! -f "../build/ofx/$$n.o" ]; then \
 			$(CXX) -c "$(RESOLVE_OFX)/Support/Library/$$n.cpp" -o "../build/ofx/$$n.o" $(CXXFLAGS) || exit 1; \
 		fi; \
 	done
 	mkdir -p $(BUNDLE)/Contents/MacOS
-	$(CXX) ../build/ofx/BFTweetOFX.o ../build/ofx/BFTweetMetal.o $(patsubst %,../build/ofx/%.o,$(SUPPORT_NAMES)) -o $(BUNDLE)/Contents/MacOS/BFTweet.ofx $(LDFLAGS)
+	$(CXX) ../build/ofx/BFTweetOFX.o ../build/ofx/BFGraphicsOFX.o ../build/ofx/BFTweetMetal.o $(patsubst %,../build/ofx/%.o,$(SUPPORT_NAMES)) -o $(BUNDLE)/Contents/MacOS/BFTweet.ofx $(LDFLAGS)
 	cp Info.plist $(BUNDLE)/Contents/Info.plist
 	cp ../build/libbf_tweet.dylib $(BUNDLE)/Contents/MacOS/libbf_tweet.dylib
 	codesign --force --sign - $(BUNDLE)/Contents/MacOS/libbf_tweet.dylib

@@ -1,0 +1,110 @@
+/// Layer 1 + Layer 2 Speaker Badge / Lower-Third primitive (`BF Speaker`).
+/// Transparent overlay badge with snappy slide-in reveal, accent bar, name + handle/role.
+namespace design
+
+pub struct SpeakerBadge {
+    pub name: str = "Speaker"
+    pub handle: str = "@handle"
+    /// 0 = Left, 1 = Right
+    pub side: i32 = 0i32
+    pub pos_x: f32 = -680.0
+    pub pos_y: f32 = 340.0
+    pub text_size: f32 = 40.0
+    pub corners: f32 = 16.0
+    pub theme: i32 = 1i32
+    pub progress: f32 = 1.0
+}
+
+pub fn parse_speaker_controls(mut p: bloodshot.FilmParams) -> SpeakerBadge fails { bloodshot.Error } {
+    let name = p.text(bloodshot.TextParam { name: "name", initial: "Speaker", max_bytes: 128 })?
+    let handle = p.text(bloodshot.TextParam { name: "handle", initial: "@handle", max_bytes: 128 })?
+    let side = p.float(bloodshot.FloatParam { name: "side", domain: .Look, initial: 0.0, min: 0.0, max: 1.0 })?
+    let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: -680.0, min: -920.0, max: 920.0 })?
+    let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: 340.0, min: -500.0, max: 500.0 })?
+    let text_size = p.float(bloodshot.FloatParam { name: "text_size", domain: .Look, initial: 40.0, min: 20.0, max: 72.0 })?
+    let corners = p.float(bloodshot.FloatParam { name: "corners", domain: .Look, initial: 16.0, min: 0.0, max: 40.0 })?
+    let theme = p.float(bloodshot.FloatParam { name: "theme", domain: .Look, initial: 1.0, min: 0.0, max: 4.0 })?
+    let progress = p.float(bloodshot.FloatParam { name: "progress", domain: .Edit, initial: 1.0, min: 0.0, max: 1.0 })?
+
+    SpeakerBadge {
+        name, handle
+        side: side.to_i32()
+        pos_x: pos_x.to_f32()
+        pos_y: pos_y.to_f32()
+        text_size: text_size.to_f32()
+        corners: corners.to_f32()
+        theme: theme.to_i32()
+        progress: progress.to_f32()
+    }
+}
+
+pub struct ReadySpeaker {
+    pub badge: SpeakerBadge
+    pub name_w: f32
+    pub handle_w: f32
+}
+
+pub fn SpeakerBadge.layout(sb: SpeakerBadge) -> ReadySpeaker needs { bloodshot.TextHost } {
+    let sub_size = sb.text_size * 0.62
+    let name_w = bloodshot.exact_advance(sb.name, sb.text_size, DISPLAY_FONT)
+    let handle_w = if sb.handle.is_empty() { 0.0 } else { bloodshot.exact_advance(sb.handle, sub_size, tweet.CHIRP) }
+    ReadySpeaker { badge: sb.clone(), name_w, handle_w }
+}
+
+pub fn ReadySpeaker.draw(
+    rs: ReadySpeaker,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    let sb = rs.badge
+    let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(sb.progress, 0.0, 1.0))
+    if p <= 0.005 { return }
+
+    let pal = palette_by_index(sb.theme)
+    let sub_size = sb.text_size * 0.62
+    let name_w = rs.name_w
+    let handle_w = rs.handle_w
+    let pad_x: f32 = 34.0
+    let pad_y: f32 = 20.0
+    let bar_w: f32 = 10.0
+    let badge_w = std.num.max<f32>(name_w, handle_w) + 2.0 * pad_x + bar_w + 26.0
+    let badge_h = if sb.handle.is_empty() {
+        sb.text_size + 2.0 * pad_y
+    } else {
+        sb.text_size + sub_size + 10.0 + 2.0 * pad_y
+    }
+
+    let slide_dir: f32 = if sb.side == 1i32 { 1.0 } else { -1.0 }
+    let slide = (1.0 - p) * 64.0 * slide_dir
+    let cx = FRAME_W * 0.5 + sb.pos_x
+    let cy = FRAME_H * 0.5 + sb.pos_y
+    let bx = if sb.side == 1i32 { cx - badge_w + slide } else { cx + slide }
+    let by = cy - badge_h * 0.5
+    let rect = ui.Rect.new(bx, by, badge_w, badge_h)
+
+    let look = Look { card_paper: pal.paper, corners: sb.corners, shadow_radius: 16.0 }
+    look.paint_card(mut stage, mut v, rect, p, false, 0.0) { mut stage, mut v =>
+        let accent_x = if sb.side == 1i32 { rect.x + rect.w - bar_w - 14.0 } else { rect.x + 14.0 }
+        let _ = bloodshot.draw_panel(mut v, "sp-bar", ui.Rect.new(accent_x, rect.y + 14.0, bar_w, rect.h - 28.0), bloodshot.PanelSpec {
+            radius: bar_w * 0.5
+            fill: pal.accent
+        })
+        let tx = if sb.side == 1i32 { rect.x + pad_x } else { rect.x + bar_w + pad_x + 8.0 }
+        bloodshot.draw_text(mut v, mut stage, "sp-name", sb.name, bloodshot.TextSpec {
+            x: tx
+            y: rect.y + pad_y
+            size_pt: sb.text_size
+            face: DISPLAY_FONT
+            ink: pal.ink
+        })
+        if !sb.handle.is_empty() {
+            bloodshot.draw_text(mut v, mut stage, "sp-handle", sb.handle, bloodshot.TextSpec {
+                x: tx
+                y: rect.y + pad_y + sb.text_size + 8.0
+                size_pt: sub_size
+                face: tweet.CHIRP
+                ink: pal.quiet
+            })
+        }
+    }
+}

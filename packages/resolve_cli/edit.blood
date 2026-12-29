@@ -398,3 +398,241 @@ result = {
     say(run_resolve_script(deliver_script, false, 120u32)?)
     say("5/5 Done.")
 }
+
+/// Generic idempotent 3-way-diff sync for ANY of the 6 native Bloodshot Fusion Generators
+/// (`BF Tweet`, `BF Picture`, `BF Chart`, `BF Passage`, `BF Speaker`, `BF Note`).
+pub fn sync_generator(
+    stable_id: str,
+    clip_name: str,
+    generator_name: str,
+    tool_prefix: str,
+    track: u32,
+    at_frame: i64,
+    duration_frames: i64,
+    inputs_json: str,
+    splines_json: str,
+    force: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
+    let force_py = if force { "True" } else { "False" }
+    let script = """
+import json
+tl = project.GetCurrentTimeline()
+assert tl, "No active timeline"
+start0 = tl.GetStartFrame()
+fps = float(tl.GetSetting("timelineFrameRate") or 25)
+stable_id = ${std.json.encode(stable_id)}
+gen_name = ${std.json.encode(generator_name)}
+prefix = ${std.json.encode(tool_prefix)}
+desired = json.loads(${std.json.encode(inputs_json)})
+splines = json.loads(${std.json.encode(splines_json)})
+force = $force_py
+
+def find_by_id(tid):
+    for ti in range(1, tl.GetTrackCount("video") + 1):
+        for item in (tl.GetItemListInTrack("video", ti) or []):
+            if item.GetFusionCompCount() < 1: continue
+            comp = item.GetFusionCompByIndex(1)
+            if not comp: continue
+            node = next((t for t in comp.GetToolList(False).values() if t.Name.startswith(prefix)), None)
+            if not node: continue
+            raw = node.GetInput("Comments") or ""
+            if isinstance(raw, str) and raw.startswith("BF_SYNC:"):
+                try:
+                    meta = json.loads(raw[len("BF_SYNC:"):])
+                    if meta.get("id") == tid: return item, comp, node, meta
+                except Exception: pass
+    return None, None, None, None
+
+def same_val(a, b):
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) < 1e-4
+    return str(a) == str(b)
+
+existing, comp, node, meta = find_by_id(stable_id)
+if existing is not None:
+    last = meta.get("last", {})
+    updated = []; preserved = []; conflicts = []
+    new_last = dict(last)
+    comp.Lock()
+    try:
+        for k, want in desired.items():
+            prev = last.get(k); live = node.GetInput(k)
+            if prev is not None and same_val(want, prev):
+                if not same_val(live, prev): preserved.append(k)
+                continue
+            if prev is None or same_val(live, prev) or force:
+                node.SetInput(k, want); new_last[k] = want; updated.append(k)
+            else:
+                conflicts.append({"key": k, "last": prev, "live": live, "want": want})
+        node.SetInput("Comments", "BF_SYNC:" + json.dumps({"id": stable_id, "last": new_last}))
+    finally:
+        comp.Unlock()
+    result = {"action": "synced", "id": stable_id, "uniqueId": existing.GetUniqueId(), "updated": updated, "preservedManual": preserved, "conflicts": conflicts}
+else:
+    target_track = int($track)
+    while tl.GetTrackCount("video") < target_track:
+        tl.AddTrack("video")
+    rec_frame = start0 + int($at_frame)
+    safe_f = int(tl.GetEndFrame()) + 100
+    ifps = max(1, int(round(fps)))
+    ff = safe_f % ifps; ss = (safe_f // ifps) % 60; mm = (safe_f // (ifps * 60)) % 60; hh = safe_f // (ifps * 3600)
+    tl.SetCurrentTimecode(f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}")
+    item = tl.InsertFusionGeneratorIntoTimeline(gen_name)
+    assert item, f"InsertFusionGeneratorIntoTimeline('{gen_name}') failed"
+    assert item.SetPosition({"trackIndex": target_track, "startFrame": rec_frame}), "SetPosition failed"
+    assert item.SetEnd(rec_frame + int($duration_frames)), "SetEnd failed"
+    item.SetName(${std.json.encode(clip_name)})
+    comp = item.GetFusionCompByIndex(1)
+    assert comp, f"No Fusion comp on {gen_name}"
+    comp.Lock()
+    try:
+        node = next((t for t in comp.GetToolList(False).values() if t.Name.startswith(prefix)), None)
+        assert node, f"Tool prefix '{prefix}' not found"
+        for k, v in desired.items():
+            node.SetInput(k, v)
+        for inp_name, kf_list in splines.items():
+            comp.CurrentTime = 0
+            sp = comp.BezierSpline()
+            setattr(node, inp_name, sp)
+            kfs = {}
+            for pt in kf_list:
+                f_idx = int(pt[0]); val = float(pt[1])
+                entry = {1: val}
+                if len(pt) >= 3 and pt[2] is not None: entry["RH"] = {float(pt[2]): 0.0}
+                if len(pt) >= 4 and pt[3] is not None: entry["LH"] = {float(pt[3]): 0.0}
+                kfs[f_idx] = entry
+            sp.SetKeyFrames(kfs)
+        node.SetInput("Comments", "BF_SYNC:" + json.dumps({"id": stable_id, "last": desired}))
+    finally:
+        comp.Unlock()
+    result = {"action": "placed", "id": stable_id, "generator": gen_name, "uniqueId": item.GetUniqueId(), "start": item.GetStart(), "end": item.GetEnd(), "duration": item.GetDuration()}
+"""
+    run_resolve_script(script, false, 30u32)?
+}
+
+/// Real DaVinci Resolve 4K proof showcasing all 5 new native Fusion Generator primitives
+/// (`BF Picture`, `BF Chart`, `BF Passage`, `BF Speaker`, `BF Note`) over continuous V1 backdrop.
+pub fn run_design_system_proof(posts_dir: str, fonts_dir: str, deliver_dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
+    say("1/4 Creating 4K 25fps DaVinci Wide Gamut timeline + continuous V1 blue dots...")
+    let setup = """
+pm = resolve.GetProjectManager()
+pm.DeleteProject("BF_DesignSystem_Proof")
+proj = pm.CreateProject("BF_DesignSystem_Proof")
+proj.SetSettings({
+    "timelineResolutionWidth": "3840", "timelineResolutionHeight": "2160", "timelineFrameRate": "25",
+    "colorScienceMode": "davinciYRGBColorManagedv2", "rcmPresetMode": "Custom",
+    "colorSpaceTimeline": "DaVinci WG/Intermediate", "colorSpaceOutput": "Rec.709-A",
+})
+mp = proj.GetMediaPool()
+tl = mp.CreateEmptyTimeline("DesignSystem_4K")
+tl.AddTrack("video"); tl.AddTrack("video"); tl.AddTrack("video")
+start0 = tl.GetStartFrame()
+dots = mp.ImportMedia([${std.json.encode("$posts_dir/dots.png")}])
+bg = mp.AppendToTimeline([{"mediaPoolItem": dots[0], "startFrame": 0, "endFrame": 124, "trackIndex": 1, "recordFrame": start0, "mediaType": 1}])[0]
+bg.SetEnd(start0 + 450)
+result = {"start0": start0, "bg": [bg.GetStart(), bg.GetEnd()]}
+"""
+    say(run_resolve_script(setup, false, 30u32)?)
+
+    say("2/4 Placing all 5 new native Fusion Generators via Blood sync_generator()...")
+    // 0..120 (0.0s - 4.8s): BF Picture — screenshot with zoom + pan + image-locked spotlight on "Ploy Mobile"
+    let pic_in = join_lines([
+        "{",
+        "\"InputImagePath\":${std.json.encode("$posts_dir/deezel-grid.jpg")},",
+        "\"InputFontsDir\":${std.json.encode(fonts_dir)},",
+        "\"InputBoxWidth\":1360,\"InputMaxHeight\":846,\"InputPosY\":-90,\"InputCorners\":18,",
+        "\"InputTitle\":\"Image-Locked Callout Demo\",\"InputCredit\":\"4K Lanczos5 + Pan/Zoom\",",
+        "\"InputTheme\":0,\"InputHighlightOn\":1,\"InputHighlightStyle\":2,",
+        "\"InputTargetX\":0.405,\"InputTargetY\":0.478,\"InputTargetW\":0.145,\"InputTargetH\":0.245,",
+        "\"InputHighlightLabel\":\"Stays locked on zoom\",\"InputAccent\":1",
+        "}",
+    ])
+    let pic_sp = "{\"InputZoom\":[[0,1.0,null,null],[24,1.0,22.0,null],[82,1.85,null,-22.0],[119,1.85,null,null]],\"InputPanX\":[[0,0.5,null,null],[24,0.5,22.0,null],[82,0.405,null,-22.0],[119,0.405,null,null]],\"InputPanY\":[[0,0.5,null,null],[24,0.5,22.0,null],[82,0.478,null,-22.0],[119,0.478,null,null]],\"InputHighlightProgress\":[[0,0.0,null,null],[18,0.0,8.0,null],[34,1.0,null,-8.0],[119,1.0,null,null]]}"
+    say(sync_generator("ds.picture", "BF Picture Demo", "BF Picture", "BFPicture", 2u32, 0, 120, pic_in, pic_sp, false)?)
+
+    // 120..240 (4.8s - 9.6s): BF Chart — horizontal bar chart with staggered reveal + focus dimming + bar-locked verdict
+    let ch_in = join_lines([
+        "{",
+        "\"InputFontsDir\":${std.json.encode(fonts_dir)},",
+        "\"InputTitle\":\"4K Render Throughput\",\"InputSubtitle\":\"Native Bloodshot OpenFX Metal vs Stock Fusion\",",
+        "\"InputUnit\":\" fps\",\"InputDataSpec\":\"Stock Fusion:2.1;Optimised Stock:9.4;GPU Fuse:14.8;Bloodshot OFX:23.7:focus:Live Reflow\",",
+        "\"InputOrientation\":0,\"InputBoxWidth\":1360,\"InputMaxHeight\":846,\"InputPosY\":-90,\"InputCorners\":18,",
+        "\"InputTheme\":1,\"InputAccent\":0",
+        "}",
+    ])
+    let ch_sp = "{\"InputReveal\":[[0,0.0,16.0,null],[42,1.0,null,-16.0],[119,1.0,null,null]],\"InputFocus\":[[0,0.0,null,null],[56,0.0,12.0,null],[80,1.0,null,-12.0],[119,1.0,null,null]]}"
+    say(sync_generator("ds.chart", "BF Chart Demo", "BF Chart", "BFChart", 2u32, 120, 120, ch_in, ch_sp, false)?)
+
+    // 240..360 (9.6s - 14.4s): BF Passage — editorial quote with live reflow + word-locked animated highlighter
+    let ps_in = join_lines([
+        "{",
+        "\"InputFontsDir\":${std.json.encode(fonts_dir)},",
+        "\"InputQuoteText\":\"The biggest lesson that can be read from 70 years of AI research is that general methods that leverage computation are ultimately the most effective, and by a large margin.\\\\n\\\\nSeeking an improvement that makes a difference in the shorter term, researchers seek to leverage their human knowledge of the domain, but the only thing that matters in the long run is the leveraging of computation.\",",
+        "\"InputSourceTitle\":\"The Bitter Lesson\",\"InputAuthor\":\"Rich Sutton, 2019\",",
+        "\"InputHighlightPhrase\":\"general methods that leverage computation are ultimately the most effective\",",
+        "\"InputBoxWidth\":1360,\"InputTextSize\":42,\"InputMaxHeight\":846,\"InputPosY\":-90,\"InputCorners\":18,\"InputTheme\":1",
+        "}",
+    ])
+    let ps_sp = "{\"InputHighlightProgress\":[[0,0.0,null,null],[18,0.0,16.0,null],[62,1.0,null,-16.0],[119,1.0,null,null]]}"
+    say(sync_generator("ds.passage", "BF Passage Demo", "BF Passage", "BFPassage", 2u32, 240, 120, ps_in, ps_sp, false)?)
+
+    // 360..450 (14.4s - 18.0s): BF Speaker (V2) + BF Note Aside Pill (V3) + BF Note Camera Box (V4)
+    let sp_in = join_lines([
+        "{",
+        "\"InputFontsDir\":${std.json.encode(fonts_dir)},",
+        "\"InputName\":\"Alex Rivera\",\"InputHandle\":\"@alexrivera · Systems Engineering\",",
+        "\"InputSide\":0,\"InputPosX\":-840,\"InputPosY\":240,\"InputTextSize\":42,\"InputCorners\":16,\"InputTheme\":1",
+        "}",
+    ])
+    let sp_sp = "{\"InputProgress\":[[0,0.0,8.0,null],[18,1.0,null,-8.0],[89,1.0,null,null]]}"
+    say(sync_generator("ds.speaker", "BF Speaker Demo", "BF Speaker", "BFSpeaker", 2u32, 360, 90, sp_in, sp_sp, false)?)
+
+    let nt_in = join_lines([
+        "{",
+        "\"InputFontsDir\":${std.json.encode(fonts_dir)},",
+        "\"InputText\":\"Zero dummy files in the Media Pool\",\"InputSubtext\":\"100% native Fusion Generators · 4K 16-bit linear\",",
+        "\"InputRole\":0,\"InputPosX\":0,\"InputPosY\":-300,\"InputTextSize\":42,\"InputTheme\":3",
+        "}",
+    ])
+    let nt_sp = "{\"InputProgress\":[[0,0.0,null,null],[10,0.0,8.0,null],[26,1.0,null,-8.0],[89,1.0,null,null]]}"
+    say(sync_generator("ds.note", "BF Note Aside Demo", "BF Note", "BFNote", 3u32, 360, 90, nt_in, nt_sp, false)?)
+
+    let box_in = join_lines([
+        "{",
+        "\"InputFontsDir\":${std.json.encode(fonts_dir)},",
+        "\"InputText\":\"Camera Callout Box\",\"InputRole\":2,",
+        "\"InputPosX\":360,\"InputPosY\":80,\"InputBoxWidth\":520,\"InputBoxHeight\":260,\"InputTextSize\":36,\"InputCorners\":20,\"InputTheme\":3",
+        "}",
+    ])
+    let box_sp = "{\"InputProgress\":[[0,0.0,null,null],[20,0.0,8.0,null],[36,1.0,null,-8.0],[89,1.0,null,null]]}"
+    say(sync_generator("ds.box", "BF Note Box Demo", "BF Note", "BFNote", 4u32, 360, 90, box_in, box_sp, false)?)
+
+    say("3/4 Delivering 18.0s 4K Design System proof MP4 inside DaVinci Resolve...")
+    let deliver = """
+import time
+pm = resolve.GetProjectManager()
+proj = pm.GetCurrentProject()
+tl = proj.GetCurrentTimeline()
+mp = proj.GetMediaPool()
+start0 = tl.GetStartFrame()
+proj.SetCurrentRenderFormatAndCodec("mp4", "H264")
+proj.SetRenderSettings({
+    "TargetDir": ${std.json.encode(deliver_dir)},
+    "CustomName": "bf_design_system_4k_proof",
+    "FormatWidth": 3840, "FormatHeight": 2160, "FrameRate": "25", "VideoQuality": 0,
+    "MarkIn": start0, "MarkOut": start0 + 449,
+})
+t0 = time.time()
+job = proj.AddRenderJob()
+proj.StartRendering([job])
+while proj.IsRenderingInProgress(): time.sleep(0.5)
+render_s = round(time.time() - t0, 2)
+status = proj.GetRenderJobStatus(job)
+pool = [c.GetName() for c in mp.GetRootFolder().GetClipList()]
+pm.DeleteProject("BF_DesignSystem_Proof")
+result = {"render_seconds": render_s, "render_status": status, "media_pool_clips": pool}
+"""
+    say(run_resolve_script(deliver, false, 120u32)?)
+    say("4/4 Done.")
+}
