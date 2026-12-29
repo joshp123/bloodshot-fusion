@@ -20,17 +20,17 @@
     "bloodshot-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1798487631,
-        "narHash": "sha256-H+kT5l/VpNrm7jCmEAHbOrgYbdx5s0rtrmOVaDZNx/k=",
+        "lastModified": 1798531751,
+        "narHash": "sha256-3+A5VXX2iJx7uZr8rL6BOgbH3MOSKDBsNecYIpr7MXs=",
         "owner": "anomalyco",
         "repo": "bloodshot",
-        "rev": "a0a2e59a86939c5419240e547ab7d8d2cfb45492",
+        "rev": "d4907bcc55dc0484dc63fcafeaeab30393fe9495",
         "type": "github"
       },
       "original": {
         "owner": "anomalyco",
         "repo": "bloodshot",
-        "rev": "a0a2e59a86939c5419240e547ab7d8d2cfb45492",
+        "rev": "d4907bcc55dc0484dc63fcafeaeab30393fe9495",
         "type": "github"
       }
     },

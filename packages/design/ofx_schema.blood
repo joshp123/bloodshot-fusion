@@ -1,8 +1,9 @@
-/// Single source of truth in pure Blood for all 6 OpenFX Metal plugins and Fusion Generators.
+/// Single source of truth in pure Blood for all 6 stock OpenFX Metal plugins and Fusion Generators.
 /// Drives:
-///   1. OpenFX 1.4 C ABI registration & Inspector parameter definitions (`bf_ofx_schema_json`)
-///   2. Fusion Generator & Effect `.setting` template generation (`packages/resolve_cli/templates.blood`)
-///   3. Bloodshot `FilmParams` key names (zero drift across OpenFX, Blood, and Fusion!)
+///   1. OpenFX 1.4 C ABI registration & Inspector parameter definitions (`stock_schema_json`)
+///   2. Fusion Generator & Effect `.setting` template generation (`bf templates`)
+///   3. Bloodshot `FilmParams` parsing (`param_str` / `param_f32` / `param_i32` / `param_bool`) —
+///      every default, key name, and range lives here once with zero drift.
 namespace design
 
 @derive(std.Json)
@@ -15,7 +16,7 @@ pub struct OfxParamDef {
     pub label: str
     /// "string" | "double" | "bool" | "choice"
     pub kind: str
-    /// Inspector page ("Controls" | "Highlight")
+    /// Inspector page ("Controls" | "Style" | "Highlight")
     pub page: str = "Controls"
     /// Fusion published input name (e.g. "InputBoxWidth")
     pub fusion_input: str
@@ -31,6 +32,8 @@ pub struct OfxParamDef {
     pub velocity: bool = false
     /// Omit from Fusion Generator published inputs when true
     pub hide_in_generator: bool = false
+    /// Max UTF-8 byte length for string parameters
+    pub max_bytes: u64 = 256
 }
 
 @derive(std.Json)
@@ -47,69 +50,145 @@ pub struct OfxPluginDef {
     pub posts_param: str = ""
     /// Parameter name holding backdrop image (tweet only)
     pub backdrop_param: str = ""
+    /// Parameter name holding explicit display font path (included in session key)
+    pub display_font_param: str = "DisplayFont"
+    /// Forward OpenFX timeline frame (`host_time_f`, `host_fps`, `host_clip_start_f`) to Blood controls
+    pub pass_time: bool = false
     pub params: Vec<OfxParamDef>
 }
 
-priv fn p_str(name: str, key: str, label: str, fusion_input: str, def: str, page: str) -> OfxParamDef {
-    OfxParamDef { name: name.clone(), key: key.clone(), label: label.clone(), kind: "string", page: page.clone(), fusion_input: fusion_input.clone(), str_default: def.clone() }
+pub fn p_str(name: str, key: str, label: str, fusion_input: str, def: str, page: str, max_bytes: u64 = 256) -> OfxParamDef {
+    OfxParamDef {
+        name: name.clone(), key: key.clone(), label: label.clone(), kind: "string",
+        page: page.clone(), fusion_input: fusion_input.clone(), str_default: def.clone(), max_bytes
+    }
 }
 
-priv fn p_dbl(name: str, key: str, label: str, fusion_input: str, def: f64, lo: f64, hi: f64, page: str) -> OfxParamDef {
-    OfxParamDef { name: name.clone(), key: key.clone(), label: label.clone(), kind: "double", page: page.clone(), fusion_input: fusion_input.clone(), num_default: def, min_val: lo, max_val: hi }
+pub fn p_dbl(name: str, key: str, label: str, fusion_input: str, def: f64, lo: f64, hi: f64, page: str) -> OfxParamDef {
+    OfxParamDef {
+        name: name.clone(), key: key.clone(), label: label.clone(), kind: "double",
+        page: page.clone(), fusion_input: fusion_input.clone(), num_default: def, min_val: lo, max_val: hi
+    }
 }
 
-priv fn p_dbl_vel(name: str, key: str, label: str, fusion_input: str, def: f64, lo: f64, hi: f64, page: str) -> OfxParamDef {
-    OfxParamDef { name: name.clone(), key: key.clone(), label: label.clone(), kind: "double", page: page.clone(), fusion_input: fusion_input.clone(), num_default: def, min_val: lo, max_val: hi, velocity: true }
+pub fn p_dbl_vel(name: str, key: str, label: str, fusion_input: str, def: f64, lo: f64, hi: f64, page: str) -> OfxParamDef {
+    OfxParamDef {
+        name: name.clone(), key: key.clone(), label: label.clone(), kind: "double",
+        page: page.clone(), fusion_input: fusion_input.clone(), num_default: def, min_val: lo, max_val: hi, velocity: true
+    }
 }
 
-priv fn p_bool(name: str, key: str, label: str, fusion_input: str, def: bool, page: str) -> OfxParamDef {
-    OfxParamDef { name: name.clone(), key: key.clone(), label: label.clone(), kind: "bool", page: page.clone(), fusion_input: fusion_input.clone(), num_default: if def { 1.0 } else { 0.0 } }
+pub fn p_bool(name: str, key: str, label: str, fusion_input: str, def: bool, page: str) -> OfxParamDef {
+    OfxParamDef {
+        name: name.clone(), key: key.clone(), label: label.clone(), kind: "bool",
+        page: page.clone(), fusion_input: fusion_input.clone(), num_default: if def { 1.0 } else { 0.0 }
+    }
 }
 
-priv fn p_choice(name: str, key: str, label: str, fusion_input: str, def: i32, choices: Vec<str>, page: str) -> OfxParamDef {
-    OfxParamDef { name: name.clone(), key: key.clone(), label: label.clone(), kind: "choice", page: page.clone(), fusion_input: fusion_input.clone(), num_default: def.to_f64(), choices: choices.clone() }
+pub fn p_choice(name: str, key: str, label: str, fusion_input: str, def: i32, choices: Vec<str>, page: str) -> OfxParamDef {
+    let hi = if choices.len() > 0 { (choices.len() - 1).to_f64() } else { 0.0 }
+    OfxParamDef {
+        name: name.clone(), key: key.clone(), label: label.clone(), kind: "choice",
+        page: page.clone(), fusion_input: fusion_input.clone(), num_default: def.to_f64(),
+        min_val: 0.0, max_val: hi, choices: choices.clone()
+    }
 }
 
-priv fn theme_param(def: i32) -> OfxParamDef {
+pub fn theme_param(def: i32) -> OfxParamDef {
     p_choice("Theme", "theme", "Theme", "InputTheme", def,
-        ["White Paper", "Editorial Cream", "Dark Slate", "Electric Lime", "Cobalt Blue"], "Controls")
+        ["Light Paper", "Warm Paper", "Dark Slate"], "Style")
 }
 
-priv fn accent_param(def: i32, page: str) -> OfxParamDef {
+pub fn accent_param(def: i32, page: str) -> OfxParamDef {
     p_choice("Accent", "accent", "Accent", "InputAccent", def,
-        ["Cobalt Blue", "Electric Lime", "Coral Red"], page)
+        ["Blue", "Amber", "Red"], page)
 }
 
-priv fn color_space_param() -> OfxParamDef {
+pub fn color_space_param() -> OfxParamDef {
     p_choice("ColorSpace", "", "Working Colour Space", "InputColorSpace", 0i32,
-        ["DaVinci Wide Gamut (Linear)", "Rec.709 (Linear)", "sRGB (Direct)"], "Controls")
+        ["DaVinci Wide Gamut (Linear)", "Rec.709 (Linear)"], "Style")
 }
 
-priv fn composite_over_param(hide_in_gen: bool) -> OfxParamDef {
+pub fn composite_over_param(hide_in_gen: bool) -> OfxParamDef {
     OfxParamDef {
         name: "CompositeOverInput", key: "", label: "Composite Over Input Clip",
-        kind: "bool", page: "Controls", fusion_input: "InputCompositeOver",
+        kind: "bool", page: "Style", fusion_input: "InputCompositeOver",
         num_default: 0.0, hide_in_generator: hide_in_gen,
     }
 }
 
-pub fn ofx_plugins() -> Vec<OfxPluginDef> {
+/// Find a parameter definition by its `FilmParams` key.
+pub fn find_param(pdef: OfxPluginDef, key: str) -> OfxParamDef fails { bloodshot.Error } {
+    for pm in pdef.params {
+        if pm.key == key { return pm.clone() }
+    }
+    fail bloodshot.err(.InvalidInput, "unknown schema key '$key' on ${pdef.kind}")
+}
+
+/// Read a string parameter using exact schema key, default, and max_bytes.
+pub fn param_str(pdef: OfxPluginDef, mut p: bloodshot.FilmParams, key: str) -> str fails { bloodshot.Error } {
+    let pm = find_param(pdef, key)?
+    p.text(bloodshot.TextParam { name: pm.key, initial: pm.str_default, max_bytes: pm.max_bytes })?
+}
+
+/// Read a float parameter using exact schema key, default, min, and max.
+pub fn param_f32(pdef: OfxPluginDef, mut p: bloodshot.FilmParams, key: str) -> f32 fails { bloodshot.Error } {
+    let pm = find_param(pdef, key)?
+    let v = p.float(bloodshot.FloatParam {
+        name: pm.key, domain: .Look, initial: pm.num_default, min: pm.min_val, max: pm.max_val
+    })?
+    v.to_f32()
+}
+
+/// Read a velocity channel (`<key>_vel`) paired with a `velocity: true` double parameter.
+pub fn param_vel_f32(mut p: bloodshot.FilmParams, key: str) -> f32 fails { bloodshot.Error } {
+    let v = p.float(bloodshot.FloatParam {
+        name: "${key}_vel", domain: .Edit, initial: 0.0, min: -10.0, max: 10.0
+    })?
+    v.to_f32()
+}
+
+/// Read a choice index using exact schema key, default, and choice count.
+pub fn param_choice_i32(pdef: OfxPluginDef, mut p: bloodshot.FilmParams, key: str) -> i32 fails { bloodshot.Error } {
+    let pm = find_param(pdef, key)?
+    let v = p.float(bloodshot.FloatParam {
+        name: pm.key, domain: .Look, initial: pm.num_default, min: pm.min_val, max: pm.max_val
+    })?
+    v.to_i32()
+}
+
+/// Read a boolean parameter using exact schema key and default.
+pub fn param_bool(pdef: OfxPluginDef, mut p: bloodshot.FilmParams, key: str) -> bool fails { bloodshot.Error } {
+    let pm = find_param(pdef, key)?
+    p.boolean(bloodshot.BoolParam { name: pm.key, initial: pm.num_default >= 0.5 })?
+}
+
+pub fn stock_plugin_by_kind(kind: str) -> OfxPluginDef fails { bloodshot.Error } {
+    for pdef in stock_plugins() {
+        if pdef.kind == kind { return pdef.clone() }
+    }
+    fail bloodshot.err(.InvalidInput, "unknown stock plugin kind '$kind'")
+}
+
+/// Canonical catalogue of the 6 stock Bloodshot Fusion plugins (ordinary Blood function — no `@export`).
+pub fn stock_plugins() -> Vec<OfxPluginDef> {
     [
         // 0: BF Tweet
         OfxPluginDef {
             id: "com.bloodshotfusion.BFTweet"
             name: "BF Bloodshot Tweet"
-            description: "Native Bloodshot X/Tweet renderer with live Chirp reflow, phrase highlighter, and zero-copy Metal compositing"
+            description: "Native Bloodshot X/Tweet renderer with live Chirp reflow, phrase highlighter, and 16-bit Metal compositing"
             kind: "tweet"
             group_name: "BFTweet"
             template_name: "BF Tweet"
             asset_param: "TweetURL"
             posts_param: "PostsDir"
             backdrop_param: "BackdropImage"
+            display_font_param: ""
             params: [
-                p_str("TweetURL", "url", "Tweet URL / ID", "InputTweetURL", "", "Controls"),
-                p_str("PostsDir", "", "Posts Folder", "InputPostsDir", "", "Controls"),
-                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
+                p_str("TweetURL", "url", "Tweet URL / ID", "InputTweetURL", "", "Controls", 256),
+                p_str("PostsDir", "", "Posts Folder", "InputPostsDir", "", "Controls", 512),
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
                 p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 360.0, 1900.0, "Controls"),
                 p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 40.0, 18.0, 80.0, "Controls"),
                 p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 846.0, 180.0, 1060.0, "Controls"),
@@ -117,19 +196,22 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
                 p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -90.0, -540.0, 540.0, "Controls"),
                 p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
                 p_dbl_vel("Scroll", "scroll", "Scroll (0-1)", "InputScroll", 0.0, 0.0, 1.0, "Controls"),
-                p_str("HighlightPhrase", "highlight_phrase", "Highlight Phrase", "InputHighlightPhrase", "", "Controls"),
+                p_str("HighlightPhrase", "highlight_phrase", "Highlight Phrase", "InputHighlightPhrase", "", "Controls", 512),
                 p_dbl("HighlightProgress", "highlight_progress", "Highlight Wipe (0-1)", "InputHighlightProgress", 1.0, 0.0, 1.0, "Controls"),
-                p_choice("HighlightAccent", "highlight_accent", "Highlight Colour", "InputHighlightAccent", 0i32,
-                    ["Electric Lime", "Amber Yellow", "Soft Blue", "Coral"], "Controls"),
+                p_str("HighlightColor", "highlight_color", "Highlight Colour (#RRGGBB)", "InputHighlightColor", "", "Controls", 16),
                 p_bool("IncludeQuote", "include_quoted_tweet", "Show Quoted Tweet", "InputIncludeQuote", true, "Controls"),
-                p_bool("FullQuote", "full_quote", "Full Quoted Text", "InputFullQuote", false, "Controls"),
+                p_bool("FullQuote", "full_quote", "Full Quoted Text", "InputFullQuote", true, "Controls"),
                 p_bool("PinAuthor", "pin_author", "Pin Author Header", "InputPinAuthor", false, "Controls"),
                 p_bool("IncludePicture", "include_picture", "Show Picture", "InputIncludePicture", true, "Controls"),
                 p_bool("IncludeNote", "include_community_note", "Show Community Note", "InputIncludeNote", true, "Controls"),
                 p_bool("ShowViews", "show_view_metrics", "Show Views & Metrics", "InputShowViews", true, "Controls"),
+                theme_param(0i32),
+                p_str("PaperColor", "paper_color", "Card Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
+                p_dbl("ShadowRadius", "shadow_radius", "Shadow Radius (px)", "InputShadowRadius", 18.0, 0.0, 48.0, "Style"),
                 p_choice("Backdrop", "backdrop", "Backdrop", "InputBackdrop", 0i32,
-                    ["Clear (Transparent)", "Solid Colour", "Image"], "Controls"),
-                p_str("BackdropImage", "backdrop_image", "Backdrop Image", "InputBackdropImage", "", "Controls"),
+                    ["Clear (Transparent)", "Solid Colour", "Image"], "Style"),
+                p_str("BackdropColor", "backdrop_color", "Backdrop Colour (#RRGGBB)", "InputBackdropColor", "#141928", "Style", 16),
+                p_str("BackdropImage", "backdrop_image", "Backdrop Image", "InputBackdropImage", "", "Style", 512),
                 color_space_param(),
                 composite_over_param(false),
             ]
@@ -144,8 +226,9 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
             template_name: "BF Picture"
             asset_param: "ImagePath"
             params: [
-                p_str("ImagePath", "image_path", "Image Path", "InputImagePath", "", "Controls"),
-                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
+                p_str("ImagePath", "image_path", "Image Path", "InputImagePath", "", "Controls", 512),
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
+                p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
                 p_choice("FitMode", "fit_mode", "Fit Mode", "InputFitMode", 0i32, ["Fit Card", "Fill Screen"], "Controls"),
                 p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 320.0, 1920.0, "Controls"),
                 p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 846.0, 180.0, 1080.0, "Controls"),
@@ -155,9 +238,8 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
                 p_dbl("Zoom", "zoom", "Zoom", "InputZoom", 1.0, 1.0, 5.0, "Controls"),
                 p_dbl("PanX", "pan_x", "Pan X (0-1)", "InputPanX", 0.5, 0.0, 1.0, "Controls"),
                 p_dbl("PanY", "pan_y", "Pan Y (0-1)", "InputPanY", 0.5, 0.0, 1.0, "Controls"),
-                p_str("Title", "title", "Title", "InputTitle", "", "Controls"),
-                p_str("Credit", "credit", "Credit", "InputCredit", "", "Controls"),
-                theme_param(0i32),
+                p_str("Title", "title", "Title", "InputTitle", "", "Controls", 256),
+                p_str("Credit", "credit", "Credit", "InputCredit", "", "Controls", 256),
                 p_bool("HighlightOn", "highlight_on", "Show Highlight", "InputHighlightOn", false, "Highlight"),
                 p_choice("HighlightStyle", "highlight_style", "Highlight Style", "InputHighlightStyle", 0i32,
                     ["Rounded Box", "Ring / Pill", "Dim Spotlight"], "Highlight"),
@@ -165,9 +247,13 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
                 p_dbl("TargetY", "target_y", "Target Y (0-1)", "InputTargetY", 0.5, 0.0, 1.0, "Highlight"),
                 p_dbl("TargetW", "target_w", "Target Width (0-1)", "InputTargetW", 0.24, 0.02, 1.0, "Highlight"),
                 p_dbl("TargetH", "target_h", "Target Height (0-1)", "InputTargetH", 0.16, 0.02, 1.0, "Highlight"),
-                p_str("HighlightLabel", "highlight_label", "Highlight Label", "InputHighlightLabel", "", "Highlight"),
+                p_str("HighlightLabel", "highlight_label", "Highlight Label", "InputHighlightLabel", "", "Highlight", 128),
                 p_dbl("HighlightProgress", "highlight_progress", "Highlight Reveal (0-1)", "InputHighlightProgress", 1.0, 0.0, 1.0, "Highlight"),
                 accent_param(2i32, "Highlight"),
+                p_str("AccentColor", "accent_color", "Accent Colour (#RRGGBB)", "InputAccentColor", "", "Highlight", 16),
+                theme_param(0i32),
+                p_str("PaperColor", "paper_color", "Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
+                p_str("InkColor", "ink_color", "Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
                 color_space_param(),
                 composite_over_param(true),
             ]
@@ -181,14 +267,15 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
             group_name: "BFChart"
             template_name: "BF Chart"
             params: [
-                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
-                p_str("Title", "title", "Title", "InputTitle", "Benchmark", "Controls"),
-                p_str("Subtitle", "subtitle", "Subtitle", "InputSubtitle", "", "Controls"),
-                p_str("AxisNote", "axis_note", "Direction / Axis Note", "InputAxisNote", "", "Controls"),
-                p_str("Footnote", "footnote", "Source / Caveat Footnote", "InputFootnote", "", "Controls"),
-                p_str("Unit", "unit", "Unit", "InputUnit", "", "Controls"),
-                p_str("DataSpec", "data_spec", "Data", "InputDataSpec", "Alpha:42;Beta:68;Gamma:94:focus:Fastest;Delta:57", "Controls"),
-                p_str("RingRange", "ring_range", "Highlight Ring Range", "InputRingRange", "", "Controls"),
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
+                p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
+                p_str("Title", "title", "Title", "InputTitle", "Benchmark", "Controls", 256),
+                p_str("Subtitle", "subtitle", "Subtitle", "InputSubtitle", "", "Controls", 256),
+                p_str("AxisNote", "axis_note", "Direction / Axis Note", "InputAxisNote", "", "Controls", 256),
+                p_str("Footnote", "footnote", "Source / Caveat Footnote", "InputFootnote", "", "Controls", 512),
+                p_str("Unit", "unit", "Unit", "InputUnit", "", "Controls", 32),
+                p_str("DataSpec", "data_spec", "Data", "InputDataSpec", "Alpha:42;Beta:68;Gamma:94:focus:Fastest;Delta:57", "Controls", 2048),
+                p_str("RingRange", "ring_range", "Highlight Ring Range", "InputRingRange", "", "Controls", 32),
                 p_choice("Orientation", "orientation", "Orientation", "InputOrientation", 0i32,
                     ["Horizontal Bars", "Vertical Columns"], "Controls"),
                 p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 480.0, 1840.0, "Controls"),
@@ -199,7 +286,11 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
                 p_dbl("Reveal", "reveal", "Reveal (0-1)", "InputReveal", 1.0, 0.0, 1.0, "Controls"),
                 p_dbl("Focus", "focus", "Focus (0-1)", "InputFocus", 0.0, 0.0, 1.0, "Controls"),
                 theme_param(1i32),
-                accent_param(0i32, "Controls"),
+                accent_param(0i32, "Style"),
+                p_str("PaperColor", "paper_color", "Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
+                p_str("InkColor", "ink_color", "Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
+                p_str("AccentColor", "accent_color", "Accent (#RRGGBB)", "InputAccentColor", "", "Style", 16),
+                p_str("HighlightColor", "highlight_color", "Highlight (#RRGGBB)", "InputHighlightColor", "", "Style", 16),
                 color_space_param(),
                 composite_over_param(true),
             ]
@@ -213,11 +304,12 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
             group_name: "BFPassage"
             template_name: "BF Passage"
             params: [
-                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
-                p_str("QuoteText", "quote_text", "Passage Text", "InputQuoteText", "", "Controls"),
-                p_str("SourceTitle", "source_title", "Source", "InputSourceTitle", "", "Controls"),
-                p_str("Author", "author", "Author", "InputAuthor", "", "Controls"),
-                p_str("HighlightPhrase", "highlight_phrase", "Highlight Phrase", "InputHighlightPhrase", "", "Controls"),
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
+                p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
+                p_str("QuoteText", "quote_text", "Passage Text", "InputQuoteText", "", "Controls", 2048),
+                p_str("SourceTitle", "source_title", "Source", "InputSourceTitle", "", "Controls", 256),
+                p_str("Author", "author", "Author", "InputAuthor", "", "Controls", 256),
+                p_str("HighlightPhrase", "highlight_phrase", "Highlight Phrase", "InputHighlightPhrase", "", "Controls", 256),
                 p_dbl("HighlightProgress", "highlight_progress", "Highlight Wipe (0-1)", "InputHighlightProgress", 1.0, 0.0, 1.0, "Controls"),
                 p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 420.0, 1840.0, "Controls"),
                 p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 42.0, 22.0, 76.0, "Controls"),
@@ -227,6 +319,10 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
                 p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
                 p_dbl_vel("Scroll", "scroll", "Scroll (0-1)", "InputScroll", 0.0, 0.0, 1.0, "Controls"),
                 theme_param(1i32),
+                p_str("PaperColor", "paper_color", "Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
+                p_str("InkColor", "ink_color", "Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
+                p_str("AccentColor", "accent_color", "Accent (#RRGGBB)", "InputAccentColor", "", "Style", 16),
+                p_str("HighlightColor", "highlight_color", "Highlight (#RRGGBB)", "InputHighlightColor", "", "Style", 16),
                 color_space_param(),
                 composite_over_param(true),
             ]
@@ -235,25 +331,31 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
         OfxPluginDef {
             id: "com.bloodshotfusion.BFSpeaker"
             name: "BF Bloodshot Speaker"
-            description: "Native Bloodshot lower-third speaker badge with optional custom sticker art"
+            description: "Native Bloodshot lower-third speaker badge with optional show sticker art"
             kind: "speaker"
             group_name: "BFSpeaker"
             template_name: "BF Speaker"
             asset_param: "BadgeImage"
             params: [
-                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
-                p_str("Name", "name", "Name", "InputName", "Speaker", "Controls"),
-                p_str("Handle", "handle", "Handle / Role", "InputHandle", "@handle", "Controls"),
-                p_str("BadgeImage", "badge_image", "Sticker Badge PNG", "InputBadgeImage", "", "Controls"),
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
+                p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
+                p_str("Name", "name", "Name", "InputName", "Speaker", "Controls", 128),
+                p_str("Handle", "handle", "Handle / Role", "InputHandle", "@handle", "Controls", 128),
+                p_str("BadgeImage", "badge_image", "Sticker Badge PNG", "InputBadgeImage", "", "Controls", 512),
                 p_choice("Side", "side", "Anchor Side", "InputSide", 0i32, ["Left", "Right"], "Controls"),
                 p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", -680.0, -920.0, 920.0, "Controls"),
                 p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", 340.0, -500.0, 500.0, "Controls"),
                 p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 40.0, 20.0, 96.0, "Controls"),
                 p_dbl("BadgeScale", "badge_scale", "Whole Badge Scale", "InputBadgeScale", 1.0, 0.4, 1.5, "Controls"),
                 p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 16.0, 0.0, 40.0, "Controls"),
-                p_dbl("TiltDeg", "tilt_deg", "Tilt Angle (deg)", "InputTiltDeg", 3.0, -15.0, 15.0, "Controls"),
-                theme_param(1i32),
+                p_dbl("TiltDeg", "tilt_deg", "Tilt Angle (deg)", "InputTiltDeg", 0.0, -15.0, 15.0, "Controls"),
                 p_dbl("Progress", "progress", "Reveal (0-1)", "InputProgress", 1.0, 0.0, 1.0, "Controls"),
+                p_dbl("StickerAnchorX", "sticker_anchor_x", "Sticker Anchor X (px)", "InputStickerAnchorX", 960.0, 0.0, 1920.0, "Style"),
+                p_dbl("StickerAnchorY", "sticker_anchor_y", "Sticker Anchor Y (px)", "InputStickerAnchorY", 540.0, 0.0, 1080.0, "Style"),
+                theme_param(1i32),
+                p_str("PaperColor", "paper_color", "Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
+                p_str("InkColor", "ink_color", "Name Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
+                p_str("AccentColor", "accent_color", "Accent / Handle (#RRGGBB)", "InputAccentColor", "", "Style", 16),
                 color_space_param(),
                 composite_over_param(true),
             ]
@@ -262,14 +364,15 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
         OfxPluginDef {
             id: "com.bloodshotfusion.BFNote"
             name: "BF Bloodshot Note"
-            description: "Native Bloodshot editorial sticker aside, label, camera box, ring, or pill card"
+            description: "Native Bloodshot editorial sticker aside, label, camera box, true vector oval, or pill card"
             kind: "note"
             group_name: "BFNote"
             template_name: "BF Note"
             params: [
-                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls"),
-                p_str("Text", "text", "Text", "InputText", "Key takeaway", "Controls"),
-                p_str("Subtext", "subtext", "Subtext", "InputSubtext", "", "Controls"),
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
+                p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
+                p_str("Text", "text", "Text", "InputText", "Key takeaway", "Controls", 256),
+                p_str("Subtext", "subtext", "Subtext", "InputSubtext", "", "Controls", 256),
                 p_choice("Role", "role", "Role", "InputRole", 0i32,
                     ["Sticker Aside", "Sticker Label", "Camera Highlight Box", "Solid Pill Card", "Camera Ring / Oval"], "Controls"),
                 p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
@@ -279,8 +382,10 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
                 p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 56.0, 18.0, 120.0, "Controls"),
                 p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 60.0, "Controls"),
                 p_dbl("TiltDeg", "tilt_deg", "Tilt Angle (deg)", "InputTiltDeg", -2.0, -15.0, 15.0, "Controls"),
-                theme_param(3i32),
                 p_dbl("Progress", "progress", "Reveal (0-1)", "InputProgress", 1.0, 0.0, 1.0, "Controls"),
+                theme_param(0i32),
+                p_str("PaperColor", "paper_color", "Fill / Text Colour (#RRGGBB)", "InputPaperColor", "", "Style", 16),
+                p_str("InkColor", "ink_color", "Outline / Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
                 color_space_param(),
                 composite_over_param(true),
             ]
@@ -288,13 +393,12 @@ pub fn ofx_plugins() -> Vec<OfxPluginDef> {
     ]
 }
 
-/// Export the JSON schema of all 6 plugins for the thin C/Metal OpenFX loader (zero C++ duplication).
-@export("bf_ofx_schema_json")
-pub fn bf_ofx_schema_json(mut out: [u8]) -> u64 {
-    let encoded = std.json.encode(ofx_plugins())
-    let bytes = std.bytes.of_str(encoded)
-    if out.len() == 0 { return bytes.len() }
-    let n = std.num.min<u64>(bytes.len(), out.len())
-    for i in 0..n { out[i] = bytes[i] }
-    bytes.len()
+/// Encode any plugin catalogue (stock or stock + custom show plugins) to JSON for the OpenFX host.
+pub fn encode_schema_json(plugins: Vec<OfxPluginDef>) -> str {
+    std.json.encode(plugins)
+}
+
+/// Encode the stock 6-plugin catalogue to JSON (no `@export` here; wrapped by `packages/ofx_host`).
+pub fn stock_schema_json() -> str {
+    encode_schema_json(stock_plugins())
 }

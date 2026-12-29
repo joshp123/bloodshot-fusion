@@ -1,0 +1,965 @@
+/// Strongly-typed Blood authoring API (`Show`, `EditPlan`, `At`, `Cue`, spoken-word cues).
+/// Channel shows construct a `Show` with their `design.Look`,
+/// place and revise graphics in real Blood code, and push them idempotently to DaVinci Resolve.
+namespace resolve
+
+/// Clip-local animation cue compiled into a Fusion BezierSpline (and Bloodshot `Seq` in previews).
+@derive(Copy)
+pub struct Cue {
+    pub start_s: f64
+    pub end_s: f64
+    pub from: f32 = 0.0
+    pub to: f32 = 1.0
+}
+
+pub fn Cue.glide(from_s: f64, to_s: f64) -> Cue {
+    Cue { start_s: from_s, end_s: to_s, from: 0.0, to: 1.0 }
+}
+
+pub fn Cue.range(from_s: f64, to_s: f64, from: f32, to: f32) -> Cue {
+    Cue { start_s: from_s, end_s: to_s, from, to }
+}
+
+/// Where a clip begins on the Resolve timeline.
+pub enum At {
+    Frame { frame: i64 }
+    Seconds { seconds: f64 }
+    Timecode { tc: str }
+    After { id: str }
+}
+
+pub fn At.frame(frame: i64) -> At { .Frame { frame } }
+pub fn At.seconds(seconds: f64) -> At { .Seconds { seconds } }
+pub fn At.timecode(tc: str) -> At { .Timecode { tc: tc.clone() } }
+pub fn At.after(id: str) -> At { .After { id: id.clone() } }
+
+/// Parse `HH:MM:SS:FF` (or `MM:SS:FF` or `HH:MM:SS`) into integer frames at `fps`.
+pub fn parse_timecode_frames(tc: str, fps: u32) -> i64 fails { bloodshot.Error } {
+    let parts = tc.trim().split(":")
+    let f = fps.to_i64()
+    if parts.len() == 4 {
+        let hh = std.num.parse_i64(parts[0]) catch { _ => fail bloodshot.err(.InvalidInput, "bad timecode '$tc'") }
+        let mm = std.num.parse_i64(parts[1]) catch { _ => fail bloodshot.err(.InvalidInput, "bad timecode '$tc'") }
+        let ss = std.num.parse_i64(parts[2]) catch { _ => fail bloodshot.err(.InvalidInput, "bad timecode '$tc'") }
+        let ff = std.num.parse_i64(parts[3]) catch { _ => fail bloodshot.err(.InvalidInput, "bad timecode '$tc'") }
+        return ((hh * 3600 + mm * 60 + ss) * f) + ff
+    }
+    if parts.len() == 3 {
+        let hh = std.num.parse_i64(parts[0]) catch { _ => fail bloodshot.err(.InvalidInput, "bad timecode '$tc'") }
+        let mm = std.num.parse_i64(parts[1]) catch { _ => fail bloodshot.err(.InvalidInput, "bad timecode '$tc'") }
+        let ss = std.num.parse_i64(parts[2]) catch { _ => fail bloodshot.err(.InvalidInput, "bad timecode '$tc'") }
+        return (hh * 3600 + mm * 60 + ss) * f
+    }
+    fail bloodshot.err(.InvalidInput, "expected HH:MM:SS:FF timecode, got '$tc'")
+}
+
+/// One caption cue loaded from a TSV (`frame\ttext` or `seconds\ttext`) for spoken-word cue lookup.
+pub struct SpokenCue {
+    pub at_s: f64
+    pub text: str
+}
+
+/// A cubic-bezier keyframe point `[frame, value, rh, lh]` for Fusion splines.
+@derive(Copy)
+pub struct SplineKey {
+    pub frame: i64
+    pub value: f64
+    pub rh: Option<f64> = .None
+    pub lh: Option<f64> = .None
+}
+
+pub struct PlannedSpline {
+    pub input_name: str
+    pub keys: Vec<SplineKey>
+}
+
+pub struct PlannedTransition {
+    pub name: str
+    pub frames: i64
+    pub card_height: f32
+    pub card_pos_y: f32
+    pub paper: ui.Color
+}
+
+pub struct PlannedMedia {
+    pub id: str
+    pub name: str
+    pub path: str
+    pub track: u32
+    pub at_frame: i64
+    pub duration_frames: i64
+    pub source_start: i64 = 0
+    pub source_end: i64 = 124
+}
+
+pub struct PlannedGenerator {
+    pub id: str
+    pub name: str
+    pub generator: str
+    pub group_name: str
+    pub track: u32
+    pub at_frame: i64
+    pub after_id: str = ""
+    pub duration_frames: i64
+    pub inputs_json: str
+    pub splines_json: str
+    pub transition: Option<PlannedTransition> = .None
+}
+
+pub struct EditPlan {
+    pub look: design.Look
+    pub fps: u32
+    pub media: Vec<PlannedMedia> = []
+    pub generators: Vec<PlannedGenerator> = []
+    pub total_frames: i64 = 0
+}
+
+pub struct TweetPlacement {
+    pub id: str
+    pub name: str = ""
+    pub url: str
+    pub at: At
+    /// Duration in seconds; `<= 0.0` auto-computes from `Look.reading` words-per-second policy.
+    pub seconds: f64 = 0.0
+    pub track: u32 = 2u32
+    /// Override card metrics (`<= 0.0` inherits from `Look.card`).
+    pub box_width: f32 = 0.0
+    pub text_size: f32 = 0.0
+    pub max_height: f32 = 0.0
+    pub pos_x: Option<f32> = .None
+    pub pos_y: Option<f32> = .None
+    pub corners: Option<f32> = .None
+    pub backdrop: Option<design.Backdrop> = .None
+    pub paper_color: Option<ui.Color> = .None
+    pub include_quoted_tweet: bool = true
+    pub full_quote: bool = true
+    pub pin_author: bool = false
+    pub include_picture: bool = true
+    pub include_community_note: bool = true
+    pub show_view_metrics: bool = true
+    pub scroll: Option<Cue> = .None
+    /// Optional spoken phrase from `Show.load_captions_tsv`; triggers a 1.28s scroll glide at that moment.
+    pub scroll_on_words: str = ""
+    pub highlight_phrase: str = ""
+    pub highlight: Option<Cue> = .None
+    pub highlight_color: Option<ui.Color> = .None
+    pub transition: str = ""
+    pub transition_frames: i64 = 20
+    pub enforce_reading_pace: bool = true
+}
+
+/// Two-clip chained quote-tweet exchange (quoted original shown first, scrolling seamlessly into the
+/// quoting reply via `BF Scroll Reveal`, over an optional continuous V1 `Look.backdrop` span).
+pub struct TweetExchange {
+    pub id: str
+    pub url: str
+    pub quoted_url: str = ""
+    pub at: At
+    pub quoted_seconds: f64 = 0.0
+    pub main_seconds: f64 = 0.0
+    pub track: u32 = 2u32
+    pub backdrop_track: u32 = 1u32
+    pub place_backdrop_clip: bool = true
+    pub box_width: f32 = 0.0
+    pub text_size: f32 = 0.0
+    pub max_height: f32 = 0.0
+    pub quoted_scroll: Option<Cue> = .None
+    pub main_scroll: Option<Cue> = .None
+    pub pin_author: bool = false
+    pub highlight_phrase: str = ""
+    pub highlight_at_s: f64 = -1.0
+    pub highlight_duration_s: f64 = 1.4
+    pub include_quoted_tweet: bool = true
+    pub full_quote: bool = true
+    pub include_picture: bool = true
+    pub include_community_note: bool = true
+    pub show_view_metrics: bool = true
+    pub transition_frames: i64 = 20
+}
+
+pub struct ImageHighlight {
+    /// 0 = Rounded Box, 1 = Ring / Pill, 2 = Dim Spotlight
+    pub style: i32 = 2i32
+    pub target: ui.Rect
+    pub label: str = ""
+    pub reveal: Option<Cue> = .None
+    pub accent_color: Option<ui.Color> = .None
+}
+
+pub struct PicturePlacement {
+    pub id: str
+    pub name: str = ""
+    pub image: str
+    pub at: At
+    pub seconds: f64 = 5.0
+    pub track: u32 = 2u32
+    pub fit_mode: i32 = 0i32
+    pub box_width: f32 = 0.0
+    pub max_height: f32 = 0.0
+    pub pos_x: Option<f32> = .None
+    pub pos_y: Option<f32> = .None
+    pub title: str = ""
+    pub credit: str = ""
+    pub zoom: Option<Cue> = .None
+    pub pan_x: Option<Cue> = .None
+    pub pan_y: Option<Cue> = .None
+    pub highlight: Option<ImageHighlight> = .None
+}
+
+pub struct ChartPlacement {
+    pub id: str
+    pub name: str = ""
+    pub at: At
+    pub seconds: f64 = 8.0
+    pub track: u32 = 2u32
+    pub title: str
+    pub subtitle: str = ""
+    pub axis_note: str = ""
+    pub footnote: str = ""
+    pub unit: str = ""
+    pub bars: Vec<design.Bar>
+    pub ring_range: str = ""
+    /// 0 = Horizontal bars, 1 = Vertical columns
+    pub orientation: i32 = 0i32
+    pub box_width: f32 = 0.0
+    pub max_height: f32 = 0.0
+    pub pos_x: Option<f32> = .None
+    pub pos_y: Option<f32> = .None
+    pub reveal: Option<Cue> = .None
+    pub focus: Option<Cue> = .None
+}
+
+pub struct PassagePlacement {
+    pub id: str
+    pub name: str = ""
+    pub at: At
+    pub seconds: f64 = 8.0
+    pub track: u32 = 2u32
+    pub quote_text: str
+    pub source_title: str = ""
+    pub author: str = ""
+    pub highlight_phrase: str = ""
+    pub highlight: Option<Cue> = .None
+    pub scroll: Option<Cue> = .None
+    pub box_width: f32 = 0.0
+    pub text_size: f32 = 42.0
+    pub max_height: f32 = 0.0
+    pub pos_x: Option<f32> = .None
+    pub pos_y: Option<f32> = .None
+}
+
+pub struct SpeakerPlacement {
+    pub id: str
+    pub name: str
+    pub handle: str = ""
+    pub at: At
+    pub seconds: f64 = 5.0
+    pub track: u32 = 3u32
+    /// 0 = Left, 1 = Right
+    pub side: i32 = 0i32
+    pub use_show_sticker: bool = true
+    pub pos_x: f32 = 0.0
+    pub pos_y: f32 = 0.0
+    pub text_size: f32 = 40.0
+    pub badge_scale: f32 = 1.0
+    pub tilt_deg: Option<f32> = .None
+    pub reveal: Option<Cue> = .None
+}
+
+pub struct NotePlacement {
+    pub id: str
+    pub name: str = ""
+    pub at: At
+    pub seconds: f64 = 5.0
+    pub track: u32 = 3u32
+    pub text: str
+    pub subtext: str = ""
+    /// 0 = Sticker Aside, 1 = Sticker Label, 2 = Camera Highlight Box, 3 = Solid Pill Card, 4 = Camera Ring / Oval
+    pub role: i32 = 0i32
+    pub pos_x: f32 = 0.0
+    pub pos_y: f32 = -220.0
+    pub box_width: f32 = 520.0
+    pub box_height: f32 = 220.0
+    pub text_size: f32 = 56.0
+    pub corners: f32 = 18.0
+    pub tilt_deg: f32 = -2.0
+    pub fill_color: Option<ui.Color> = .None
+    pub ink_color: Option<ui.Color> = .None
+    pub reveal: Option<Cue> = .None
+}
+
+pub struct MediaPlacement {
+    pub id: str
+    pub name: str = ""
+    pub path: str
+    pub at: At
+    pub seconds: f64
+    pub track: u32 = 1u32
+}
+
+pub struct Show {
+    pub look: design.Look
+    pub fps: u32
+    pub captions: Vec<SpokenCue> = []
+    pub media: Vec<PlannedMedia> = []
+    pub generators: Vec<PlannedGenerator> = []
+    priv clip_ends: Map<str, i64> = Map.new()
+    priv total_frames: i64 = 0
+}
+
+pub fn Show.new(move look: design.Look, fps: u32 = 25u32) -> Show {
+    Show { look: move look, fps }
+}
+
+/// Load a caption cue sheet (`frame\ttext` with optional `|` line separators) for `Show.said(...)`.
+pub fn Show.load_captions_tsv(mut show: Show, path: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        _ => fail bloodshot.err(.Io, "cannot read captions TSV at $path")
+    }
+    for row in text.lines() {
+        let cells = row.split("\t")
+        if cells.len() < 2 { continue }
+        let raw_t = cells[0].trim()
+        let at_s = if raw_t.contains(".") {
+            std.num.parse_f64(raw_t) ?? 0.0
+        } else {
+            (std.num.parse_u64(raw_t) ?? 0).to_f64() / show.fps.to_f64()
+        }
+        let body = cells[1].replace("|", " ").trim().clone()
+        if !body.is_empty() {
+            show.captions.push(SpokenCue { at_s, text: body })
+        }
+    }
+}
+
+/// Find the timestamp (in seconds) when `words` is spoken at or after `after_s`, interpolated inside
+/// the matching caption line (like Opus's `show.said("many thousands")`).
+pub fn Show.said(show: Show, words: str, after_s: f64 = 0.0) -> f64 fails { bloodshot.Error } {
+    let needle = words.trim()
+    if needle.is_empty() { fail bloodshot.err(.InvalidInput, "said() requires non-empty words") }
+    for i in 0..show.captions.len() {
+        let c = show.captions[i]
+        let pos = (try c.text.find(needle)).ok() ?? continue
+        let next_s = if i + 1 < show.captions.len() { show.captions[i + 1].at_s } else { c.at_s + 2.0 }
+        let frac = pos.to_f64() / std.num.max<u64>(1, c.text.len()).to_f64()
+        let cue_s = c.at_s + std.num.max<f64>(0.0, next_s - c.at_s) * frac
+        if cue_s >= after_s - 0.001 {
+            return cue_s
+        }
+    }
+    fail bloodshot.err(.InvalidInput, "spoken phrase '$needle' not found at or after ${after_s}s")
+}
+
+/// Convert a spoken phrase into a clip-local offset in seconds relative to `clip_start_s`.
+pub fn Show.said_into(show: Show, words: str, clip_start_s: f64) -> f64 fails { bloodshot.Error } {
+    let t = show.said(words, clip_start_s)?
+    std.num.max<f64>(0.0, t - clip_start_s)
+}
+
+priv fn Show.resolve_at(show: Show, at: At) -> (i64, str) fails { bloodshot.Error } {
+    match at {
+        .Frame { frame } => (frame, "")
+        .Seconds { seconds } => ((seconds * show.fps.to_f64() + 0.5).to_i64(), "")
+        .Timecode { tc } => (parse_timecode_frames(tc, show.fps)?, "")
+        .After { id } => {
+            let end_f = show.clip_ends.lookup(id) ?? 0
+            (end_f, id.clone())
+        }
+    }
+}
+
+priv fn Show.sec_to_frames(show: Show, s: f64) -> i64 {
+    std.num.max<i64>(1, (s * show.fps.to_f64() + 0.5).to_i64())
+}
+
+priv fn cue_to_keys(cue: Cue, fps: u32, duration_frames: i64) -> Vec<SplineKey> {
+    let f0 = std.num.max<i64>(0, (cue.start_s * fps.to_f64() + 0.5).to_i64())
+    let f1 = std.num.max<i64>(f0 + 1, (cue.end_s * fps.to_f64() + 0.5).to_i64())
+    let span = (f1 - f0).to_f64()
+    let handle = span * 0.42
+    let last_f = std.num.max<i64>(f1, duration_frames - 1)
+    let keys: Vec<SplineKey> = []
+    if f0 > 0 {
+        keys.push(SplineKey { frame: 0, value: cue.from.to_f64() })
+    }
+    keys.push(SplineKey { frame: f0, value: cue.from.to_f64(), rh: .Some(handle) })
+    keys.push(SplineKey { frame: f1, value: cue.to.to_f64(), lh: .Some(-handle) })
+    if last_f > f1 {
+        keys.push(SplineKey { frame: last_f, value: cue.to.to_f64() })
+    }
+    keys
+}
+
+priv fn encode_splines(splines: Vec<PlannedSpline>) -> str {
+    if splines.is_empty() { return "{}" }
+    let entries: Vec<str> = []
+    for sp in splines {
+        let pts: Vec<str> = []
+        for k in sp.keys {
+            let rh = match k.rh { .Some(v) => "$v", .None => "null" }
+            let lh = match k.lh { .Some(v) => "$v", .None => "null" }
+            pts.push("[${k.frame},${k.value},$rh,$lh]")
+        }
+        entries.push("${std.json.encode(sp.input_name)}:[${std.text.join(pts, ",")}]")
+    }
+    "{${std.text.join(entries, ",")}}"
+}
+
+priv fn json_obj(fields: Vec<str>) -> str {
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn j_str(k: str, v: str) -> str { "${std.json.encode(k)}:${std.json.encode(v)}" }
+priv fn j_num(k: str, v: f64) -> str { "${std.json.encode(k)}:$v" }
+priv fn j_int(k: str, v: i32) -> str { "${std.json.encode(k)}:$v" }
+priv fn j_bool(k: str, v: bool) -> str { "${std.json.encode(k)}:${if v { 1i32 } else { 0i32 }}" }
+
+priv fn count_words(text: str) -> u64 {
+    let n: u64 = 0
+    for ln in text.lines() {
+        for w in ln.split(" ") {
+            if !w.trim().is_empty() { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn post_word_count(post: tweet.Post, include_quote: bool, include_note: bool) -> u64 {
+    let n = count_words(post.text)
+    if include_quote {
+        for q in post.quoted { n += count_words(q.text) }
+    }
+    if include_note && !post.community_note.is_empty() {
+        n += count_words(post.community_note)
+    }
+    n
+}
+
+pub fn Show.media(mut show: Show, mp: MediaPlacement) fails { bloodshot.Error } {
+    let (at_f, _) = show.resolve_at(mp.at)?
+    let dur_f = show.sec_to_frames(mp.seconds)
+    let end_f = at_f + dur_f
+    if end_f > show.total_frames { show.total_frames = end_f }
+    show.clip_ends.insert(mp.id.clone(), end_f)
+    show.media.push(PlannedMedia {
+        id: mp.id.clone()
+        name: if mp.name.is_empty() { mp.id.clone() } else { mp.name.clone() }
+        path: mp.path.clone()
+        track: mp.track
+        at_frame: at_f
+        duration_frames: dur_f
+    })
+}
+
+/// Place a single `BF Tweet` clip from a URL or ID (auto-fetching via `x_fetch` if not cached).
+pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    let posts_dir = show.look.posts_dir
+    if posts_dir.is_empty() { fail bloodshot.err(.InvalidInput, "Look.posts_dir is empty") }
+    let _ = x_fetch.ensure_post(posts_dir, tp.url) catch {
+        e => fail bloodshot.err(.Io, "x_fetch failed for '${tp.url}': ${e.detail}")
+    }
+    let post = tweet.saved(posts_dir, tp.url)?
+    let words = post_word_count(post, tp.include_quoted_tweet, tp.include_community_note)
+    let eff_seconds = if tp.seconds > 0.0 {
+        tp.seconds
+    } else {
+        show.look.reading.recommended_seconds(words)
+    }
+    if tp.enforce_reading_pace && words > 0 && (words.to_f64() / eff_seconds) > show.look.reading.max_words_per_second {
+        fail bloodshot.err(.InvalidInput, "${tp.id}: $words words in ${eff_seconds}s exceeds Look.reading.max_words_per_second (${show.look.reading.max_words_per_second})")
+    }
+
+    let (at_f, after_id) = show.resolve_at(tp.at)?
+    let dur_f = show.sec_to_frames(eff_seconds)
+    let end_f = at_f + dur_f
+    if end_f > show.total_frames { show.total_frames = end_f }
+    show.clip_ends.insert(tp.id.clone(), end_f)
+
+    let bw = if tp.box_width > 0.0 { tp.box_width } else { show.look.card.box_width }
+    let ts = if tp.text_size > 0.0 { tp.text_size } else { show.look.card.text_size }
+    let mh = if tp.max_height > 0.0 { tp.max_height } else { show.look.card.max_height }
+    let px = tp.pos_x ?? show.look.card.pos_x
+    let py = tp.pos_y ?? show.look.card.pos_y
+    let corners = tp.corners ?? show.look.card.corners
+    let paper = tp.paper_color ?? show.look.palette.paper
+    let hl_col = tp.highlight_color ?? show.look.palette.highlight
+
+    let (bg_mode, bg_col, bg_img): (i32, str, str) = match tp.backdrop {
+        .Some(.Clear) => (0i32, "", "")
+        .Some(.Color { color }) => (1i32, design.format_hex_color(color), "")
+        .Some(.Image { path }) => (2i32, "", path.clone())
+        .None => (0i32, "", "")
+    }
+
+    let status_id = tweet.extract_status_id(tp.url)
+    let inputs = json_obj([
+        j_str("InputPostsDir", posts_dir),
+        j_str("InputFontsDir", show.look.fonts_dir),
+        j_str("InputTweetURL", status_id),
+        j_num("InputBoxWidth", bw.to_f64()),
+        j_num("InputTextSize", ts.to_f64()),
+        j_num("InputMaxHeight", mh.to_f64()),
+        j_num("InputPosX", px.to_f64()),
+        j_num("InputPosY", py.to_f64()),
+        j_num("InputCorners", corners.to_f64()),
+        j_int("InputTheme", 0i32),
+        j_str("InputPaperColor", design.format_hex_color(paper)),
+        j_num("InputShadowRadius", show.look.card.shadow_radius.to_f64()),
+        j_int("InputBackdrop", bg_mode),
+        j_str("InputBackdropColor", bg_col),
+        j_str("InputBackdropImage", bg_img),
+        j_bool("InputIncludeQuote", tp.include_quoted_tweet),
+        j_bool("InputFullQuote", tp.full_quote),
+        j_bool("InputPinAuthor", tp.pin_author),
+        j_bool("InputIncludePicture", tp.include_picture),
+        j_bool("InputIncludeNote", tp.include_community_note),
+        j_bool("InputShowViews", tp.show_view_metrics),
+        j_str("InputHighlightPhrase", tp.highlight_phrase),
+        j_str("InputHighlightColor", design.format_hex_color(hl_col)),
+    ])
+
+    let splines: Vec<PlannedSpline> = []
+    if tp.scroll is .Some(c) {
+        splines.push(PlannedSpline { input_name: "InputScroll", keys: cue_to_keys(c, show.fps, dur_f) })
+    } else if !tp.scroll_on_words.is_empty() {
+        let clip_start_s = at_f.to_f64() / show.fps.to_f64()
+        let rel_s = show.said_into(tp.scroll_on_words, clip_start_s)?
+        let c = Cue.glide(rel_s, rel_s + 1.28)
+        splines.push(PlannedSpline { input_name: "InputScroll", keys: cue_to_keys(c, show.fps, dur_f) })
+    }
+    if tp.highlight is .Some(c) {
+        splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cue_to_keys(c, show.fps, dur_f) })
+    }
+
+    let tr: Option<PlannedTransition> = if !tp.transition.is_empty() {
+        .Some(PlannedTransition {
+            name: tp.transition.clone()
+            frames: tp.transition_frames
+            card_height: mh
+            card_pos_y: py
+            paper
+        })
+    } else {
+        .None
+    }
+
+    show.generators.push(PlannedGenerator {
+        id: tp.id.clone()
+        name: if tp.name.is_empty() { "${post.name} (${post.handle})" } else { tp.name.clone() }
+        generator: "BF Tweet"
+        group_name: "BFTweet"
+        track: tp.track
+        at_frame: at_f
+        after_id
+        duration_frames: dur_f
+        inputs_json: inputs
+        splines_json: encode_splines(splines)
+        transition: tr
+    })
+}
+
+/// Place a two-clip quote-tweet exchange: quoted tweet first, chained seamlessly into the main reply
+/// via `BF Scroll Reveal` (two independent clips so Speed Editor trims/rolls work cleanly), plus a
+/// continuous V1 `Look.backdrop` media span when `Look.backdrop` is `.Image`.
+pub fn Show.tweet_exchange(mut show: Show, tx: TweetExchange)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    let posts_dir = show.look.posts_dir
+    let _ = x_fetch.ensure_post(posts_dir, tx.url) catch {
+        e => fail bloodshot.err(.Io, "x_fetch failed for '${tx.url}': ${e.detail}")
+    }
+    let main_post = tweet.saved(posts_dir, tx.url)?
+    let quoted_ref = if !tx.quoted_url.is_empty() {
+        let _ = x_fetch.ensure_post(posts_dir, tx.quoted_url) catch {
+            e => fail bloodshot.err(.Io, "x_fetch failed for '${tx.quoted_url}': ${e.detail}")
+        }
+        tx.quoted_url.clone()
+    } else if !main_post.quoted.is_empty() {
+        // Materialise embedded quoted post as `<main_id>-quoted.json` (normalising relative media paths)
+        // and pass the full `.json` path so `x_fetch.ensure_post` accepts it without re-fetching.
+        let q_id = "${tweet.extract_status_id(tx.url)}-quoted"
+        let q_path = "$posts_dir/$q_id.json"
+        if !(std.sys.Fs.exists(q_path) ?? false) {
+            let prefix = "$posts_dir/"
+            let raw_q = main_post.quoted[0].clone()
+            let clean_avatar = if raw_q.avatar.starts_with(prefix) { raw_q.avatar[prefix.len()..raw_q.avatar.len()].clone() } else { raw_q.avatar.clone() }
+            let clean_pics: Vec<tweet.Picture> = []
+            for p in raw_q.pictures {
+                let f = if p.file.starts_with(prefix) { p.file[prefix.len()..p.file.len()].clone() } else { p.file.clone() }
+                clean_pics.push(tweet.Picture { file: f, ..p.clone() })
+            }
+            let clean_q = tweet.Post { avatar: clean_avatar, pictures: clean_pics, ..raw_q }
+            try { std.sys.write_text(q_path, std.json.encode(clean_q))? } catch {
+                _ => fail bloodshot.err(.Io, "failed to write $q_path")
+            }
+        }
+        q_path
+    } else {
+        fail bloodshot.err(.InvalidInput, "tweet_exchange '${tx.id}' has no quoted_url and no embedded quote")
+    }
+
+    let (start_f, _) = show.resolve_at(tx.at)?
+    let hl_cue: Option<Cue> = if !tx.highlight_phrase.is_empty() && tx.highlight_at_s >= 0.0 {
+        .Some(Cue.glide(tx.highlight_at_s, tx.highlight_at_s + tx.highlight_duration_s))
+    } else {
+        .None
+    }
+
+    let q_id = "${tx.id}.quoted"
+    let r_id = "${tx.id}.reply"
+
+    show.tweet(TweetPlacement {
+        id: q_id.clone()
+        url: quoted_ref
+        at: .Frame { frame: start_f }
+        seconds: tx.quoted_seconds
+        track: tx.track
+        box_width: tx.box_width
+        text_size: tx.text_size
+        max_height: tx.max_height
+        backdrop: .Some(.Clear)
+        include_quoted_tweet: tx.include_quoted_tweet
+        full_quote: tx.full_quote
+        pin_author: tx.pin_author
+        include_picture: tx.include_picture
+        include_community_note: tx.include_community_note
+        show_view_metrics: tx.show_view_metrics
+        scroll: tx.quoted_scroll
+        highlight_phrase: tx.highlight_phrase.clone()
+        highlight: hl_cue
+    })?
+
+    show.tweet(TweetPlacement {
+        id: r_id.clone()
+        url: tx.url.clone()
+        at: .After { id: q_id.clone() }
+        seconds: tx.main_seconds
+        track: tx.track
+        box_width: tx.box_width
+        text_size: tx.text_size
+        max_height: tx.max_height
+        backdrop: .Some(.Clear)
+        include_quoted_tweet: tx.include_quoted_tweet
+        full_quote: tx.full_quote
+        pin_author: tx.pin_author
+        include_picture: tx.include_picture
+        include_community_note: tx.include_community_note
+        show_view_metrics: tx.show_view_metrics
+        scroll: tx.main_scroll
+        highlight_phrase: tx.highlight_phrase.clone()
+        highlight: hl_cue
+        transition: "BF Scroll Reveal"
+        transition_frames: tx.transition_frames
+    })?
+
+    if tx.place_backdrop_clip {
+        if show.look.backdrop is .Image { path } {
+            let end_f = show.clip_ends.lookup(r_id) ?? (start_f + 250)
+            let total_s = (end_f - start_f).to_f64() / show.fps.to_f64()
+            show.media(MediaPlacement {
+                id: "${tx.id}.backdrop"
+                name: "${tx.id} Backdrop"
+                path: path.clone()
+                at: .Frame { frame: start_f }
+                seconds: total_s
+                track: tx.backdrop_track
+            })?
+        }
+    }
+}
+
+pub fn Show.picture(mut show: Show, pp: PicturePlacement) fails { bloodshot.Error } {
+    let (at_f, after_id) = show.resolve_at(pp.at)?
+    let dur_f = show.sec_to_frames(pp.seconds)
+    let end_f = at_f + dur_f
+    if end_f > show.total_frames { show.total_frames = end_f }
+    show.clip_ends.insert(pp.id.clone(), end_f)
+
+    let bw = if pp.box_width > 0.0 { pp.box_width } else { show.look.card.box_width }
+    let mh = if pp.max_height > 0.0 { pp.max_height } else { show.look.card.max_height }
+    let px = pp.pos_x ?? show.look.card.pos_x
+    let py = pp.pos_y ?? show.look.card.pos_y
+
+    let hl_on = pp.highlight.is_some()
+    let (hl_style, tx, ty, tw, th, hl_lbl, hl_acc): (i32, f32, f32, f32, f32, str, str) = match pp.highlight {
+        .Some(h) => (
+            h.style,
+            h.target.x + h.target.w * 0.5,
+            h.target.y + h.target.h * 0.5,
+            h.target.w,
+            h.target.h,
+            h.label.clone(),
+            design.format_hex_color(h.accent_color ?? show.look.palette.highlight),
+        )
+        .None => (0i32, 0.5, 0.5, 0.24, 0.16, "", "")
+    }
+
+    let inputs = json_obj([
+        j_str("InputImagePath", pp.image),
+        j_str("InputFontsDir", show.look.fonts_dir),
+        j_str("InputDisplayFont", show.look.display_font),
+        j_int("InputFitMode", pp.fit_mode),
+        j_num("InputBoxWidth", bw.to_f64()),
+        j_num("InputMaxHeight", mh.to_f64()),
+        j_num("InputPosX", px.to_f64()),
+        j_num("InputPosY", py.to_f64()),
+        j_num("InputCorners", show.look.card.corners.to_f64()),
+        j_str("InputTitle", pp.title),
+        j_str("InputCredit", pp.credit),
+        j_bool("InputHighlightOn", hl_on),
+        j_int("InputHighlightStyle", hl_style),
+        j_num("InputTargetX", tx.to_f64()),
+        j_num("InputTargetY", ty.to_f64()),
+        j_num("InputTargetW", tw.to_f64()),
+        j_num("InputTargetH", th.to_f64()),
+        j_str("InputHighlightLabel", hl_lbl),
+        j_str("InputAccentColor", hl_acc),
+        j_str("InputPaperColor", design.format_hex_color(show.look.palette.paper)),
+        j_str("InputInkColor", design.format_hex_color(show.look.palette.ink)),
+    ])
+
+    let splines: Vec<PlannedSpline> = []
+    if pp.zoom is .Some(c) { splines.push(PlannedSpline { input_name: "InputZoom", keys: cue_to_keys(c, show.fps, dur_f) }) }
+    if pp.pan_x is .Some(c) { splines.push(PlannedSpline { input_name: "InputPanX", keys: cue_to_keys(c, show.fps, dur_f) }) }
+    if pp.pan_y is .Some(c) { splines.push(PlannedSpline { input_name: "InputPanY", keys: cue_to_keys(c, show.fps, dur_f) }) }
+    if pp.highlight is .Some(h) {
+        if h.reveal is .Some(c) { splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cue_to_keys(c, show.fps, dur_f) }) }
+    }
+
+    show.generators.push(PlannedGenerator {
+        id: pp.id.clone()
+        name: if pp.name.is_empty() { if pp.title.is_empty() { pp.id.clone() } else { pp.title.clone() } } else { pp.name.clone() }
+        generator: "BF Picture"
+        group_name: "BFPicture"
+        track: pp.track
+        at_frame: at_f
+        after_id
+        duration_frames: dur_f
+        inputs_json: inputs
+        splines_json: encode_splines(splines)
+    })
+}
+
+pub fn Show.chart(mut show: Show, cp: ChartPlacement) fails { bloodshot.Error } {
+    let (at_f, after_id) = show.resolve_at(cp.at)?
+    let dur_f = show.sec_to_frames(cp.seconds)
+    let end_f = at_f + dur_f
+    if end_f > show.total_frames { show.total_frames = end_f }
+    show.clip_ends.insert(cp.id.clone(), end_f)
+
+    let bw = if cp.box_width > 0.0 { cp.box_width } else { show.look.card.box_width }
+    let mh = if cp.max_height > 0.0 { cp.max_height } else { show.look.card.max_height }
+    let px = cp.pos_x ?? show.look.card.pos_x
+    let py = cp.pos_y ?? show.look.card.pos_y
+
+    let inputs = json_obj([
+        j_str("InputFontsDir", show.look.fonts_dir),
+        j_str("InputDisplayFont", show.look.display_font),
+        j_str("InputTitle", cp.title),
+        j_str("InputSubtitle", cp.subtitle),
+        j_str("InputAxisNote", cp.axis_note),
+        j_str("InputFootnote", cp.footnote),
+        j_str("InputUnit", cp.unit),
+        j_str("InputDataSpec", design.encode_bars(cp.bars)),
+        j_str("InputRingRange", cp.ring_range),
+        j_int("InputOrientation", cp.orientation),
+        j_num("InputBoxWidth", bw.to_f64()),
+        j_num("InputMaxHeight", mh.to_f64()),
+        j_num("InputPosX", px.to_f64()),
+        j_num("InputPosY", py.to_f64()),
+        j_num("InputCorners", show.look.card.corners.to_f64()),
+        j_int("InputTheme", 1i32),
+        j_str("InputPaperColor", design.format_hex_color(show.look.editorial_paper)),
+        j_str("InputInkColor", design.format_hex_color(show.look.palette.ink)),
+        j_str("InputAccentColor", design.format_hex_color(show.look.palette.accent)),
+        j_str("InputHighlightColor", design.format_hex_color(show.look.palette.highlight)),
+    ])
+
+    let splines: Vec<PlannedSpline> = []
+    if cp.reveal is .Some(c) { splines.push(PlannedSpline { input_name: "InputReveal", keys: cue_to_keys(c, show.fps, dur_f) }) }
+    if cp.focus is .Some(c) { splines.push(PlannedSpline { input_name: "InputFocus", keys: cue_to_keys(c, show.fps, dur_f) }) }
+
+    show.generators.push(PlannedGenerator {
+        id: cp.id.clone()
+        name: if cp.name.is_empty() { cp.title.clone() } else { cp.name.clone() }
+        generator: "BF Chart"
+        group_name: "BFChart"
+        track: cp.track
+        at_frame: at_f
+        after_id
+        duration_frames: dur_f
+        inputs_json: inputs
+        splines_json: encode_splines(splines)
+    })
+}
+
+pub fn Show.passage(mut show: Show, pp: PassagePlacement) fails { bloodshot.Error } {
+    let (at_f, after_id) = show.resolve_at(pp.at)?
+    let dur_f = show.sec_to_frames(pp.seconds)
+    let end_f = at_f + dur_f
+    if end_f > show.total_frames { show.total_frames = end_f }
+    show.clip_ends.insert(pp.id.clone(), end_f)
+
+    let bw = if pp.box_width > 0.0 { pp.box_width } else { show.look.card.box_width }
+    let mh = if pp.max_height > 0.0 { pp.max_height } else { show.look.card.max_height }
+    let px = pp.pos_x ?? show.look.card.pos_x
+    let py = pp.pos_y ?? show.look.card.pos_y
+
+    let inputs = json_obj([
+        j_str("InputFontsDir", show.look.fonts_dir),
+        j_str("InputDisplayFont", show.look.display_font),
+        j_str("InputQuoteText", pp.quote_text),
+        j_str("InputSourceTitle", pp.source_title),
+        j_str("InputAuthor", pp.author),
+        j_str("InputHighlightPhrase", pp.highlight_phrase),
+        j_num("InputBoxWidth", bw.to_f64()),
+        j_num("InputTextSize", pp.text_size.to_f64()),
+        j_num("InputMaxHeight", mh.to_f64()),
+        j_num("InputPosX", px.to_f64()),
+        j_num("InputPosY", py.to_f64()),
+        j_num("InputCorners", show.look.card.corners.to_f64()),
+        j_str("InputPaperColor", design.format_hex_color(show.look.editorial_paper)),
+        j_str("InputInkColor", design.format_hex_color(show.look.palette.ink)),
+        j_str("InputAccentColor", design.format_hex_color(show.look.palette.accent)),
+        j_str("InputHighlightColor", design.format_hex_color(show.look.palette.highlight)),
+    ])
+
+    let splines: Vec<PlannedSpline> = []
+    if pp.highlight is .Some(c) { splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cue_to_keys(c, show.fps, dur_f) }) }
+    if pp.scroll is .Some(c) { splines.push(PlannedSpline { input_name: "InputScroll", keys: cue_to_keys(c, show.fps, dur_f) }) }
+
+    show.generators.push(PlannedGenerator {
+        id: pp.id.clone()
+        name: if pp.name.is_empty() { if pp.source_title.is_empty() { pp.id.clone() } else { pp.source_title.clone() } } else { pp.name.clone() }
+        generator: "BF Passage"
+        group_name: "BFPassage"
+        track: pp.track
+        at_frame: at_f
+        after_id
+        duration_frames: dur_f
+        inputs_json: inputs
+        splines_json: encode_splines(splines)
+    })
+}
+
+pub fn Show.speaker(mut show: Show, sp: SpeakerPlacement) fails { bloodshot.Error } {
+    let (at_f, after_id) = show.resolve_at(sp.at)?
+    let dur_f = show.sec_to_frames(sp.seconds)
+    let end_f = at_f + dur_f
+    if end_f > show.total_frames { show.total_frames = end_f }
+    show.clip_ends.insert(sp.id.clone(), end_f)
+
+    let (badge_img, ax, ay, name_hex, accent_hex, def_tilt): (str, f32, f32, str, str, f32) = if sp.use_show_sticker {
+        match show.look.speaker_sticker {
+            .Some(st) => {
+                // `SpeakerBadge` mirrors `FRAME_W - sticker_anchor_x` on `side == 1`, so pass the
+                // mirrored anchor for Right-side stickers to honour asymmetric `right_center_x/y`.
+                let use_x = if sp.side == 1i32 { design.FRAME_W - st.right_center_x } else { st.left_center_x }
+                let use_y = if sp.side == 1i32 { st.right_center_y } else { st.left_center_y }
+                (
+                    st.image_path.clone(),
+                    use_x,
+                    use_y,
+                    design.format_hex_color(st.name_ink),
+                    design.format_hex_color(st.handle_ink),
+                    st.tilt_deg,
+                )
+            }
+            .None => ("", 960.0, 540.0, design.format_hex_color(show.look.palette.ink), design.format_hex_color(show.look.palette.accent), 0.0)
+        }
+    } else {
+        ("", 960.0, 540.0, design.format_hex_color(show.look.palette.ink), design.format_hex_color(show.look.palette.accent), 0.0)
+    }
+
+    let tilt = sp.tilt_deg ?? def_tilt
+    let inputs = json_obj([
+        j_str("InputFontsDir", show.look.fonts_dir),
+        j_str("InputDisplayFont", show.look.display_font),
+        j_str("InputName", sp.name),
+        j_str("InputHandle", sp.handle),
+        j_str("InputBadgeImage", badge_img),
+        j_int("InputSide", sp.side),
+        j_num("InputPosX", sp.pos_x.to_f64()),
+        j_num("InputPosY", sp.pos_y.to_f64()),
+        j_num("InputTextSize", sp.text_size.to_f64()),
+        j_num("InputBadgeScale", sp.badge_scale.to_f64()),
+        j_num("InputCorners", show.look.card.corners.to_f64()),
+        j_num("InputTiltDeg", tilt.to_f64()),
+        j_num("InputStickerAnchorX", ax.to_f64()),
+        j_num("InputStickerAnchorY", ay.to_f64()),
+        j_str("InputPaperColor", design.format_hex_color(show.look.editorial_paper)),
+        j_str("InputInkColor", name_hex),
+        j_str("InputAccentColor", accent_hex),
+    ])
+
+    let splines: Vec<PlannedSpline> = []
+    if sp.reveal is .Some(c) { splines.push(PlannedSpline { input_name: "InputProgress", keys: cue_to_keys(c, show.fps, dur_f) }) }
+
+    show.generators.push(PlannedGenerator {
+        id: sp.id.clone()
+        name: "Speaker: ${sp.name}"
+        generator: "BF Speaker"
+        group_name: "BFSpeaker"
+        track: sp.track
+        at_frame: at_f
+        after_id
+        duration_frames: dur_f
+        inputs_json: inputs
+        splines_json: encode_splines(splines)
+    })
+}
+
+pub fn Show.note(mut show: Show, np: NotePlacement) fails { bloodshot.Error } {
+    let (at_f, after_id) = show.resolve_at(np.at)?
+    let dur_f = show.sec_to_frames(np.seconds)
+    let end_f = at_f + dur_f
+    if end_f > show.total_frames { show.total_frames = end_f }
+    show.clip_ends.insert(np.id.clone(), end_f)
+
+    let fill_col = np.fill_color ?? show.look.palette.highlight
+    let ink_col = np.ink_color ?? show.look.palette.ink
+    let inputs = json_obj([
+        j_str("InputFontsDir", show.look.fonts_dir),
+        j_str("InputDisplayFont", show.look.display_font),
+        j_str("InputText", np.text),
+        j_str("InputSubtext", np.subtext),
+        j_int("InputRole", np.role),
+        j_num("InputPosX", np.pos_x.to_f64()),
+        j_num("InputPosY", np.pos_y.to_f64()),
+        j_num("InputBoxWidth", np.box_width.to_f64()),
+        j_num("InputBoxHeight", np.box_height.to_f64()),
+        j_num("InputTextSize", np.text_size.to_f64()),
+        j_num("InputCorners", np.corners.to_f64()),
+        j_num("InputTiltDeg", np.tilt_deg.to_f64()),
+        j_str("InputPaperColor", design.format_hex_color(fill_col)),
+        j_str("InputInkColor", design.format_hex_color(ink_col)),
+    ])
+
+    let splines: Vec<PlannedSpline> = []
+    if np.reveal is .Some(c) { splines.push(PlannedSpline { input_name: "InputProgress", keys: cue_to_keys(c, show.fps, dur_f) }) }
+
+    show.generators.push(PlannedGenerator {
+        id: np.id.clone()
+        name: if np.name.is_empty() { np.id.clone() } else { np.name.clone() }
+        generator: "BF Note"
+        group_name: "BFNote"
+        track: np.track
+        at_frame: at_f
+        after_id
+        duration_frames: dur_f
+        inputs_json: inputs
+        splines_json: encode_splines(splines)
+    })
+}
+
+pub fn Show.finish(move show: Show) -> EditPlan {
+    EditPlan {
+        look: show.look
+        fps: show.fps
+        media: show.media
+        generators: show.generators
+        total_frames: show.total_frames
+    }
+}

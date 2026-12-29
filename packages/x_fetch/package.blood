@@ -1,0 +1,8 @@
+/// Separate pure-Blood X URL -> local Post bundle library.
+/// Never linked into the offline OpenFX plugin dylib.
+/// Resolution order: local cache -> documented `trawl` CLI (OpenTrawl) -> public HTTP JSON fallback.
+Package {
+    name: "x_fetch"
+    deps: []
+    caps: [.Fs, .Process, .Env]
+}

@@ -1,0 +1,9 @@
+/// Compiled `bf` CLI entrypoint wrapping the library-only `resolve` package.
+Package {
+    name: "bf_cli"
+    entry: "bf_cli.main"
+    deps: [
+        Dep { name: "resolve", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+    ]
+    caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
+}

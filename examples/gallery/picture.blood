@@ -1,16 +1,53 @@
 namespace gallery
 
-priv fn picture(f: f32, earth: tweet.MipSet) -> Shot needs { bloodshot.TextHost } {
-    let push = slide(f, 25.0, 142.0) - slide(f, 202.0, 286.0)
-    let left = design.PictureCard {
+priv struct PictureRig {
+    left: design.ReadyPicture
+    right: design.ReadyPicture
+    zoom: bloodshot.Prop
+}
+
+priv fn build_picture_rig(mut seq: bloodshot.Seq, start_ns: u64, earth: tweet.MipSet) -> PictureRig
+    needs { bloodshot.TextHost }
+{
+    let zoom = seq.prop("pic.zoom", 0.0)
+    zoom.ease_at(mut seq, 1.0, bloodshot.EaseSpan {
+        at_ns: start_ns + bloodshot.ms(400u64)
+        duration_ns: bloodshot.ms(1600u64)
+        ease: glide_ease()
+    })
+    zoom.ease_at(mut seq, 0.0, bloodshot.EaseSpan {
+        at_ns: start_ns + bloodshot.ms(2500u64)
+        duration_ns: bloodshot.ms(1200u64)
+        ease: glide_ease()
+    })
+    let left_card = design.PictureCard {
         box_width: 540.0, max_height: 540.0, pos_x: -285.0, pos_y: -53.0
-        theme: 2, corners: 19.0, pan_x: 0.567, pan_y: 0.59
-        highlight_on: true, highlight_style: 1, accent: 1
+        theme: 2i32, corners: 19.0, pan_x: 0.567, pan_y: 0.59
+        highlight_on: true, highlight_style: 1i32, accent: 1i32
         target_x: 0.567, target_y: 0.516, target_w: 0.21, target_h: 0.21
     }
-    let right = design.PictureCard { pos_x: 285.0, zoom: 1.0 + push, ..left.clone() }
-    Shot {
-        layers: [.Picture { ready: left.layout(earth) }, .Picture { ready: right.layout(earth) }]
-        meter: Meter { name: "BF Picture", control: "Zoom", value: scale_label(right.zoom), part: push }
+    let right_card = design.PictureCard { pos_x: 285.0, ..left_card.clone() }
+    PictureRig {
+        left: left_card.layout(earth)
+        right: right_card.layout(earth)
+        zoom
     }
+}
+
+priv fn paint_picture(
+    rig: PictureRig,
+    sample: bloodshot.Sample,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    background(mut stage)
+    let push = std.num.clamp<f32>(rig.zoom.at(stage, sample), 0.0, 1.0)
+    let z = 1.0 + push
+    rig.left.draw(mut stage, mut v)
+    let right_live = design.ReadyPicture {
+        card: design.PictureCard { zoom: z, ..rig.right.card.clone() }
+        ..rig.right.clone()
+    }
+    right_live.draw(mut stage, mut v)
+    draw_meter(mut stage, mut v, Meter { key: "pic", name: "BF Picture", control: "Zoom", value: scale_label(z), part: push })
 }

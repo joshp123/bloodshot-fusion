@@ -1,28 +1,80 @@
 namespace gallery
 
-priv fn split(f: f32) -> Shot needs { bloodshot.TextHost } {
-    let narrow = slide(f, 30.0, 88.0) - slide(f, 224.0, 286.0)
-    let width = 1150.0 - 618.0 * narrow
+priv struct SplitRig {
+    quote: design.ReadyPassage
+    bars: design.ReadyChart
+    hl: bloodshot.Prop
+    slide_x: bloodshot.Prop
+    chart_op: bloodshot.Prop
+    chart_rev: bloodshot.Prop
+    chart_foc: bloodshot.Prop
+}
+
+priv fn build_split_rig(mut seq: bloodshot.Seq, start_ns: u64) -> SplitRig
+    needs { bloodshot.TextHost }
+{
+    let hl = seq.prop("split.hl", 0.0)
+    let slide_x = seq.prop("split.tx", 0.0)
+    let chart_op = seq.prop("split.op", 0.0)
+    let chart_rev = seq.prop("split.rev", 0.0)
+    let chart_foc = seq.prop("split.foc", 0.0)
+
+    hl.ease_at(mut seq, 1.0, bloodshot.EaseSpan { at_ns: start_ns + bloodshot.ms(200u64), duration_ns: bloodshot.ms(700u64), ease: glide_ease() })
+    slide_x.ease_at(mut seq, 1.0, bloodshot.EaseSpan { at_ns: start_ns + bloodshot.ms(900u64), duration_ns: bloodshot.ms(750u64), ease: glide_ease() })
+    chart_op.ease_at(mut seq, 1.0, bloodshot.EaseSpan { at_ns: start_ns + bloodshot.ms(1400u64), duration_ns: bloodshot.ms(380u64), ease: glide_ease() })
+    chart_rev.ease_at(mut seq, 1.0, bloodshot.EaseSpan { at_ns: start_ns + bloodshot.ms(1500u64), duration_ns: bloodshot.ms(950u64), ease: glide_ease() })
+    chart_foc.ease_at(mut seq, 1.0, bloodshot.EaseSpan { at_ns: start_ns + bloodshot.ms(2550u64), duration_ns: bloodshot.ms(600u64), ease: glide_ease() })
+    chart_op.ease_at(mut seq, 0.0, bloodshot.EaseSpan { at_ns: start_ns + bloodshot.ms(3550u64), duration_ns: bloodshot.ms(350u64), ease: glide_ease() })
+    slide_x.ease_at(mut seq, 0.0, bloodshot.EaseSpan { at_ns: start_ns + bloodshot.ms(3700u64), duration_ns: bloodshot.ms(650u64), ease: glide_ease() })
+
     let quote = design.PassageCard {
         quote_text: "The market accounts for 31 of the 85 shots."
-        source_title: "Edit log", highlight_phrase: "31 of the 85 shots"
-        box_width: width, text_size: 49.0
-        pos_x: (width - 1150.0) / 2.0, pos_y: -53.0
+        source_title: "Edit log"
+        highlight_phrase: "31 of the 85 shots"
+        box_width: 620.0, text_size: 46.0
+        pos_x: 0.0, pos_y: -53.0
     }
     let bars = design.ChartCard {
         title: "Shots by scene", data_spec: SHOTS
-        box_width: 584.0, max_height: 370.0, pos_x: 283.0, pos_y: -53.0
-        reveal: phase(f, 95.0, 148.0), focus: phase(f, 145.0, 172.0)
+        box_width: 620.0, max_height: 390.0, pos_x: 330.0, pos_y: -53.0
     }
-    let opacity = phase(f, 87.0, 104.0) - phase(f, 205.0, 222.0)
-    let layers: Vec<design.GraphicRig> = []
-    if opacity > 0.0 { layers.push(.Chart { ready: bars.layout() }) }
-    layers.push(.Passage { ready: quote.layout() })
-    Shot {
-        layers, cover: 1.0 - opacity
-        meter: Meter {
-            name: "BF Passage  +  BF Chart", control: "Box Width"
-            value: "${(width + 0.5).to_i32()} px", part: 1.0 - narrow
+    SplitRig {
+        quote: quote.layout()
+        bars: bars.layout()
+        hl, slide_x, chart_op, chart_rev, chart_foc
+    }
+}
+
+priv fn paint_split(
+    rig: SplitRig,
+    sample: bloodshot.Sample,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    background(mut stage)
+    let hl = std.num.clamp<f32>(rig.hl.at(stage, sample), 0.0, 1.0)
+    let sx = std.num.clamp<f32>(rig.slide_x.at(stage, sample), 0.0, 1.0)
+    let op = std.num.clamp<f32>(rig.chart_op.at(stage, sample), 0.0, 1.0)
+    let rev = std.num.clamp<f32>(rig.chart_rev.at(stage, sample), 0.0, 1.0)
+    let foc = std.num.clamp<f32>(rig.chart_foc.at(stage, sample), 0.0, 1.0)
+
+    if op > 0.01 {
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: op })
+        design.ReadyChart {
+            card: design.ChartCard { reveal: rev, focus: foc, ..rig.bars.card.clone() }
+            ..rig.bars.clone()
+        }.draw(mut stage, mut v)
+        stage.layer_end(v)
+    }
+
+    design.ReadyPassage {
+        card: design.PassageCard {
+            pos_x: -330.0 * sx
+            highlight_progress: hl
+            ..rig.quote.card.clone()
         }
-    }
+        ..rig.quote.clone()
+    }.draw(mut stage, mut v)
+
+    draw_meter(mut stage, mut v, Meter { key: "split", name: "BF Passage  +  BF Chart", control: "Split Layout", value: pct(sx), part: sx })
 }

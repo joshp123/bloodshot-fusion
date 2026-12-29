@@ -19,7 +19,8 @@ let
     cp -R ${inputs.bloodshot-src}/src $out/src
     cp -R ${inputs.blood-src}/pkg $out/pkg
     chmod -R u+w $out
-    sed -i '/batches: \[/,$ s#"src/#"bloodshot/src/#g' $out/src/package.blood
+    rm -rf $out/src/cli $out/src/examples $out/src/bloodshot_tests.blood
+    sed -i -e '/Batch { name: "leaf"/d' -e '/batches: \[/,$ s#"src/#"bloodshot/src/#g' $out/src/package.blood
 
     cat >> $out/src/mac/canvas_io_mac.m <<'EOF'
 

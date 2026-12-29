@@ -1,19 +1,79 @@
 namespace gallery
 
-priv fn chart(f: f32) -> Shot needs { bloodshot.TextHost } {
-    let vertical = f >= 150.0
-    let local = if vertical { f - 150.0 } else { f }
-    let card = design.ChartCard {
-        title: "Shots by scene", data_spec: SHOTS
-        orientation: if vertical { 1 } else { 0 }
-        box_width: 840.0, max_height: 514.0, pos_y: -53.0
-        reveal: phase(local, 4.0, 63.0), focus: phase(local, 71.0, 110.0)
+priv struct ChartRig {
+    horiz: design.ReadyChart
+    vert: design.ReadyChart
+    reveal_h: bloodshot.Prop
+    focus_h: bloodshot.Prop
+    reveal_v: bloodshot.Prop
+    focus_v: bloodshot.Prop
+    split_ns: u64
+}
+
+priv fn build_chart_rig(mut seq: bloodshot.Seq, start_ns: u64) -> ChartRig
+    needs { bloodshot.TextHost }
+{
+    let split_ns = start_ns + bloodshot.ms(2250u64)
+    let reveal_h = seq.prop("chart.rh", 0.0)
+    let focus_h = seq.prop("chart.fh", 0.0)
+    let reveal_v = seq.prop("chart.rv", 0.0)
+    let focus_v = seq.prop("chart.fv", 0.0)
+
+    reveal_h.ease_at(mut seq, 1.0, bloodshot.EaseSpan {
+        at_ns: start_ns + bloodshot.ms(120u64)
+        duration_ns: bloodshot.ms(950u64)
+        ease: glide_ease()
+    })
+    focus_h.ease_at(mut seq, 1.0, bloodshot.EaseSpan {
+        at_ns: start_ns + bloodshot.ms(1200u64)
+        duration_ns: bloodshot.ms(650u64)
+        ease: glide_ease()
+    })
+    reveal_v.ease_at(mut seq, 1.0, bloodshot.EaseSpan {
+        at_ns: split_ns + bloodshot.ms(120u64)
+        duration_ns: bloodshot.ms(950u64)
+        ease: glide_ease()
+    })
+    focus_v.ease_at(mut seq, 1.0, bloodshot.EaseSpan {
+        at_ns: split_ns + bloodshot.ms(1200u64)
+        duration_ns: bloodshot.ms(650u64)
+        ease: glide_ease()
+    })
+
+    let base = design.ChartCard {
+        title: "Shots by scene"
+        data_spec: SHOTS
+        ring_range: "1..2"
+        box_width: 860.0
+        max_height: 514.0
+        pos_y: -53.0
     }
+    let vert_card = design.ChartCard { orientation: 1i32, ..base.clone() }
+    ChartRig {
+        horiz: base.layout()
+        vert: vert_card.layout()
+        reveal_h, focus_h, reveal_v, focus_v, split_ns
+    }
+}
+
+priv fn paint_chart(
+    rig: ChartRig,
+    sample: bloodshot.Sample,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    background(mut stage)
+    let vertical = sample.t_ns >= rig.split_ns
+    let rev = std.num.clamp<f32>(if vertical { rig.reveal_v.at(stage, sample) } else { rig.reveal_h.at(stage, sample) }, 0.0, 1.0)
+    let foc = std.num.clamp<f32>(if vertical { rig.focus_v.at(stage, sample) } else { rig.focus_h.at(stage, sample) }, 0.0, 1.0)
+    let base = if vertical { rig.vert } else { rig.horiz }
+    let live = design.ReadyChart {
+        card: design.ChartCard { reveal: rev, focus: foc, ..base.card.clone() }
+        ..base.clone()
+    }
+    live.draw(mut stage, mut v)
     let name = if vertical { "BF Chart  /  Columns" } else { "BF Chart  /  Bars" }
-    let control = if local < 68.0 { "Reveal" } else { "Focus" }
-    let part = if local < 68.0 { card.reveal } else { card.focus }
-    Shot {
-        layers: [.Chart { ready: card.layout() }]
-        meter: Meter { name, control, value: pct(part), part }
-    }
+    let control = if foc > 0.02 { "Focus" } else { "Reveal" }
+    let part = if foc > 0.02 { foc } else { rev }
+    draw_meter(mut stage, mut v, Meter { key: "chart", name, control, value: pct(part), part })
 }

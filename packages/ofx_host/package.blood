@@ -1,0 +1,26 @@
+/// Thin stock CDylib wrapper (`--emit cdylib` -> `build/libbf_host.dylib`).
+/// Channel repos that only customise `Look` reuse this bundle directly.
+/// Channel repos adding custom OpenFX generators copy this ~60-line pattern
+/// to combine `design.stock_plugins() + show.plugins()` into ONE dylib with zero duplicate ObjC classes.
+Package {
+    name: "ofx_host"
+    deps: [
+        Dep { name: "design", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "tweet", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "bloodshot", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+    ]
+    caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "bf_ofx_schema_json",
+            "bf_tweet_open",
+            "bf_tweet_render",
+            "bf_tweet_render_gpu",
+            "bf_tweet_close",
+            "bf_graphic_open",
+            "bf_graphic_render",
+            "bf_graphic_render_gpu",
+            "bf_graphic_close",
+        ]
+    }
+}

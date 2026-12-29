@@ -1,0 +1,213 @@
+/// Bloodshot Fusion CLI (`bf`): compiled Blood binary for template generation, URL fetching,
+/// timeline inspection (including Speed Editor markers), single-clip patching, and quick tweet sync.
+/// Zero Python anywhere.
+///
+/// Subcommands:
+///   bf templates --out <dir> [--schema <schema.json>]
+///   bf fetch <url_or_id> --out <posts_dir>
+///   bf list
+///   bf inspect --id <stable_or_unique_id>
+///   bf patch --id <stable_or_unique_id> [--set InputKey=Val ...] [--text-size N] [--box-width N] ...
+///   bf sync-tweet --project <name> [--timeline Main] --id <id> --url <url> --posts <dir> --fonts <dir> ...
+namespace resolve
+
+priv fn say(msg: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("$msg\n") ?? ()
+}
+
+priv fn arg_value(args: Vec<str>, flag: str, default: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    default.clone()
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args { if a == flag { return true } }
+    false
+}
+
+priv fn parse_i64_or(s: str, def: i64) -> i64 {
+    std.num.parse_i64(s) ?? def
+}
+
+priv fn parse_f32_or(s: str, def: f32) -> f32 {
+    (std.num.parse_f64(s) ?? def.to_f64()).to_f32()
+}
+
+priv fn cmd_templates(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { bloodshot.Error } {
+    let out_dir = arg_value(args, "--out", "build/templates")
+    let schema_path = arg_value(args, "--schema", "")
+    let plugins = if schema_path.is_empty() {
+        design.stock_plugins()
+    } else {
+        let raw = try { std.sys.Fs.read_text(schema_path)? } catch {
+            _ => fail bloodshot.err(.Io, "cannot read schema JSON at $schema_path")
+        }
+        try { std.json.decode<Vec<design.OfxPluginDef>>(raw)? } catch {
+            _ => fail bloodshot.err(.InvalidInput, "invalid OfxPluginDef array in $schema_path")
+        }
+    }
+    write_templates(out_dir, plugins, design.Look {})?
+    say("Wrote ${plugins.len()} Fusion Generator template(s) + Effect + BF Scroll Reveal under $out_dir")
+}
+
+priv fn cmd_fetch(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
+    if args.len() < 2 { fail bloodshot.err(.Cli, "usage: bf fetch <url_or_id> --out <posts_dir>") }
+    let url = args[1]
+    let out_dir = arg_value(args, "--out", "posts")
+    let saved_path = x_fetch.ensure_post(out_dir, url) catch {
+        e => fail bloodshot.err(.Io, e.detail)
+    }
+    say(saved_path)
+}
+
+priv fn cmd_inspect(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
+    let id = arg_value(args, "--id", "")
+    if id.is_empty() { fail bloodshot.err(.Cli, "inspect requires --id <stable_or_unique_id>") }
+    say(inspect_clip(id)?)
+}
+
+priv fn cmd_patch(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
+    let id = arg_value(args, "--id", "")
+    if id.is_empty() { fail bloodshot.err(.Cli, "patch requires --id <stable_or_unique_id>") }
+    let patches: Vec<str> = []
+    let num_flags: Vec<(str, str)> = [
+        ("--box-width", "InputBoxWidth"), ("--text-size", "InputTextSize"), ("--max-height", "InputMaxHeight"),
+        ("--pos-x", "InputPosX"), ("--pos-y", "InputPosY"), ("--corners", "InputCorners"),
+        ("--scroll", "InputScroll"), ("--zoom", "InputZoom"), ("--reveal", "InputReveal"), ("--focus", "InputFocus"),
+        ("--badge-scale", "InputBadgeScale"),
+    ]
+    for (flag, key) in num_flags {
+        let v = arg_value(args, flag, "")
+        if !v.is_empty() {
+            let parsed = std.num.parse_f64(v) catch { _ => fail bloodshot.err(.Cli, "invalid number for $flag: $v") }
+            patches.push("\"$key\":$parsed")
+        }
+    }
+    let bool_flags: Vec<(str, str)> = [
+        ("--quote", "InputIncludeQuote"), ("--full-quote", "InputFullQuote"), ("--pin-author", "InputPinAuthor"),
+        ("--picture", "InputIncludePicture"), ("--note", "InputIncludeNote"), ("--views", "InputShowViews"),
+    ]
+    for (flag, key) in bool_flags {
+        let v = arg_value(args, flag, "")
+        if !v.is_empty() {
+            let iv = if v == "true" || v == "1" { 1i32 } else { 0i32 }
+            patches.push("\"$key\":$iv")
+        }
+    }
+    let str_flags: Vec<(str, str)> = [
+        ("--highlight", "InputHighlightPhrase"),
+        ("--paper-color", "InputPaperColor"),
+        ("--backdrop-color", "InputBackdropColor"),
+        ("--backdrop-image", "InputBackdropImage"),
+    ]
+    for (flag, key) in str_flags {
+        let v = arg_value(args, flag, "")
+        if !v.is_empty() {
+            patches.push("\"$key\":${std.json.encode(v)}")
+        }
+    }
+    // Generic `--set InputKey=Value` escape hatch for any stock or private show generator input.
+    for i in 0..args.len() {
+        if args[i] == "--set" && i + 1 < args.len() {
+            let pair = args[i + 1]
+            let eq = (try pair.find("=")).ok() ?? fail bloodshot.err(.Cli, "expected Key=Val after --set, got '$pair'")
+            let k = pair[0..eq].trim()
+            let v = pair[(eq + 1)..pair.len()].trim()
+            if (try std.num.parse_f64(v)).is_ok() {
+                patches.push("${std.json.encode(k)}:$v")
+            } else {
+                patches.push("${std.json.encode(k)}:${std.json.encode(v)}")
+            }
+        }
+    }
+    if patches.is_empty() { fail bloodshot.err(.Cli, "patch requires at least one parameter flag or --set Key=Val") }
+    say(patch_clip(id, "{${std.text.join(patches, ",")}}")?)
+}
+
+priv fn cmd_sync_tweet(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { bloodshot.Error } {
+    let project = arg_value(args, "--project", "")
+    let timeline = arg_value(args, "--timeline", "Main")
+    let id = arg_value(args, "--id", "")
+    let url = arg_value(args, "--url", "")
+    let posts_dir = arg_value(args, "--posts", "")
+    let fonts_dir = arg_value(args, "--fonts", "")
+    if project.is_empty() || id.is_empty() || url.is_empty() || posts_dir.is_empty() || fonts_dir.is_empty() {
+        fail bloodshot.err(.Cli, "sync-tweet requires --project, --id, --url, --posts, and --fonts")
+    }
+    let look = design.Look { posts_dir: posts_dir.clone(), fonts_dir: fonts_dir.clone() }
+    let show = Show.new(move look, parse_i64_or(arg_value(args, "--fps", "25"), 25).to_u32())
+    let after_id = arg_value(args, "--after", "")
+    let tc = arg_value(args, "--at", "")
+    let at = if !after_id.is_empty() {
+        At.after(after_id)
+    } else if !tc.is_empty() {
+        At.timecode(tc)
+    } else {
+        At.frame(parse_i64_or(arg_value(args, "--frame", "0"), 0))
+    }
+    let s0 = std.num.parse_f64(arg_value(args, "--scroll-start-s", "-1")) ?? -1.0
+    let s1 = std.num.parse_f64(arg_value(args, "--scroll-end-s", "-1")) ?? -1.0
+    let scroll: Option<Cue> = if s0 >= 0.0 && s1 > s0 { .Some(Cue.glide(s0, s1)) } else { .None }
+    show.tweet(TweetPlacement {
+        id: id.clone()
+        url: url.clone()
+        at
+        seconds: std.num.parse_f64(arg_value(args, "--seconds", "0")) ?? 0.0
+        track: parse_i64_or(arg_value(args, "--track", "2"), 2).to_u32()
+        box_width: parse_f32_or(arg_value(args, "--box-width", "1360"), 1360.0)
+        text_size: parse_f32_or(arg_value(args, "--text-size", "40"), 40.0)
+        max_height: parse_f32_or(arg_value(args, "--max-height", "846"), 846.0)
+        include_quoted_tweet: arg_value(args, "--quote", "true") != "false"
+        full_quote: arg_value(args, "--full-quote", "true") != "false"
+        pin_author: arg_value(args, "--pin-author", "false") == "true"
+        include_picture: arg_value(args, "--picture", "true") != "false"
+        include_community_note: arg_value(args, "--note", "true") != "false"
+        show_view_metrics: arg_value(args, "--views", "true") != "false"
+        scroll
+        highlight_phrase: arg_value(args, "--highlight", "")
+        transition: arg_value(args, "--transition", "")
+        enforce_reading_pace: !has_flag(args, "--no-pace-check")
+    })?
+    let plan = (move show).finish()
+    let lines = plan.sync_to_resolve(SyncOptions {
+        project, timeline, force: has_flag(args, "--force")
+    })?
+    for l in lines { say(l) }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio
+} {
+    if args.is_empty() {
+        say("usage: bf <templates|fetch|list|inspect|patch|sync-tweet> [flags]")
+        return 1u8
+    }
+    let sub = args[0]
+    try {
+        if sub == "templates" {
+            cmd_templates(args)?
+        } else if sub == "fetch" {
+            cmd_fetch(args)?
+        } else if sub == "list" {
+            say(describe_timeline()?)
+        } else if sub == "inspect" {
+            cmd_inspect(args)?
+        } else if sub == "patch" {
+            cmd_patch(args)?
+        } else if sub == "sync-tweet" {
+            cmd_sync_tweet(args)?
+        } else {
+            fail bloodshot.err(.Cli, "unknown subcommand: $sub")
+        }
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bf error: ${e.detail}")
+            if e.detail.contains("conflict(s)") { 3u8 } else { 1u8 }
+        }
+    }
+}

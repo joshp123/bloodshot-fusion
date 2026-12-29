@@ -1,12 +1,52 @@
-/// Layer 1 + Layer 2 Data Chart Card primitive (`BF Chart`).
+/// Layer 2 Data Chart Card primitive (`BF Chart`).
 /// Renders animated horizontal or vertical bar charts in 16-bit linear Bloodshot with
-/// CoreText typography, staggered reveal, focus dimming, and bar-locked verdict pills.
+/// CoreText typography, staggered reveal, focus dimming, callout rings (both orientations),
+/// per-bar brand hex colours, and bar-locked verdict pills.
 ///
 /// Inline `data_spec` format (directly editable in Resolve's Inspector):
 ///   "Label:Value[:focus][:Verdict][:#RRGGBB];Label2:Value2;..."
-/// Example:
-///   "Carbon:11:::#10B882;Neon:14:focus:Gemini 4:#10B882;Opus:31:focus:Claude 5.6:#FF774B;Astra:64:focus:GPT-6.3:#0B0B1D"
 namespace design
+
+pub struct Bar {
+    pub label: str
+    pub value: f32
+    pub focus: bool = false
+    pub verdict: str = ""
+    pub color: Option<ui.Color> = .None
+}
+
+priv fn fmt_bar_num(v: f32) -> str {
+    let rounded = (v + 0.5).floor()
+    let diff = v - rounded
+    if diff < 0.0001 && diff > -0.0001 {
+        "${rounded.to_i64()}"
+    } else {
+        "$v"
+    }
+}
+
+/// Encode typed `Vec<Bar>` into the inline Inspector `data_spec` string.
+pub fn encode_bars(bars: Vec<Bar>) -> str {
+    let entries: Vec<str> = []
+    for b in bars {
+        let v_s = fmt_bar_num(b.value)
+        let f_s = if b.focus { "focus" } else { "" }
+        let c_s = match b.color {
+            .Some(col) => format_hex_color(col)
+            .None => ""
+        }
+        if !c_s.is_empty() {
+            entries.push("${b.label}:$v_s:$f_s:${b.verdict}:$c_s")
+        } else if !b.verdict.is_empty() {
+            entries.push("${b.label}:$v_s:$f_s:${b.verdict}")
+        } else if b.focus {
+            entries.push("${b.label}:$v_s:focus")
+        } else {
+            entries.push("${b.label}:$v_s")
+        }
+    }
+    std.text.join(entries, ";")
+}
 
 pub struct ChartRow {
     pub label: str
@@ -14,6 +54,9 @@ pub struct ChartRow {
     pub focus: bool
     pub verdict: str
     pub custom_color: Option<ui.Color> = .None
+    pub label_h: str = ""
+    pub label_v_lines: Vec<str> = []
+    pub label_v_ws: Vec<f32> = []
     pub label_w_h: f32 = 0.0
     pub label_w_v: f32 = 0.0
     pub verdict_w_h: f32 = 0.0
@@ -37,18 +80,42 @@ pub fn ChartCard.layout(cc: ChartCard) -> ReadyChart needs { bloodshot.TextHost 
     let max_right_w_h: f32 = 120.0
     for r in raw {
         max_val = std.num.max<f32>(max_val, r.value)
-        let lw_h = bloodshot.exact_advance(r.label, 30.0, DISPLAY_FONT)
-        let lw_v = bloodshot.exact_advance(r.label, 22.0, DISPLAY_FONT)
+        let label_h = r.label.replace("|", " ")
+        let v_lines: Vec<str> = []
+        if r.label.contains("|") {
+            for seg in r.label.split("|") {
+                let s = seg.trim()
+                if !s.is_empty() { v_lines.push(s.clone()) }
+            }
+        } else if r.label.contains(" ") && r.label.len() > 10 {
+            let words = r.label.split(" ")
+            let mid = (words.len() + 1) / 2
+            let l1 = std.text.join(words.slice(0, mid), " ")
+            let l2 = std.text.join(words.slice(mid, words.len()), " ")
+            if !l1.is_empty() { v_lines.push(l1) }
+            if !l2.is_empty() { v_lines.push(l2) }
+        } else {
+            v_lines.push(label_h.clone())
+        }
+        let v_ws: Vec<f32> = []
+        let max_vw: f32 = 0.0
+        for vl in v_lines {
+            let w = bloodshot.exact_advance(vl, 19.0, DISPLAY_FONT)
+            v_ws.push(w)
+            max_vw = std.num.max<f32>(max_vw, w)
+        }
+        let lw_h = bloodshot.exact_advance(label_h, 30.0, DISPLAY_FONT)
         let vw_h = if r.verdict.is_empty() { 0.0 } else { bloodshot.exact_advance(r.verdict, 20.0, DISPLAY_FONT) }
         let vw_v = if r.verdict.is_empty() { 0.0 } else { bloodshot.exact_advance(r.verdict, 18.0, DISPLAY_FONT) }
-        let val_w_max = bloodshot.exact_advance(format_val(r.value, cc.unit), 28.0, DISPLAY_FONT)
-        let row_right = 18.0 + val_w_max + if vw_h > 0.0 { 16.0 + vw_h + 26.0 } else { 0.0 }
+        let val_w_max = bloodshot.exact_advance(format_val_for(r.value, r.value, cc.unit), 28.0, DISPLAY_FONT)
+        let row_right = 20.0 + val_w_max + if vw_h > 0.0 { 22.0 + vw_h + 28.0 } else { 8.0 }
         max_lbl_w_h = std.num.max<f32>(max_lbl_w_h, lw_h)
         max_right_w_h = std.num.max<f32>(max_right_w_h, row_right)
         rows.push(ChartRow {
             label: r.label.clone(), value: r.value, focus: r.focus, verdict: r.verdict.clone(),
             custom_color: r.custom_color,
-            label_w_h: lw_h, label_w_v: lw_v, verdict_w_h: vw_h, verdict_w_v: vw_v, val_w_max,
+            label_h, label_v_lines: v_lines, label_v_ws: v_ws,
+            label_w_h: lw_h, label_w_v: max_vw, verdict_w_h: vw_h, verdict_w_v: vw_v, val_w_max,
         })
     }
     ReadyChart { card: cc.clone(), rows, max_val, max_lbl_w_h, max_right_w_h }
@@ -74,39 +141,36 @@ pub struct ChartCard {
     pub focus: f32 = 0.0
     pub theme: i32 = 1i32
     pub accent: i32 = 0i32
+    pub paper_color: str = ""
+    pub ink_color: str = ""
+    pub accent_color: str = ""
+    pub highlight_color: str = ""
 }
 
 pub fn parse_chart_controls(mut p: bloodshot.FilmParams) -> ChartCard fails { bloodshot.Error } {
-    let title = p.text(bloodshot.TextParam { name: "title", initial: "Benchmark", max_bytes: 256 })?
-    let subtitle = p.text(bloodshot.TextParam { name: "subtitle", initial: "", max_bytes: 256 })?
-    let axis_note = p.text(bloodshot.TextParam { name: "axis_note", initial: "", max_bytes: 256 })?
-    let footnote = p.text(bloodshot.TextParam { name: "footnote", initial: "", max_bytes: 512 })?
-    let unit = p.text(bloodshot.TextParam { name: "unit", initial: "", max_bytes: 32 })?
-    let data_spec = p.text(bloodshot.TextParam { name: "data_spec", initial: "Alpha:42;Beta:68;Gamma:94:focus:Fastest;Delta:57", max_bytes: 1024 })?
-    let ring_range = p.text(bloodshot.TextParam { name: "ring_range", initial: "", max_bytes: 32 })?
-    let orientation = p.float(bloodshot.FloatParam { name: "orientation", domain: .Look, initial: 0.0, min: 0.0, max: 1.0 })?
-    let box_width = p.float(bloodshot.FloatParam { name: "box_width", domain: .Look, initial: 1360.0, min: 480.0, max: 1840.0 })?
-    let max_height = p.float(bloodshot.FloatParam { name: "max_height", domain: .Look, initial: 846.0, min: 320.0, max: 1020.0 })?
-    let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: 0.0, min: -960.0, max: 960.0 })?
-    let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: -90.0, min: -540.0, max: 540.0 })?
-    let corners = p.float(bloodshot.FloatParam { name: "corners", domain: .Look, initial: 18.0, min: 0.0, max: 48.0 })?
-    let reveal = p.float(bloodshot.FloatParam { name: "reveal", domain: .Edit, initial: 1.0, min: 0.0, max: 1.0 })?
-    let focus = p.float(bloodshot.FloatParam { name: "focus", domain: .Edit, initial: 0.0, min: 0.0, max: 1.0 })?
-    let theme = p.float(bloodshot.FloatParam { name: "theme", domain: .Look, initial: 1.0, min: 0.0, max: 4.0 })?
-    let accent = p.float(bloodshot.FloatParam { name: "accent", domain: .Look, initial: 0.0, min: 0.0, max: 2.0 })?
-
+    let pdef = stock_plugin_by_kind("chart")?
     ChartCard {
-        title, subtitle, axis_note, footnote, unit, data_spec, ring_range
-        orientation: orientation.to_i32()
-        box_width: box_width.to_f32()
-        max_height: max_height.to_f32()
-        pos_x: pos_x.to_f32()
-        pos_y: pos_y.to_f32()
-        corners: corners.to_f32()
-        reveal: reveal.to_f32()
-        focus: focus.to_f32()
-        theme: theme.to_i32()
-        accent: accent.to_i32()
+        title: param_str(pdef, mut p, "title")?
+        subtitle: param_str(pdef, mut p, "subtitle")?
+        axis_note: param_str(pdef, mut p, "axis_note")?
+        footnote: param_str(pdef, mut p, "footnote")?
+        unit: param_str(pdef, mut p, "unit")?
+        data_spec: param_str(pdef, mut p, "data_spec")?
+        ring_range: param_str(pdef, mut p, "ring_range")?
+        orientation: param_choice_i32(pdef, mut p, "orientation")?
+        box_width: param_f32(pdef, mut p, "box_width")?
+        max_height: param_f32(pdef, mut p, "max_height")?
+        pos_x: param_f32(pdef, mut p, "pos_x")?
+        pos_y: param_f32(pdef, mut p, "pos_y")?
+        corners: param_f32(pdef, mut p, "corners")?
+        reveal: param_f32(pdef, mut p, "reveal")?
+        focus: param_f32(pdef, mut p, "focus")?
+        theme: param_choice_i32(pdef, mut p, "theme")?
+        accent: param_choice_i32(pdef, mut p, "accent")?
+        paper_color: param_str(pdef, mut p, "paper_color")?
+        ink_color: param_str(pdef, mut p, "ink_color")?
+        accent_color: param_str(pdef, mut p, "accent_color")?
+        highlight_color: param_str(pdef, mut p, "highlight_color")?
     }
 }
 
@@ -119,23 +183,6 @@ priv fn parse_ring_range(spec: str, n: u64) -> Option<(u64, u64)> {
     let hi = std.num.parse_i64(parts[1].trim()) ?? -1
     if lo < 0 || hi < lo || hi.to_u64() >= n { return .None }
     .Some((lo.to_u64(), hi.to_u64()))
-}
-
-priv fn hex_nibble(b: u8) -> i32 {
-    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() }
-    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i32() }
-    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i32() }
-    else { -1i32 }
-}
-
-priv fn parse_hex_color(raw: str) -> Option<ui.Color> {
-    let s = raw.trim()
-    if s.len() != 7 || s.byte(0) != 35u8 { return .None }
-    let r0 = hex_nibble(s.byte(1)); let r1 = hex_nibble(s.byte(2))
-    let g0 = hex_nibble(s.byte(3)); let g1 = hex_nibble(s.byte(4))
-    let b0 = hex_nibble(s.byte(5)); let b1 = hex_nibble(s.byte(6))
-    if r0 < 0i32 || r1 < 0i32 || g0 < 0i32 || g1 < 0i32 || b0 < 0i32 || b1 < 0i32 { return .None }
-    .Some(ui.Color.srgb((r0 * 16i32 + r1).to_u8(), (g0 * 16i32 + g1).to_u8(), (b0 * 16i32 + b1).to_u8(), 1.0))
 }
 
 priv fn parse_rows(spec: str) -> Vec<ChartRow> {
@@ -155,7 +202,14 @@ priv fn parse_rows(spec: str) -> Vec<ChartRow> {
     rows
 }
 
-priv fn format_val(v: f32, unit: str) -> str {
+/// Format displayed value, keeping integer bars as clean integers during/after reveal so
+/// e.g. 64% never shows `63.9%` or widens past its measured label slot.
+priv fn format_val_for(v: f32, target: f32, unit: str) -> str {
+    let target_is_int = (target - (target + 0.5).floor()).abs() < 0.05
+    if target_is_int {
+        let whole = (v + 0.5).floor().to_i32()
+        return "${whole}$unit"
+    }
     let rounded = (v * 10.0 + 0.5).floor() / 10.0
     let whole = rounded.to_i32()
     if (rounded - whole.to_f32()).abs() < 0.05 {
@@ -182,8 +236,8 @@ pub fn ReadyChart.draw(
     mut v: ui.View<bloodshot.PreviewMsg>,
 ) {
     let cc = rc.card
-    let pal = palette_by_index(cc.theme)
-    let (acc_col, _acc_ink) = accent_by_index(cc.accent)
+    let pal = resolve_palette(cc.theme, cc.paper_color, cc.ink_color, cc.accent_color, cc.highlight_color)
+    let (acc_col, _acc_ink) = resolve_accent(cc.accent, cc.accent_color)
     let rows = rc.rows
     let max_val = rc.max_val
     let focus_u = bloodshot.ease_at(bloodshot.Ease.whip(), std.num.clamp<f32>(cc.focus, 0.0, 1.0))
@@ -192,8 +246,8 @@ pub fn ReadyChart.draw(
     let cy = FRAME_H * 0.5 + cc.pos_y
     let card = ui.Rect.new(cx - cc.box_width * 0.5, cy - cc.max_height * 0.5, cc.box_width, cc.max_height)
 
-    let look = Look { card_paper: pal.paper, corners: cc.corners }
-    look.paint_card(mut stage, mut v, card, 1.0, false, 0.0) { mut stage, mut v =>
+    let chrome = CardChrome { card_paper: pal.paper, corners: cc.corners, allow_bleed: false }
+    chrome.paint_card(mut stage, mut v, card, 1.0, false, 0.0) { mut stage, mut v =>
         let pad_x: f32 = 52.0
         let pad_top: f32 = 42.0
         let mut_y = card.y + pad_top
@@ -247,7 +301,7 @@ pub fn ReadyChart.draw(
         let base_bar = lerp_col(pal.ink, pal.paper, 0.58)
 
         if cc.orientation == 0i32 {
-            // Horizontal bar layout: label on left, animated bar across middle, value + locked verdict on right.
+            // Horizontal bar layout
             let lbl_col_w = std.num.min<f32>(rc.max_lbl_w_h + 28.0, card.w * 0.32)
             let right_col_w = std.num.min<f32>(rc.max_right_w_h + 12.0, card.w * 0.36)
             let bar_left = card.x + pad_x + lbl_col_w
@@ -274,26 +328,22 @@ pub fn ReadyChart.draw(
                 }
                 let lbl_col = if r.focus { pal.ink } else { lerp_col(pal.ink, pal.quiet, focus_u * 0.75) }
 
-                // Subtle track groove behind bar
                 let _ = bloodshot.draw_panel(mut v, "tr-$i", ui.Rect.new(bar_left, row_y, bar_max_w, bar_h), bloodshot.PanelSpec {
                     radius: 10.0
                     fill: ui.Color { a: 0.25, ..pal.rule }
                 })
-                // Value bar
                 let _ = bloodshot.draw_panel(mut v, "bar-$i", ui.Rect.new(bar_left, row_y, bw, bar_h), bloodshot.PanelSpec {
                     radius: 10.0
                     fill: bar_col
                 })
-                // Row label
-                bloodshot.draw_text(mut v, mut stage, "lbl-$i", r.label, bloodshot.TextSpec {
+                bloodshot.draw_text(mut v, mut stage, "lbl-$i", r.label_h, bloodshot.TextSpec {
                     x: card.x + pad_x
                     y: row_y + (bar_h - 30.0) * 0.5 - 2.0
                     size_pt: 30.0
                     face: DISPLAY_FONT
                     ink: lbl_col
                 })
-                // Value readout locked to bar tip
-                let val_str = format_val(r.value * grow, cc.unit)
+                let val_str = format_val_for(r.value * grow, r.value, cc.unit)
                 let val_x = bar_left + bw + 18.0
                 bloodshot.draw_text(mut v, mut stage, "val-$i", val_str, bloodshot.TextSpec {
                     x: val_x
@@ -302,13 +352,12 @@ pub fn ReadyChart.draw(
                     face: DISPLAY_FONT
                     ink: lbl_col
                 })
-                // Bar-locked verdict pill (fades in with focus or always on when focus==0)
                 if !r.verdict.is_empty() && grow > 0.7 {
                     let vp = if focus_u > 0.01 { focus_u } else { 1.0 }
                     let vw = r.verdict_w_h + 24.0
                     let vh: f32 = 34.0
                     let val_w = r.val_w_max
-                    let vx = std.num.min<f32>(val_x + val_w + 14.0, card.x + card.w - pad_x - vw)
+                    let vx = std.num.min<f32>(val_x + val_w + 18.0, card.x + card.w - pad_x - vw)
                     let vy = row_y + (bar_h - vh) * 0.5
                     let _ = bloodshot.draw_pill(mut v, "vp-$i", ui.Rect.new(vx, vy, vw, vh), bloodshot.PillSpec {
                         fill: ui.Color { a: vp, ..pal.highlight }
@@ -318,20 +367,38 @@ pub fn ReadyChart.draw(
                         y: vy + 6.0
                         size_pt: 20.0
                         face: DISPLAY_FONT
-                        ink: ui.Color { a: vp, ..pal.ink }
+                        ink: ui.Color { a: vp, ..contrasting_ink(pal.highlight) }
                     })
                 }
             }
+
+            // Callout ring circling a contiguous horizontal bar group (e.g. "0..2").
+            if parse_ring_range(cc.ring_range, n) is .Some((r0, r1)) && cc.reveal > 0.75 {
+                let y0 = plot_top + r0.to_f32() * row_step + 2.0
+                let y1 = plot_top + (r1 + 1).to_f32() * row_step - 2.0
+                let ring_x = card.x + pad_x - 14.0
+                let ring_w = card.w - 2.0 * pad_x + 28.0
+                let ring_r = ui.Rect.new(ring_x, y0, ring_w, std.num.max<f32>(24.0, y1 - y0))
+                let _ = bloodshot.draw_panel(mut v, "ch-ring-h", ring_r, bloodshot.PanelSpec {
+                    radius: std.num.min<f32>(26.0, ring_r.h * 0.35)
+                    fill: ui.Color { a: 0.08, ..pal.highlight }
+                    border: pal.highlight
+                    border_w: 5.0
+                })
+            }
         } else {
-            // Vertical column layout (capped column width so 3-bar or 9-bar charts never look stretched).
+            // Vertical column layout (stacked 2-line labels + auto-fit font scale so many columns never collide)
             let plot_left = card.x + pad_x
             let plot_w = card.w - 2.0 * pad_x
-            let base_y = plot_bottom - 52.0
+            let base_y = plot_bottom - 68.0
             let col_max_h = std.num.max<f32>(120.0, base_y - plot_top - 78.0)
             let slot_w = plot_w / n.to_f32()
             let col_w = std.num.clamp<f32>(slot_w * 0.60, 38.0, 96.0)
+            let max_col_lbl_w: f32 = 1.0
+            for r in rows { max_col_lbl_w = std.num.max<f32>(max_col_lbl_w, r.label_w_v) }
+            let lbl_fit = std.num.min<f32>(1.0, (slot_w - 12.0) / max_col_lbl_w)
+            let col_lbl_pt = std.num.clamp<f32>(19.0 * lbl_fit, 13.0, 19.0)
 
-            // Subtle horizontal gridlines
             for g in 1..4 {
                 let gy = base_y - col_max_h * (g.to_f32() / 3.0)
                 let _ = bloodshot.draw_panel(mut v, "grid-$g", ui.Rect.new(plot_left, gy, plot_w, 1.5), bloodshot.PanelSpec { fill: pal.rule })
@@ -351,14 +418,14 @@ pub fn ReadyChart.draw(
                     .Some(c) => c
                     .None => if r.focus { acc_col } else { base_bar }
                 }
-                let bar_col = if r.focus { native_col } else { lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.62), focus_u) }
+                let bar_col = if r.focus { native_col } else { lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.22), focus_u * 0.70) }
                 let lbl_col = if r.focus { pal.ink } else { lerp_col(pal.ink, pal.quiet, focus_u * 0.80) }
 
                 let _ = bloodshot.draw_panel(mut v, "col-$i", ui.Rect.new(col_x, col_y, col_w, ch), bloodshot.PanelSpec {
                     radius: 10.0
                     fill: bar_col
                 })
-                let val_str = format_val(r.value * grow, cc.unit)
+                let val_str = format_val_for(r.value * grow, r.value, cc.unit)
                 let vw = r.val_w_max * 0.86
                 bloodshot.draw_text(mut v, mut stage, "cval-$i", val_str, bloodshot.TextSpec {
                     x: col_x + (col_w - vw) * 0.5
@@ -367,14 +434,17 @@ pub fn ReadyChart.draw(
                     face: DISPLAY_FONT
                     ink: lbl_col
                 })
-                let lw = r.label_w_v
-                bloodshot.draw_text(mut v, mut stage, "clbl-$i", r.label, bloodshot.TextSpec {
-                    x: col_x + (col_w - lw) * 0.5
-                    y: base_y + 16.0
-                    size_pt: 22.0
-                    face: DISPLAY_FONT
-                    ink: lbl_col
-                })
+                let col_cx = col_x + col_w * 0.5
+                for li in 0..r.label_v_lines.len() {
+                    let lw = r.label_v_ws[li] * (col_lbl_pt / 19.0)
+                    bloodshot.draw_text(mut v, mut stage, "clbl-$i-$li", r.label_v_lines[li], bloodshot.TextSpec {
+                        x: col_cx - lw * 0.5
+                        y: base_y + 12.0 + li.to_f32() * (col_lbl_pt * 1.18)
+                        size_pt: col_lbl_pt
+                        face: DISPLAY_FONT
+                        ink: lbl_col
+                    })
+                }
                 if !r.verdict.is_empty() && grow > 0.7 {
                     let vp = if focus_u > 0.01 { focus_u } else { 0.0 }
                     if vp > 0.02 {
@@ -390,12 +460,12 @@ pub fn ReadyChart.draw(
                             y: py + 5.0
                             size_pt: 18.0
                             face: DISPLAY_FONT
-                            ink: ui.Color { a: vp, ..pal.ink }
+                            ink: ui.Color { a: vp, ..contrasting_ink(pal.highlight) }
                         })
                     }
                 }
             }
-            // Optional callout ring circling a contiguous bar group (e.g. "0..2").
+            // Callout ring circling a contiguous vertical column group (e.g. "0..2").
             if parse_ring_range(cc.ring_range, n) is .Some((r0, r1)) && cc.reveal > 0.75 {
                 let x0 = plot_left + r0.to_f32() * slot_w + 4.0
                 let x1 = plot_left + (r1 + 1).to_f32() * slot_w - 4.0
@@ -404,11 +474,11 @@ pub fn ReadyChart.draw(
                     max_grp = std.num.max<f32>(max_grp, rows[k].value)
                 }
                 let top_y = base_y - col_max_h * (max_grp / max_val) - 52.0
-                let ring_h = (base_y + 48.0) - top_y
+                let ring_h = (base_y + 66.0) - top_y
                 let ring_r = ui.Rect.new(x0, top_y, x1 - x0, ring_h)
-                let _ = bloodshot.draw_panel(mut v, "ch-ring", ring_r, bloodshot.PanelSpec {
+                let _ = bloodshot.draw_panel(mut v, "ch-ring-v", ring_r, bloodshot.PanelSpec {
                     radius: std.num.min<f32>(ring_r.w, ring_r.h) * 0.32
-                    fill: ui.Color { a: 0.06, ..pal.highlight }
+                    fill: ui.Color { a: 0.08, ..pal.highlight }
                     border: pal.highlight
                     border_w: 5.0
                 })

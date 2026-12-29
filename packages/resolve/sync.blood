@@ -1,0 +1,615 @@
+/// Truly idempotent native Lua DaVinci Resolve sync engine.
+/// - Stores `BF_SYNC` metadata in Fusion tool custom data (`node:SetData("BF_SYNC", tbl)`) —
+///   verified persistent across save/close/reopen in Resolve 21.2.1 without touching `Comments`.
+/// - Deduplicates Media Pool imports and V1/track media clips by stable clip name.
+/// - Deduplicates Fusion transitions and configures `BF Scroll Reveal` from `Look`.
+/// - Performs honest 3-way diff on BOTH scalar inputs AND BezierSplines (clearing removed splines,
+///   preserving manual Resolve tweaks, keeping `old_last` untouched on conflict, and failing with
+///   explicit conflict diagnostics unless `force: true`).
+/// - Keeps `bf patch` in sync with `BF_SYNC.last` so subsequent syncs never false-conflict.
+/// - Returns Resolve clip + timeline Speed Editor markers from `inspect_clip`.
+namespace resolve
+
+pub struct SyncOptions {
+    pub project: str
+    pub timeline: str = "Main"
+    pub width: i64 = 3840
+    pub height: i64 = 2160
+    pub create_fresh: bool = false
+    pub delete_after: bool = false
+    pub force: bool = false
+    pub deliver_dir: str = ""
+    pub deliver_name: str = ""
+}
+
+@derive(std.Json)
+priv struct EditTarget {
+    project_id: str
+    timeline_id: str
+}
+
+priv fn EditTarget.guard(t: EditTarget) -> str {
+    """
+local pm = resolve:GetProjectManager()
+local proj = pm:GetCurrentProject()
+assert(proj and proj:GetUniqueId() == ${lua_quote(t.project_id)}, "The active Resolve project changed")
+local tl = proj:GetCurrentTimeline()
+assert(tl and tl:GetUniqueId() == ${lua_quote(t.timeline_id)}, "The active Resolve timeline changed")
+"""
+}
+
+pub fn validate_sync_options(opts: SyncOptions) fails { bloodshot.Error } {
+    if opts.project.trim().is_empty() || opts.timeline.trim().is_empty() {
+        fail bloodshot.err(.InvalidInput, "SyncOptions requires non-empty project and timeline names")
+    }
+    if opts.delete_after && (!opts.create_fresh || opts.deliver_dir.trim().is_empty() || opts.deliver_name.trim().is_empty()) {
+        fail bloodshot.err(.InvalidInput, "delete_after requires create_fresh: true and a render destination")
+    }
+}
+
+priv fn begin_sync_target(opts: SyncOptions, fps: u32) -> EditTarget
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    validate_sync_options(opts)?
+    let pname = lua_quote(opts.project)
+    let tname = lua_quote(opts.timeline)
+    let setup = if opts.create_fresh {
+        """
+local pm = resolve:GetProjectManager()
+local proj = pm:CreateProject($pname)
+assert(proj, "Cannot create project '" .. $pname .. "'. Pick an unused project name.")
+proj:SetSetting("timelineResolutionWidth", "${opts.width}")
+proj:SetSetting("timelineResolutionHeight", "${opts.height}")
+proj:SetSetting("timelineFrameRate", "$fps")
+proj:SetSetting("colorScienceMode", "davinciYRGBColorManagedv2")
+proj:SetSetting("rcmPresetMode", "Custom")
+proj:SetSetting("colorSpaceTimeline", "DaVinci WG/Intermediate")
+proj:SetSetting("colorSpaceOutput", "Rec.709-A")
+local tl = proj:GetMediaPool():CreateEmptyTimeline($tname)
+assert(tl, "Cannot create timeline '" .. $tname .. "'")
+for _ = 1, 4 do tl:AddTrack("video") end
+"""
+    } else {
+        """
+local pm = resolve:GetProjectManager()
+local proj = pm:GetCurrentProject()
+assert(proj and proj:GetName() == $pname, "Open project '" .. $pname .. "' in Resolve before syncing")
+local tl = proj:GetCurrentTimeline()
+assert(tl and tl:GetName() == $tname, "Open timeline '" .. $tname .. "' in Resolve before syncing")
+"""
+    }
+    let reply = run_resolve_lua("$setup\nresult = { project_id = proj:GetUniqueId(), timeline_id = tl:GetUniqueId() }")?
+    let target = try { std.json.decode<EditTarget>(reply)? } catch {
+        _ => fail bloodshot.err(.Host, "Resolve did not identify project/timeline: $reply")
+    }
+    if target.project_id.is_empty() || target.timeline_id.is_empty() {
+        fail bloodshot.err(.Host, "Resolve returned empty project or timeline ID")
+    }
+    target
+}
+
+/// Shared Lua helper discovering ANY Fusion generator tool carrying `BF_SYNC` custom data
+/// (no `"BF"` tool name prefix assumption — works for stock AND private show generators).
+priv const LUA_FIND_HELPER: str = """
+local function find_by_sync_id(tl, target)
+  local ntracks = tl:GetTrackCount("video") or 0
+  for tr = 1, ntracks do
+    for _, it in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
+      local uid = tostring(it:GetUniqueId() or "")
+      for ci = 1, (it:GetFusionCompCount() or 0) do
+        local comp = it:GetFusionCompByIndex(ci)
+        if comp then
+          for _, tool in pairs(comp:GetToolList(false) or {}) do
+            local meta = tool:GetData("BF_SYNC")
+            if type(meta) == "table" and (meta.id == target or uid == target) then
+              return it, comp, tool, meta
+            end
+            -- Back-compat migration for legacy v0.3 clips that stored `BF_SYNC:{...}` in Comments.
+            local cmt = tostring(tool:GetInput("Comments") or "")
+            local pos = cmt:find("BF_SYNC:", 1, true)
+            if pos then
+              local raw = cmt:sub(pos + 8)
+              local ok_dec, leg = pcall(from_json, raw)
+              if ok_dec and type(leg) == "table" and (leg.id == target or uid == target) then
+                return it, comp, tool, leg
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return nil, nil, nil, nil
+end
+"""
+
+priv fn sync_media_clip(guard: str, mc: PlannedMedia) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    let lua = """
+$guard
+local mp = proj:GetMediaPool()
+local start0 = tl:GetStartFrame()
+local target_track = ${mc.track}
+while (tl:GetTrackCount("video") or 0) < target_track do tl:AddTrack("video") end
+local stable_name = ${lua_quote(mc.name)}
+
+-- Idempotent check: reuse existing timeline clip with matching stable name on target track.
+local existing_media = nil
+for _, it in ipairs(tl:GetItemListInTrack("video", target_track) or {}) do
+  if it:GetName() == stable_name then
+    existing_media = it
+    break
+  end
+end
+
+if existing_media then
+  result = { action = "kept_media", id = ${lua_quote(mc.id)}, name = stable_name, start = existing_media:GetStart(), end_frame = existing_media:GetEnd() }
+else
+  -- Reuse existing Media Pool item matching file path before importing.
+  local want_path = ${lua_quote(mc.path)}
+  local mpi = nil
+  local function find_mpi(folder)
+    for _, c in ipairs(folder:GetClipList() or {}) do
+      local p = c:GetClipProperty("File Path")
+      if p == want_path then return c end
+    end
+    for _, sub in ipairs(folder:GetSubFolderList() or {}) do
+      local hit = find_mpi(sub)
+      if hit then return hit end
+    end
+    return nil
+  end
+  mpi = find_mpi(mp:GetRootFolder())
+  if not mpi then
+    local imported = mp:ImportMedia({ want_path })
+    assert(imported and imported[1], "ImportMedia failed for " .. want_path)
+    mpi = imported[1]
+  end
+
+  local placed = mp:AppendToTimeline({ {
+    mediaPoolItem = mpi,
+    startFrame = ${mc.source_start},
+    endFrame = ${mc.source_end},
+    trackIndex = target_track,
+    recordFrame = start0 + ${mc.at_frame},
+    mediaType = 1,
+  } })
+  assert(placed and placed[1], "AppendToTimeline failed for " .. want_path)
+  local clip = placed[1]
+  clip:SetName(stable_name)
+  if clip:GetDuration() < ${mc.duration_frames} then
+    clip:SetEnd(start0 + ${mc.at_frame} + ${mc.duration_frames})
+  end
+  result = { action = "placed_media", id = ${lua_quote(mc.id)}, name = stable_name, start = clip:GetStart(), end_frame = clip:GetEnd() }
+end
+"""
+    run_resolve_lua(lua)?
+}
+
+@derive(std.Json)
+priv struct SyncGeneratorReply {
+    pub action: str = ""
+    pub id: str = ""
+    pub conflict_count: u64 = 0
+}
+
+priv fn sync_generator_clip(guard: str, g: PlannedGenerator, force: bool) -> (str, u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    let force_lua = if force { "true" } else { "false" }
+    let (tr_name, tr_frames, tr_h, tr_y, tr_r, tr_g, tr_b): (str, i64, f64, f64, f64, f64, f64) = match g.transition {
+        .Some(tr) => (tr.name.clone(), tr.frames, tr.card_height.to_f64(), tr.card_pos_y.to_f64(), tr.paper.r.to_f64(), tr.paper.g.to_f64(), tr.paper.b.to_f64())
+        .None => ("", 20, 846.0, -90.0, 1.0, 1.0, 1.0)
+    }
+    let lua = """
+$guard
+$LUA_FIND_HELPER
+local start0 = tl:GetStartFrame()
+local fps = tonumber(tl:GetSetting("timelineFrameRate")) or 25
+local stable_id = ${lua_quote(g.id)}
+local gen_name = ${lua_quote(g.generator)}
+local grp_name = ${lua_quote(g.group_name)}
+local desired = from_json(${lua_quote(g.inputs_json)}) or {}
+local desired_splines = from_json(${lua_quote(g.splines_json)}) or {}
+local force_sync = $force_lua
+local after_id = ${lua_quote(g.after_id)}
+local tr_name = ${lua_quote(tr_name)}
+local tr_frames = $tr_frames
+
+local function same_val(a, b)
+  if type(a) == "number" and type(b) == "number" then
+    return math.abs(a - b) < 1e-4
+  end
+  return tostring(a) == tostring(b)
+end
+
+local function read_live_spline_sig(node, inp_name)
+  local inp = node[inp_name]
+  if not inp then return "" end
+  local ok_out, out = pcall(function() return inp:GetConnectedOutput() end)
+  if not ok_out or not out then return "" end
+  local tool = out:GetTool()
+  if not tool then return "" end
+  local ok_kf, kfs = pcall(function() return tool:GetKeyFrames() end)
+  if not ok_kf or type(kfs) ~= "table" then return "" end
+  local frames = {}
+  for f, _ in pairs(kfs) do
+    if type(f) == "number" then frames[#frames + 1] = f end
+  end
+  table.sort(frames)
+  local norm = {}
+  for _, f in ipairs(frames) do
+    local e = kfs[f]
+    local val = (type(e) == "table" and e[1]) or e
+    local r = (type(val) == "number") and (math.floor(val * 10000 + 0.5) / 10000) or val
+    norm[#norm + 1] = { math.floor(f + 0.5), r }
+  end
+  return to_json(norm)
+end
+
+local function desired_spline_sig(kf_list)
+  if type(kf_list) ~= "table" or #kf_list == 0 then return "" end
+  local norm = {}
+  for _, pt in ipairs(kf_list) do
+    local f = math.floor((tonumber(pt[1]) or 0) + 0.5)
+    local val = tonumber(pt[2]) or 0.0
+    local r = math.floor(val * 10000 + 0.5) / 10000
+    norm[#norm + 1] = { f, r }
+  end
+  return to_json(norm)
+end
+
+local function apply_one_spline(comp, node, inp_name, kf_list)
+  comp.CurrentTime = 0
+  local sp = comp:BezierSpline()
+  node[inp_name] = sp
+  local kfs = {}
+  for _, pt in ipairs(kf_list) do
+    local f_idx = math.floor(tonumber(pt[1]) or 0)
+    local val = tonumber(pt[2]) or 0.0
+    local entry = { val }
+    if pt[3] ~= nil and pt[3] ~= _NULL then entry.RH = { tonumber(pt[3]), 0.0 } end
+    if pt[4] ~= nil and pt[4] ~= _NULL then entry.LH = { tonumber(pt[4]), 0.0 } end
+    kfs[f_idx] = entry
+  end
+  sp:SetKeyFrames(kfs)
+end
+
+local function clear_one_spline(node, inp_name, fallback_val)
+  pcall(function() node[inp_name] = nil end)
+  node:SetInput(inp_name, fallback_val or 0.0)
+end
+
+local existing, ecomp, enode, emeta = find_by_sync_id(tl, stable_id)
+if existing then
+  local last_synced = (type(emeta.last) == "table") and emeta.last or {}
+  local last_splines = (type(emeta.splines) == "table") and emeta.splines or {}
+  local updated, preserved, conflicts = {}, {}, {}
+  local new_last = {}
+  for k, v in pairs(last_synced) do new_last[k] = v end
+  local new_splines = {}
+  for k, v in pairs(last_splines) do new_splines[k] = v end
+
+  ecomp:Lock()
+  local ok, err = pcall(function()
+    -- 1. 3-way diff on scalar/string inputs
+    for k, new_v in pairs(desired) do
+      local cur_v = enode:GetInput(k)
+      local old_v = last_synced[k]
+      if force_sync or old_v == nil or same_val(cur_v, old_v) then
+        if not same_val(cur_v, new_v) then
+          enode:SetInput(k, new_v)
+          updated[#updated + 1] = k
+        end
+        new_last[k] = new_v
+      elseif same_val(old_v, new_v) then
+        preserved[#preserved + 1] = k
+        new_last[k] = old_v
+      elseif same_val(cur_v, new_v) then
+        new_last[k] = new_v
+      else
+        -- True 3-way conflict: keep live value AND keep old_v in new_last so it is not hidden.
+        conflicts[#conflicts + 1] = { field = k, last = old_v, live = cur_v, blood = new_v }
+        new_last[k] = old_v
+      end
+    end
+
+    -- 2. 3-way diff on BezierSplines (supports add, change, preserve manual, AND clear removed!)
+    local all_sp_keys = {}
+    for k, _ in pairs(last_splines) do
+      if k ~= "__flags" and type(k) == "string" then all_sp_keys[k] = true end
+    end
+    for k, _ in pairs(desired_splines) do
+      if k ~= "__flags" and type(k) == "string" then all_sp_keys[k] = true end
+    end
+    for sp_k, _ in pairs(all_sp_keys) do
+      local old_sig = last_splines[sp_k] or ""
+      local new_list = desired_splines[sp_k]
+      local new_sig = desired_spline_sig(new_list)
+      local live_sig = read_live_spline_sig(enode, sp_k)
+      if new_sig == "" then
+        if old_sig ~= "" then
+          if force_sync or live_sig == old_sig or live_sig == "" then
+            clear_one_spline(enode, sp_k, desired[sp_k] or 0.0)
+            updated[#updated + 1] = sp_k .. ":cleared"
+            new_splines[sp_k] = nil
+          else
+            conflicts[#conflicts + 1] = { field = sp_k .. ":spline", last = old_sig, live = live_sig, blood = "" }
+          end
+        end
+      else
+        if force_sync or old_sig == "" or live_sig == old_sig then
+          if live_sig ~= new_sig then
+            apply_one_spline(ecomp, enode, sp_k, new_list)
+            updated[#updated + 1] = sp_k .. ":spline"
+          end
+          new_splines[sp_k] = new_sig
+        elseif old_sig == new_sig then
+          preserved[#preserved + 1] = sp_k .. ":spline"
+        elseif live_sig == new_sig then
+          new_splines[sp_k] = new_sig
+        else
+          conflicts[#conflicts + 1] = { field = sp_k .. ":spline", last = old_sig, live = live_sig, blood = new_sig }
+        end
+      end
+    end
+
+    emeta.last = new_last
+    emeta.splines = new_splines
+    enode:SetData("BF_SYNC", emeta)
+  end)
+  ecomp:Unlock()
+  if not ok then error(err) end
+
+  -- 3. Idempotent transition check (never double-add if already applied on this clip).
+  local tr_applied = emeta.transition or ""
+  if tr_name ~= "" and tr_applied ~= tr_name then
+    local tr = existing:AddTransition({ type = tr_name, category = "fusion", position = "start", alignment = "center", duration = tr_frames })
+    if tr then
+      ecomp:Lock()
+      emeta.transition = tr_name
+      enode:SetData("BF_SYNC", emeta)
+      ecomp:Unlock()
+    end
+  end
+
+  result = {
+    action = "synced", id = stable_id, uniqueId = existing:GetUniqueId(),
+    updated = updated, preservedManual = preserved,
+    conflicts = conflicts, conflict_count = #conflicts,
+  }
+else
+  local target_track = ${g.track}
+  while (tl:GetTrackCount("video") or 0) < target_track do
+    tl:AddTrack("video")
+  end
+  local rec_frame = start0 + ${g.at_frame}
+  if after_id ~= "" then
+    local prev_item = find_by_sync_id(tl, after_id)
+    assert(prev_item, "after_id '" .. after_id .. "' not found on timeline")
+    rec_frame = prev_item:GetEnd()
+  end
+  local safe_f = math.floor(tl:GetEndFrame()) + 100
+  local ifps = math.max(1, math.floor(fps + 0.5))
+  local ff = safe_f % ifps
+  local ss = math.floor(safe_f / ifps) % 60
+  local mm = math.floor(safe_f / (ifps * 60)) % 60
+  local hh = math.floor(safe_f / (ifps * 3600))
+  tl:SetCurrentTimecode(string.format("%02d:%02d:%02d:%02d", hh, mm, ss, ff))
+  local item = tl:InsertFusionGeneratorIntoTimeline(gen_name)
+  assert(item, "InsertFusionGeneratorIntoTimeline('" .. gen_name .. "') failed")
+  assert(item:SetPosition({ trackIndex = target_track, startFrame = rec_frame }), "SetPosition failed")
+  assert(item:SetEnd(rec_frame + ${g.duration_frames}), "SetEnd failed")
+  item:SetName(${lua_quote(g.name)})
+  local comp = item:GetFusionCompByIndex(1)
+  assert(comp, "No Fusion comp on " .. gen_name)
+
+  local saved_splines = {}
+  comp:Lock()
+  local ok, err = pcall(function()
+    local node = nil
+    for _, t in pairs(comp:GetToolList(false) or {}) do
+      if t.Name:sub(1, #grp_name) == grp_name then node = t; break end
+    end
+    assert(node, "Tool group '" .. grp_name .. "' not found")
+    for k, v in pairs(desired) do
+      node:SetInput(k, v)
+    end
+    for sp_k, kf_list in pairs(desired_splines) do
+      apply_one_spline(comp, node, sp_k, kf_list)
+      saved_splines[sp_k] = desired_spline_sig(kf_list)
+    end
+    node:SetData("BF_SYNC", { id = stable_id, last = desired, splines = saved_splines, transition = "" })
+  end)
+  comp:Unlock()
+  if not ok then error(err) end
+
+  local tr_ok = false
+  if tr_name ~= "" then
+    local tr = item:AddTransition({ type = tr_name, category = "fusion", position = "start", alignment = "center", duration = tr_frames })
+    tr_ok = (tr ~= nil and tr ~= false)
+    if tr_ok then
+      comp:Lock()
+      local node = nil
+      for _, t in pairs(comp:GetToolList(false) or {}) do
+        if type(t:GetData("BF_SYNC")) == "table" then node = t; break end
+      end
+      if node then
+        local m = node:GetData("BF_SYNC")
+        m.transition = tr_name
+        node:SetData("BF_SYNC", m)
+      end
+      -- Also configure BF Scroll Reveal card geometry/paper if transition comp is accessible.
+      if tr.GetFusionCompByIndex then
+        local tc = tr:GetFusionCompByIndex(1)
+        if tc then
+          for _, tt in pairs(tc:GetToolList(false) or {}) do
+            if tt.Name:sub(1, 14) == "BFScrollReveal" then
+              tt:SetInput("InputCardHeight", $tr_h)
+              tt:SetInput("InputCardPosY", $tr_y)
+              tt:SetInput("InputPaperR", $tr_r)
+              tt:SetInput("InputPaperG", $tr_g)
+              tt:SetInput("InputPaperB", $tr_b)
+            end
+          end
+        end
+      end
+      comp:Unlock()
+    end
+  end
+  result = {
+    action = "placed", id = stable_id, generator = gen_name,
+    uniqueId = item:GetUniqueId(), start = item:GetStart(), end_frame = item:GetEnd(),
+    duration = item:GetDuration(), transition_ok = tr_ok, conflict_count = 0,
+  }
+end
+"""
+    let raw = run_resolve_lua(lua)?
+    let parsed = (try std.json.decode<SyncGeneratorReply>(raw)).ok() ?? SyncGeneratorReply {}
+    (raw, parsed.conflict_count)
+}
+
+/// Sync an entire typed `EditPlan` idempotently into DaVinci Resolve, with optional 4K delivery.
+pub fn EditPlan.sync_to_resolve(plan: EditPlan, opts: SyncOptions) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    let target = begin_sync_target(opts, plan.fps)?
+    let guard = target.guard()
+    let log: Vec<str> = []
+    let total_conflicts: u64 = 0
+
+    for mc in plan.media {
+        log.push(sync_media_clip(guard, mc)?)
+    }
+    for g in plan.generators {
+        let (reply, n_conf) = sync_generator_clip(guard, g, opts.force)?
+        log.push(reply)
+        total_conflicts += n_conf
+    }
+
+    if total_conflicts > 0 && !opts.force {
+        fail bloodshot.err(.InvalidInput, "sync reported $total_conflicts conflict(s) against manual Resolve edits (re-run with force: true to override); details: ${join_lines(log)}")
+    }
+
+    if !opts.deliver_dir.is_empty() && !opts.deliver_name.is_empty() {
+        let frames = std.num.max<i64>(1, plan.total_frames)
+        let cleanup = if opts.create_fresh && opts.delete_after {
+            let pname = lua_quote(opts.project)
+            """
+assert(status and status.JobStatus == "Complete", "Render incomplete. Project kept.")
+$guard
+assert(proj:GetName() == $pname, "Project renamed. Project kept.")
+assert(pm:CloseProject(proj), "Could not close project.")
+assert(pm:DeleteProject($pname), "Could not delete project.")
+"""
+        } else {
+            ""
+        }
+        let deliver_lua = """
+$guard
+local mp = proj:GetMediaPool()
+local start0 = tl:GetStartFrame()
+proj:SetCurrentRenderFormatAndCodec("mp4", "H264")
+proj:SetRenderSettings({
+  TargetDir = ${lua_quote(opts.deliver_dir)},
+  CustomName = ${lua_quote(opts.deliver_name)},
+  FormatWidth = ${opts.width}, FormatHeight = ${opts.height}, FrameRate = "${plan.fps}", VideoQuality = 0,
+  MarkIn = start0, MarkOut = start0 + ${frames - 1},
+})
+local t0 = os.time()
+local job = proj:AddRenderJob()
+assert(job and proj:StartRendering({ job }), "Could not start render")
+while proj:IsRenderingInProgress() do
+  if bmd and bmd.wait then bmd.wait(0.5) else os.execute("sleep 0.5") end
+end
+local status = proj:GetRenderJobStatus(job)
+local render_s = (status and status.TimeTakenToRenderInMs and (math.floor(status.TimeTakenToRenderInMs / 10 + 0.5) / 100)) or os.difftime(os.time(), t0)
+local pool = {}
+for _, c in ipairs(mp:GetRootFolder():GetClipList() or {}) do pool[#pool + 1] = c:GetName() end
+$cleanup
+result = { render_seconds = render_s, render_status = status, media_pool_clips = pool }
+"""
+        log.push(run_resolve_lua(deliver_lua)?)
+    }
+    log
+}
+
+/// Inspect any synced generator clip (by stable `BF_SYNC` ID or Resolve `uniqueId`), including
+/// published inputs, `BF_SYNC` metadata, `Comments`, and Speed Editor clip + timeline markers.
+pub fn inspect_clip(target_id: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
+    let lua = """
+local tl = project:GetCurrentTimeline()
+assert(tl, "No active timeline")
+$LUA_FIND_HELPER
+local clip, comp, node, sync_meta = find_by_sync_id(tl, ${lua_quote(target_id)})
+assert(clip and node, "Synced Bloodshot clip '" .. ${lua_quote(target_id)} .. "' not found")
+local inputs = {}
+for k, inp in pairs(node:GetInputList() or {}) do
+  local attrs = inp:GetAttrs()
+  local iname = attrs and attrs.INPS_ID or tostring(k)
+  if iname:sub(1, 5) == "Input" then
+    inputs[iname] = node:GetInput(iname)
+  end
+end
+local c_start = clip:GetStart()
+local c_end = clip:GetEnd()
+local tl_start = tl:GetStartFrame()
+local clip_markers = clip:GetMarkers() or {}
+local overlapping_tl_markers = {}
+for f_off, mk in pairs(tl:GetMarkers() or {}) do
+  local abs_f = tl_start + f_off
+  if abs_f >= c_start and abs_f <= c_end then
+    overlapping_tl_markers[tostring(f_off)] = mk
+  end
+end
+result = {
+  uniqueId = clip:GetUniqueId(),
+  name = clip:GetName(),
+  tool = node.Name,
+  syncId = sync_meta and sync_meta.id or nil,
+  comments = node:GetInput("Comments") or "",
+  start = c_start,
+  end_frame = c_end,
+  duration = clip:GetDuration(),
+  inputs = inputs,
+  clipMarkers = clip_markers,
+  timelineMarkers = overlapping_tl_markers,
+}
+"""
+    run_resolve_lua(lua)?
+}
+
+/// Patch one or more `Input*` controls on any synced clip AND update `BF_SYNC.last` cleanly so the
+/// next declarative `sync_to_resolve` never treats the patch as a manual conflict.
+pub fn patch_clip(target_id: str, patch_json: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
+    let lua = """
+local tl = project:GetCurrentTimeline()
+assert(tl, "No active timeline")
+$LUA_FIND_HELPER
+local patch = from_json(${lua_quote(patch_json)}) or {}
+local clip, comp, node, meta = find_by_sync_id(tl, ${lua_quote(target_id)})
+assert(clip and node, "Synced Bloodshot clip '" .. ${lua_quote(target_id)} .. "' not found")
+comp:Lock()
+local ok, err = pcall(function()
+  if type(meta) ~= "table" then meta = { id = ${lua_quote(target_id)}, last = {}, splines = {} } end
+  if type(meta.last) ~= "table" then meta.last = {} end
+  if type(meta.splines) ~= "table" then meta.splines = {} end
+  for k, v in pairs(patch) do
+    if meta.splines[k] ~= nil then
+      pcall(function() node[k] = nil end)
+      meta.splines[k] = nil
+    end
+    node:SetInput(k, v)
+    meta.last[k] = v
+  end
+  node:SetData("BF_SYNC", meta)
+end)
+comp:Unlock()
+if not ok then error(err) end
+local readback = {}
+for k, _ in pairs(patch) do readback[k] = node:GetInput(k) end
+result = { uniqueId = clip:GetUniqueId(), syncId = meta.id, tool = node.Name, patched = readback }
+"""
+    run_resolve_lua(lua)?
+}

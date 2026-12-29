@@ -10,3 +10,5 @@ bloodshot/
 *.ofx
 *.ofx.bundle/
 .DS_Store
+posts/
+type/

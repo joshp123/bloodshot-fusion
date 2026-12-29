@@ -1,4 +1,4 @@
-/// Layer 1 + Layer 2 Editorial Passage / Quote Card primitive (`BF Passage`).
+/// Layer 2 Editorial Passage / Quote Card primitive (`BF Passage`).
 /// Sets any article, paper, or transcript excerpt inside the shared rounded card with:
 /// - Live CoreText word-wrap reflow as `box_width` or `text_size` changes
 /// - Animated highlighter wipe locked to exact wrapped words (`highlight_phrase` + `highlight_progress`)
@@ -20,36 +20,33 @@ pub struct PassageCard {
     pub scroll: f32 = 0.0
     pub scroll_vel: f32 = 0.0
     pub theme: i32 = 1i32
+    pub paper_color: str = ""
+    pub ink_color: str = ""
+    pub accent_color: str = ""
+    pub highlight_color: str = ""
 }
 
 pub fn parse_passage_controls(mut p: bloodshot.FilmParams) -> PassageCard fails { bloodshot.Error } {
-    let quote_text = p.text(bloodshot.TextParam { name: "quote_text", initial: "", max_bytes: 2048 })?
-    let source_title = p.text(bloodshot.TextParam { name: "source_title", initial: "", max_bytes: 256 })?
-    let author = p.text(bloodshot.TextParam { name: "author", initial: "", max_bytes: 256 })?
-    let highlight_phrase = p.text(bloodshot.TextParam { name: "highlight_phrase", initial: "", max_bytes: 256 })?
-    let highlight_progress = p.float(bloodshot.FloatParam { name: "highlight_progress", domain: .Edit, initial: 1.0, min: 0.0, max: 1.0 })?
-    let box_width = p.float(bloodshot.FloatParam { name: "box_width", domain: .Look, initial: 1360.0, min: 420.0, max: 1840.0 })?
-    let text_size = p.float(bloodshot.FloatParam { name: "text_size", domain: .Look, initial: 42.0, min: 22.0, max: 76.0 })?
-    let max_height = p.float(bloodshot.FloatParam { name: "max_height", domain: .Look, initial: 846.0, min: 220.0, max: 1020.0 })?
-    let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: 0.0, min: -960.0, max: 960.0 })?
-    let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: -90.0, min: -540.0, max: 540.0 })?
-    let corners = p.float(bloodshot.FloatParam { name: "corners", domain: .Look, initial: 18.0, min: 0.0, max: 48.0 })?
-    let scroll = p.float(bloodshot.FloatParam { name: "scroll", domain: .Edit, initial: 0.0, min: 0.0, max: 1.0 })?
-    let scroll_vel = p.float(bloodshot.FloatParam { name: "scroll_vel", domain: .Edit, initial: 0.0, min: -10.0, max: 10.0 })?
-    let theme = p.float(bloodshot.FloatParam { name: "theme", domain: .Look, initial: 1.0, min: 0.0, max: 4.0 })?
-
+    let pdef = stock_plugin_by_kind("passage")?
     PassageCard {
-        quote_text, source_title, author, highlight_phrase
-        highlight_progress: highlight_progress.to_f32()
-        box_width: box_width.to_f32()
-        text_size: text_size.to_f32()
-        max_height: max_height.to_f32()
-        pos_x: pos_x.to_f32()
-        pos_y: pos_y.to_f32()
-        corners: corners.to_f32()
-        scroll: scroll.to_f32()
-        scroll_vel: scroll_vel.to_f32()
-        theme: theme.to_i32()
+        quote_text: param_str(pdef, mut p, "quote_text")?
+        source_title: param_str(pdef, mut p, "source_title")?
+        author: param_str(pdef, mut p, "author")?
+        highlight_phrase: param_str(pdef, mut p, "highlight_phrase")?
+        highlight_progress: param_f32(pdef, mut p, "highlight_progress")?
+        box_width: param_f32(pdef, mut p, "box_width")?
+        text_size: param_f32(pdef, mut p, "text_size")?
+        max_height: param_f32(pdef, mut p, "max_height")?
+        pos_x: param_f32(pdef, mut p, "pos_x")?
+        pos_y: param_f32(pdef, mut p, "pos_y")?
+        corners: param_f32(pdef, mut p, "corners")?
+        scroll: param_f32(pdef, mut p, "scroll")?
+        scroll_vel: param_vel_f32(mut p, "scroll")?
+        theme: param_choice_i32(pdef, mut p, "theme")?
+        paper_color: param_str(pdef, mut p, "paper_color")?
+        ink_color: param_str(pdef, mut p, "ink_color")?
+        accent_color: param_str(pdef, mut p, "accent_color")?
+        highlight_color: param_str(pdef, mut p, "highlight_color")?
     }
 }
 
@@ -100,29 +97,13 @@ pub fn PassageCard.layout(pc: PassageCard) -> ReadyPassage needs { bloodshot.Tex
     ReadyPassage { card: pc.clone(), lines, highlights }
 }
 
-priv fn draw_signed_rect(
-    mut stage: bloodshot.Stage,
-    mut v: ui.View<bloodshot.PreviewMsg>,
-    key: str,
-    r: ui.Rect,
-    radius: f32,
-    fill: ui.Color,
-) {
-    if r.w <= 0.0 || r.h <= 0.0 { return }
-    let place = stage.place_at(mut v, "$key-at", r)
-    let st = v.style(ui.Style { bg: .Some(fill), radius, corners: .Squircle })
-    let body = v.open_stack(key, ui.Box { style: st, w: ui.Sizing.Fixed { pt: r.w }, h: ui.Sizing.Fixed { pt: r.h } })
-    v.end(move body)
-    v.end(move place)
-}
-
 pub fn ReadyPassage.draw(
     rp: ReadyPassage,
     mut stage: bloodshot.Stage,
     mut v: ui.View<bloodshot.PreviewMsg>,
 ) {
     let pc = rp.card
-    let pal = palette_by_index(pc.theme)
+    let pal = resolve_palette(pc.theme, pc.paper_color, pc.ink_color, pc.accent_color, pc.highlight_color)
     let pad_x: f32 = 64.0
     let pad_y: f32 = 52.0
     let line_h = pc.text_size * 1.42
@@ -144,11 +125,13 @@ pub fn ReadyPassage.draw(
 
     let px_scale = stage.output.scale.factor().to_f32()
     let blur_px = std.num.clamp<f32>(-pc.scroll_vel * scroll_range * px_scale * 0.28, -26.0, 26.0)
-    let look = Look { card_paper: pal.paper, corners: pc.corners }
+    let chrome = CardChrome { card_paper: pal.paper, corners: pc.corners, allow_bleed: true }
 
-    look.paint_card(mut stage, mut v, card, 1.0, more_below, blur_px) { mut stage, mut v =>
+    chrome.paint_card(mut stage, mut v, card, 1.0, more_below, blur_px) { mut stage, mut v =>
         let base_y = card.y + pad_y - scroll_px
-        draw_signed_rect(mut stage, mut v, "ps-bar", ui.Rect.new(card.x + 34.0, base_y, 6.0, content_h - 2.0 * pad_y), 3.0, pal.accent)
+        tweet.draw_signed_panel(mut stage, mut v, "ps-bar", ui.Rect.new(card.x + 34.0, base_y, 6.0, content_h - 2.0 * pad_y), bloodshot.PanelSpec {
+            radius: 3.0, fill: pal.accent
+        })
         let mut_y = base_y
         if has_meta {
             let meta_line = if !pc.source_title.is_empty() && !pc.author.is_empty() {
@@ -168,7 +151,6 @@ pub fn ReadyPassage.draw(
             mut_y += meta_h
         }
 
-        // First pass: smooth sub-pixel animated highlighter wipe behind exact wrapped words.
         if hl_p > 0.005 {
             for k in 0..rp.highlights.len() {
                 let h = rp.highlights[k]
@@ -177,15 +159,16 @@ pub fn ReadyPassage.draw(
                 if seg_p <= 0.005 { continue }
                 let ly = mut_y + h.y_idx.to_f32() * line_h
                 if ly + line_h < card.y - 40.0 || ly > card.y + card.h + 40.0 { continue }
-                draw_signed_rect(mut stage, mut v, "hl-$k", ui.Rect.new(card.x + pad_x + h.x_rel, ly - 2.0, h.w_full * seg_p, pc.text_size * 1.18), 6.0, ui.Color { a: 0.72, ..pal.highlight })
+                tweet.draw_signed_panel(mut stage, mut v, "hl-$k", ui.Rect.new(card.x + pad_x + h.x_rel, ly - 2.0, h.w_full * seg_p, pc.text_size * 1.18), bloodshot.PanelSpec {
+                    radius: 6.0, fill: ui.Color { a: 0.72, ..pal.highlight }
+                })
             }
         }
 
-        // Second pass: crisp CoreText lines over highlights.
         for i in 0..lines.len() {
             let ln = lines[i]
             let ly = mut_y + i.to_f32() * line_h
-            if ly + line_h < card.y - 40.0 || ly > card.y + card.h + 40.0 { continue }
+            if ly + line_h < card.y || ly > card.y + card.h - 24.0 { continue }
             if !ln.is_empty() {
                 bloodshot.draw_text(mut v, mut stage, "ln-$i", ln, bloodshot.TextSpec {
                     x: card.x + pad_x

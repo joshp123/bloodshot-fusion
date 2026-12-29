@@ -1,4 +1,4 @@
-/// Layer 1 + Layer 2 Picture / Screenshot Card primitive (`BF Picture`).
+/// Layer 2 Picture / Screenshot Card primitive (`BF Picture`).
 /// Displays any photo or UI screenshot inside the shared rounded card chrome with:
 /// - Linear-light Lanczos5 mipmaps (never aliases at any width/zoom)
 /// - Keyframeable Pan & Zoom (`zoom`, `pan_x`, `pan_y`)
@@ -22,10 +22,11 @@ pub struct PictureCard {
     pub title: str = ""
     pub credit: str = ""
     pub theme: i32 = 0i32
+    pub paper_color: str = ""
+    pub ink_color: str = ""
     pub highlight_on: bool = false
     /// 0 = Rounded Box, 1 = Ring / Pill, 2 = Dim Surround Spotlight
     pub highlight_style: i32 = 0i32
-    /// Target rectangle in normalized 0..1 image coordinates (stays locked under resize/pan/zoom).
     pub target_x: f32 = 0.5
     pub target_y: f32 = 0.5
     pub target_w: f32 = 0.24
@@ -33,55 +34,37 @@ pub struct PictureCard {
     pub highlight_label: str = ""
     pub highlight_progress: f32 = 1.0
     pub accent: i32 = 2i32
+    pub accent_color: str = ""
 }
 
 pub fn parse_picture_controls(mut p: bloodshot.FilmParams) -> PictureCard fails { bloodshot.Error } {
-    let image_path = p.text(bloodshot.TextParam { name: "image_path", initial: "", max_bytes: 512 })?
-    let fit_mode = p.float(bloodshot.FloatParam { name: "fit_mode", domain: .Look, initial: 0.0, min: 0.0, max: 1.0 })?
-    let box_width = p.float(bloodshot.FloatParam { name: "box_width", domain: .Look, initial: 1360.0, min: 320.0, max: 1920.0 })?
-    let max_height = p.float(bloodshot.FloatParam { name: "max_height", domain: .Look, initial: 846.0, min: 180.0, max: 1080.0 })?
-    let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: 0.0, min: -960.0, max: 960.0 })?
-    let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: -90.0, min: -540.0, max: 540.0 })?
-    let corners = p.float(bloodshot.FloatParam { name: "corners", domain: .Look, initial: 18.0, min: 0.0, max: 48.0 })?
-    let zoom = p.float(bloodshot.FloatParam { name: "zoom", domain: .Edit, initial: 1.0, min: 1.0, max: 5.0 })?
-    let pan_x = p.float(bloodshot.FloatParam { name: "pan_x", domain: .Edit, initial: 0.5, min: 0.0, max: 1.0 })?
-    let pan_y = p.float(bloodshot.FloatParam { name: "pan_y", domain: .Edit, initial: 0.5, min: 0.0, max: 1.0 })?
-    let title = p.text(bloodshot.TextParam { name: "title", initial: "", max_bytes: 256 })?
-    let credit = p.text(bloodshot.TextParam { name: "credit", initial: "", max_bytes: 256 })?
-    let theme = p.float(bloodshot.FloatParam { name: "theme", domain: .Look, initial: 0.0, min: 0.0, max: 4.0 })?
-    let highlight_on = p.boolean(bloodshot.BoolParam { name: "highlight_on", initial: false })?
-    let highlight_style = p.float(bloodshot.FloatParam { name: "highlight_style", domain: .Look, initial: 0.0, min: 0.0, max: 2.0 })?
-    let target_x = p.float(bloodshot.FloatParam { name: "target_x", domain: .Edit, initial: 0.5, min: 0.0, max: 1.0 })?
-    let target_y = p.float(bloodshot.FloatParam { name: "target_y", domain: .Edit, initial: 0.5, min: 0.0, max: 1.0 })?
-    let target_w = p.float(bloodshot.FloatParam { name: "target_w", domain: .Edit, initial: 0.24, min: 0.02, max: 1.0 })?
-    let target_h = p.float(bloodshot.FloatParam { name: "target_h", domain: .Edit, initial: 0.16, min: 0.02, max: 1.0 })?
-    let highlight_label = p.text(bloodshot.TextParam { name: "highlight_label", initial: "", max_bytes: 128 })?
-    let highlight_progress = p.float(bloodshot.FloatParam { name: "highlight_progress", domain: .Edit, initial: 1.0, min: 0.0, max: 1.0 })?
-    let accent = p.float(bloodshot.FloatParam { name: "accent", domain: .Look, initial: 2.0, min: 0.0, max: 2.0 })?
-
+    let pdef = stock_plugin_by_kind("picture")?
     PictureCard {
-        image_path
-        fit_mode: fit_mode.to_i32()
-        box_width: box_width.to_f32()
-        max_height: max_height.to_f32()
-        pos_x: pos_x.to_f32()
-        pos_y: pos_y.to_f32()
-        corners: corners.to_f32()
-        zoom: zoom.to_f32()
-        pan_x: pan_x.to_f32()
-        pan_y: pan_y.to_f32()
-        title
-        credit
-        theme: theme.to_i32()
-        highlight_on
-        highlight_style: highlight_style.to_i32()
-        target_x: target_x.to_f32()
-        target_y: target_y.to_f32()
-        target_w: target_w.to_f32()
-        target_h: target_h.to_f32()
-        highlight_label
-        highlight_progress: highlight_progress.to_f32()
-        accent: accent.to_i32()
+        image_path: param_str(pdef, mut p, "image_path")?
+        fit_mode: param_choice_i32(pdef, mut p, "fit_mode")?
+        box_width: param_f32(pdef, mut p, "box_width")?
+        max_height: param_f32(pdef, mut p, "max_height")?
+        pos_x: param_f32(pdef, mut p, "pos_x")?
+        pos_y: param_f32(pdef, mut p, "pos_y")?
+        corners: param_f32(pdef, mut p, "corners")?
+        zoom: param_f32(pdef, mut p, "zoom")?
+        pan_x: param_f32(pdef, mut p, "pan_x")?
+        pan_y: param_f32(pdef, mut p, "pan_y")?
+        title: param_str(pdef, mut p, "title")?
+        credit: param_str(pdef, mut p, "credit")?
+        theme: param_choice_i32(pdef, mut p, "theme")?
+        paper_color: param_str(pdef, mut p, "paper_color")?
+        ink_color: param_str(pdef, mut p, "ink_color")?
+        highlight_on: param_bool(pdef, mut p, "highlight_on")?
+        highlight_style: param_choice_i32(pdef, mut p, "highlight_style")?
+        target_x: param_f32(pdef, mut p, "target_x")?
+        target_y: param_f32(pdef, mut p, "target_y")?
+        target_w: param_f32(pdef, mut p, "target_w")?
+        target_h: param_f32(pdef, mut p, "target_h")?
+        highlight_label: param_str(pdef, mut p, "highlight_label")?
+        highlight_progress: param_f32(pdef, mut p, "highlight_progress")?
+        accent: param_choice_i32(pdef, mut p, "accent")?
+        accent_color: param_str(pdef, mut p, "accent_color")?
     }
 }
 
@@ -107,8 +90,8 @@ pub fn ReadyPicture.draw(
 ) {
     let pc = rp.card
     let mips = rp.mips
-    let pal = palette_by_index(pc.theme)
-    let (acc_col, acc_ink) = accent_by_index(pc.accent)
+    let pal = resolve_palette(pc.theme, pc.paper_color, pc.ink_color, pc.accent_color, "")
+    let (acc_col, acc_ink) = resolve_accent(pc.accent, pc.accent_color)
     let full_bleed = pc.fit_mode == 1i32
     let has_header = !full_bleed && (!pc.title.is_empty() || !pc.credit.is_empty())
     let nat_w = std.num.max<f32>(1.0, mips.native_w)
@@ -141,7 +124,6 @@ pub fn ReadyPicture.draw(
     let z = std.num.max<f32>(1.0, pc.zoom)
     let draw_w = img_fit_w * z
     let draw_h = img_fit_h * z
-    // Pan target (pan_x, pan_y) in 0..1 image coords maps to viewport centre, clamped to edges.
     let raw_x = view_rect.x + view_rect.w * 0.5 - pc.pan_x * draw_w
     let raw_y = view_rect.y + view_rect.h * 0.5 - pc.pan_y * draw_h
     let img_x = if draw_w > view_rect.w {
@@ -156,17 +138,21 @@ pub fn ReadyPicture.draw(
     }
     let img_rect = ui.Rect.new(img_x, img_y, draw_w, draw_h)
 
-    let look = Look { card_paper: pal.paper, corners: if full_bleed { 0.0 } else { pc.corners }, shadow_radius: if full_bleed { 0.0 } else { 18.0 } }
+    let chrome = CardChrome {
+        card_paper: pal.paper
+        corners: if full_bleed { 0.0 } else { pc.corners }
+        shadow_radius: if full_bleed { 0.0 } else { 18.0 }
+        allow_bleed: false
+    }
 
-    // Layer 1: Drop shadow behind card.
-    if look.shadow_radius > 0.0 {
+    if chrome.shadow_radius > 0.0 {
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
         let _ = bloodshot.draw_panel(mut v, "pic-shadow", card, bloodshot.PanelSpec {
-            radius: look.corners
-            fill: look.card_paper
+            radius: chrome.corners
+            fill: chrome.card_paper
         })
         stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
-            radius_px: look.shadow_radius
+            radius_px: chrome.shadow_radius
             spread_px: 0.0
             dx_px: 0.0
             dy_px: 8.0
@@ -175,15 +161,14 @@ pub fn ReadyPicture.draw(
         stage.layer_end(v)
     }
 
-    // Layer 2: Opaque rounded card paper.
     stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
     let _ = bloodshot.draw_panel(mut v, "pic-paper", card, bloodshot.PanelSpec {
-        radius: look.corners
-        fill: look.card_paper
+        radius: chrome.corners
+        fill: chrome.card_paper
     })
     stage.layer_end(v)
 
-    // Layer 3: Zoomed/panned Lanczos5 mipmapped image (separate flat layer so UI overlays draw ON TOP).
+    // Zoomed/panned Lanczos5 mipmapped image (needs bleed when zoomed > 1.0 so edges clip cleanly).
     stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
     stage.bleed_begin(v)
     let px_scale = stage.output.scale.factor().to_f32()
@@ -192,13 +177,12 @@ pub fn ReadyPicture.draw(
         stage.image(slot, img_rect, 1.0)
     }
     stage.bleed_end(v)
-    stage.layer_effect(look.rounded_mask(stage, card))
+    stage.layer_effect(chrome.rounded_mask(stage, card))
     stage.layer_end(v)
 
-    // Layer 4: Image-locked highlight/spotlight + optional header bar composited cleanly ON TOP of Layer 3.
+    // Image-locked highlight/spotlight + optional header bar composited cleanly ON TOP of image layer.
     stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
     stage.bleed_begin(v)
-
     let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(pc.highlight_progress, 0.0, 1.0))
     if pc.highlight_on && p > 0.01 {
         let hx = img_rect.x + (pc.target_x - pc.target_w * 0.5) * img_rect.w
@@ -208,23 +192,23 @@ pub fn ReadyPicture.draw(
         let hr = ui.Rect.new(hx, hy, hw, hh)
 
         if pc.highlight_style == 2i32 {
-            // Dim surround with four crisp scrim rectangles clamped to view_rect.
             let scrim = ui.Color.srgb(8u8, 12u8, 22u8, 0.62 * p)
             let vx0 = view_rect.x
             let vy0 = view_rect.y
             let vx1 = view_rect.x + view_rect.w
             let vy1 = view_rect.y + view_rect.h
-            let cx0 = std.num.clamp<f32>(hx, vx0, vx1)
-            let cy0 = std.num.clamp<f32>(hy, vy0, vy1)
-            let cx1 = std.num.clamp<f32>(hx + hw, vx0, vx1)
-            let cy1 = std.num.clamp<f32>(hy + hh, vy0, vy1)
+            // Tuck scrim 2px behind the 5px highlight border so no square corners peek outside.
+            let cx0 = std.num.clamp<f32>(hx + 2.0, vx0, vx1)
+            let cy0 = std.num.clamp<f32>(hy + 2.0, vy0, vy1)
+            let cx1 = std.num.clamp<f32>(hx + hw - 2.0, vx0, vx1)
+            let cy1 = std.num.clamp<f32>(hy + hh - 2.0, vy0, vy1)
             let _ = bloodshot.draw_panel(mut v, "hl-top", ui.Rect.new(vx0, vy0, view_rect.w, std.num.max<f32>(0.0, cy0 - vy0)), bloodshot.PanelSpec { fill: scrim })
             let _ = bloodshot.draw_panel(mut v, "hl-bot", ui.Rect.new(vx0, cy1, view_rect.w, std.num.max<f32>(0.0, vy1 - cy1)), bloodshot.PanelSpec { fill: scrim })
             let _ = bloodshot.draw_panel(mut v, "hl-left", ui.Rect.new(vx0, cy0, std.num.max<f32>(0.0, cx0 - vx0), std.num.max<f32>(0.0, cy1 - cy0)), bloodshot.PanelSpec { fill: scrim })
             let _ = bloodshot.draw_panel(mut v, "hl-right", ui.Rect.new(cx1, cy0, std.num.max<f32>(0.0, vx1 - cx1), std.num.max<f32>(0.0, cy1 - cy0)), bloodshot.PanelSpec { fill: scrim })
         }
 
-        let radius = if pc.highlight_style == 1i32 { std.num.min<f32>(hw, hh) * 0.5 } else { 14.0 }
+        let radius = if pc.highlight_style == 1i32 { std.num.min<f32>(hw, hh) * 0.5 } else if pc.highlight_style == 2i32 { 4.0 } else { 14.0 }
         let border_col = ui.Color { a: p, ..acc_col }
         let fill_col = ui.Color { a: 0.02 * p, ..acc_col }
         let _ = bloodshot.draw_panel(mut v, "hl-box", hr, bloodshot.PanelSpec {
@@ -238,7 +222,12 @@ pub fn ReadyPicture.draw(
             let lw = rp.highlight_label_w + 32.0
             let lh: f32 = 42.0
             let lx = std.num.clamp<f32>(hx + hw * 0.5 - lw * 0.5, view_rect.x + 12.0, view_rect.x + view_rect.w - lw - 12.0)
-            let ly = if hy - lh - 12.0 >= view_rect.y + 8.0 { hy - lh - 12.0 } else { hy + hh + 12.0 }
+            // Anchor deterministically from target_y so zooming never flips the label from below to above mid-shot.
+            let ly = if pc.target_y < 0.25 {
+                std.num.min<f32>(hy + hh + 12.0, view_rect.y + view_rect.h - lh - 10.0)
+            } else {
+                std.num.max<f32>(hy - lh - 12.0, view_rect.y + 10.0)
+            }
             let _ = bloodshot.draw_pill(mut v, "hl-pill", ui.Rect.new(lx, ly, lw, lh), bloodshot.PillSpec {
                 fill: ui.Color { a: p, ..acc_col }
             })
@@ -252,7 +241,6 @@ pub fn ReadyPicture.draw(
         }
     }
 
-    // Optional crisp header bar above the image (drawn last in Layer 4 so zoomed image never bleeds over header).
     if has_header {
         let hdr_rect = ui.Rect.new(card.x, card.y, card.w, header_h)
         let _ = bloodshot.draw_panel(mut v, "pic-hdr", hdr_rect, bloodshot.PanelSpec { fill: pal.paper })
@@ -279,6 +267,6 @@ pub fn ReadyPicture.draw(
     }
 
     stage.bleed_end(v)
-    stage.layer_effect(look.rounded_mask(stage, card))
+    stage.layer_effect(chrome.rounded_mask(stage, card))
     stage.layer_end(v)
 }

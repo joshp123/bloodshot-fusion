@@ -1,0 +1,13 @@
+/// Typed Blood Show/Timeline authoring API, idempotent native Lua DaVinci Resolve sync,
+/// Fusion template generator, and `bf` CLI. Zero Python anywhere.
+Package {
+    name: "resolve"
+    deps: [
+        Dep { name: "design", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "tweet", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "x_fetch", caps: [.Fs, .Process, .Env] }
+        Dep { name: "bloodshot", allow_ffi: true, caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler] }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+    caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
+}

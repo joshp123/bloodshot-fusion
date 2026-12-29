@@ -22,8 +22,11 @@ Workspace {
         "bloodshot/pkg/motion",
         "bloodshot/src",
         "packages/tweet",
+        "packages/x_fetch",
         "packages/design",
-        "packages/resolve_cli",
+        "packages/ofx_host",
+        "packages/resolve",
+        "packages/bf_cli",
         "examples/gallery",
     ]
 }

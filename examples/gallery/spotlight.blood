@@ -1,19 +1,59 @@
 namespace gallery
 
-priv fn spotlight(f: f32, forecast: tweet.MipSet) -> Shot needs { bloodshot.TextHost } {
-    let push = slide(f, 49.0, 144.0) - slide(f, 211.0, 283.0)
-    let image = design.PictureCard {
-        box_width: 968.0, max_height: 552.0, pos_y: -53.0, corners: 20.0, theme: 2
-        zoom: 1.0 + 0.41 * push, pan_x: 0.6008, pan_y: 0.594
-        highlight_on: true, highlight_style: 2, accent: 0
-        target_x: 0.6008, target_y: 0.594, target_w: 0.094, target_h: 0.54
-        highlight_progress: phase(f, 12.0, 45.0) - phase(f, 260.0, 297.0)
+priv struct SpotlightRig {
+    picture: design.ReadyPicture
+    zoom: bloodshot.Prop
+    highlight: bloodshot.Prop
+}
+
+priv fn build_spotlight_rig(mut seq: bloodshot.Seq, start_ns: u64, earth: tweet.MipSet) -> SpotlightRig
+    needs { bloodshot.TextHost }
+{
+    let zoom = seq.prop("spot.zoom", 0.0)
+    let highlight = seq.prop("spot.hl", 0.0)
+    highlight.ease_at(mut seq, 1.0, bloodshot.EaseSpan {
+        at_ns: start_ns + bloodshot.ms(240u64)
+        duration_ns: bloodshot.ms(600u64)
+        ease: glide_ease()
+    })
+    zoom.ease_at(mut seq, 1.0, bloodshot.EaseSpan {
+        at_ns: start_ns + bloodshot.ms(750u64)
+        duration_ns: bloodshot.ms(1450u64)
+        ease: glide_ease()
+    })
+    zoom.ease_at(mut seq, 0.0, bloodshot.EaseSpan {
+        at_ns: start_ns + bloodshot.ms(2650u64)
+        duration_ns: bloodshot.ms(1050u64)
+        ease: glide_ease()
+    })
+    let card = design.PictureCard {
+        box_width: 968.0, max_height: 552.0, pos_y: -53.0, corners: 20.0, theme: 2i32
+        pan_x: 0.567, pan_y: 0.516
+        highlight_on: true, highlight_style: 2i32, accent: 0i32
+        target_x: 0.567, target_y: 0.516, target_w: 0.22, target_h: 0.28
+        highlight_label: "Earthrise"
     }
-    Shot {
-        layers: [.Picture { ready: image.layout(forecast) }]
-        meter: Meter {
-            name: "BF Picture  /  Spotlight", control: "Zoom"
-            value: scale_label(image.zoom), part: push
-        }
+    SpotlightRig {
+        picture: card.layout(earth)
+        zoom
+        highlight
     }
+}
+
+priv fn paint_spotlight(
+    rig: SpotlightRig,
+    sample: bloodshot.Sample,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    background(mut stage)
+    let push = std.num.clamp<f32>(rig.zoom.at(stage, sample), 0.0, 1.0)
+    let hl = std.num.clamp<f32>(rig.highlight.at(stage, sample), 0.0, 1.0)
+    let z = 1.0 + 0.55 * push
+    let live = design.ReadyPicture {
+        card: design.PictureCard { zoom: z, highlight_progress: hl, ..rig.picture.card.clone() }
+        ..rig.picture.clone()
+    }
+    live.draw(mut stage, mut v)
+    draw_meter(mut stage, mut v, Meter { key: "spot", name: "BF Picture  /  Spotlight", control: "Zoom", value: scale_label(z), part: push })
 }

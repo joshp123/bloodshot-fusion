@@ -1,0 +1,325 @@
+/// Reusable Fusion Generator, Effect, and Transition `.setting` templates generated directly from
+/// `design.OfxPluginDef` (stock `design.stock_plugins()` or any custom `--schema` JSON from a private show).
+namespace resolve
+
+priv fn format_lua_num(v: f64) -> str {
+    let whole = v.to_i64()
+    if (v - whole.to_f64()).abs() < 0.0001 {
+        "$whole"
+    } else {
+        "$v"
+    }
+}
+
+priv fn published_inputs_for(pdef: design.OfxPluginDef, node_name: str, is_generator: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for pm in pdef.params {
+        if is_generator && pm.hide_in_generator { continue }
+        let def_clause = if pm.kind == "string" {
+            ""
+        } else {
+            ", Default = ${format_lua_num(pm.num_default)}"
+        }
+        out.push("        ${pm.fusion_input} = InstanceInput { SourceOp = \"$node_name\", Source = \"${pm.name}\", Name = \"${pm.label}\", Page = \"${pm.page}\"$def_clause },")
+    }
+    out
+}
+
+/// Generate a native 0-input, 1-output Fusion Generator (`GroupOperator`) directly from `OfxPluginDef`.
+pub fn generator_setting_from_schema(pdef: design.OfxPluginDef, ofx_reg_override: str) -> str {
+    let ofx_reg = if !ofx_reg_override.is_empty() { ofx_reg_override } else { "ofx.${pdef.id}" }
+    let node_name = if pdef.kind == "tweet" { "TweetNode" } else { "Node" }
+    let lines: Vec<str> = [
+        "{",
+        "  Tools = ordered() {",
+        "    ${pdef.group_name} = GroupOperator {",
+        "      Inputs = ordered() {",
+    ]
+    for l in published_inputs_for(pdef, node_name, true) { lines.push(l.clone()) }
+    for l in [
+        "      },",
+        "      Outputs = {",
+        "        MainOutput1 = InstanceOutput { SourceOp = \"$node_name\", Source = \"Output\" },",
+        "      },",
+        "      ViewInfo = GroupInfo { Pos = { 0, 0 } },",
+        "      Tools = ordered() {",
+        "        ClearCanvas = Background {",
+        "          Inputs = {",
+        "            UseFrameFormatSettings = Input { Value = 1 },",
+        "            TopLeftRed = Input { Value = 0 },",
+        "            TopLeftGreen = Input { Value = 0 },",
+        "            TopLeftBlue = Input { Value = 0 },",
+        "            TopLeftAlpha = Input { Value = 0 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { -165, 0 } },",
+        "        },",
+        "        $node_name = $ofx_reg {",
+        "          CtrlWZoom = false,",
+        "          Inputs = {",
+        "            Source = Input { SourceOp = \"ClearCanvas\", Source = \"Output\" },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { 55, 0 } },",
+        "        },",
+        "      },",
+        "    },",
+        "  },",
+        "  ActiveTool = \"${pdef.group_name}\"",
+        "}",
+    ] { lines.push(l.clone()) }
+    join_lines(lines)
+}
+
+/// 1-input, 1-output Fusion Effect (`Edit/Effects/Bloodshot/<template>.setting`) derived from schema.
+pub fn effect_setting_from_schema(pdef: design.OfxPluginDef, ofx_reg_override: str) -> str {
+    let ofx_reg = if !ofx_reg_override.is_empty() { ofx_reg_override } else { "ofx.${pdef.id}" }
+    let node_name = if pdef.kind == "tweet" { "TweetNode" } else { "Node" }
+    let lines: Vec<str> = [
+        "{",
+        "  Tools = ordered() {",
+        "    ${pdef.group_name} = GroupOperator {",
+        "      Inputs = ordered() {",
+        "        MainInput1 = InstanceInput { SourceOp = \"$node_name\", Source = \"Source\", Name = \"Input\" },",
+    ]
+    for l in published_inputs_for(pdef, node_name, false) { lines.push(l.clone()) }
+    for l in [
+        "      },",
+        "      Outputs = {",
+        "        MainOutput1 = InstanceOutput { SourceOp = \"$node_name\", Source = \"Output\" },",
+        "      },",
+        "      ViewInfo = GroupInfo { Pos = { 0, 0 } },",
+        "      Tools = ordered() {",
+        "        $node_name = $ofx_reg {",
+        "          CtrlWZoom = false,",
+        "          ViewInfo = OperatorInfo { Pos = { 0, 0 } },",
+        "        },",
+        "      },",
+        "    },",
+        "  },",
+        "  ActiveTool = \"${pdef.group_name}\"",
+        "}",
+    ] { lines.push(l.clone()) }
+    join_lines(lines)
+}
+
+/// Two-input Fusion Transition (`Edit/Transitions/Bloodshot/BF Scroll Reveal.setting`) joining two
+/// adjacent card clips as one stationary rounded card, parameterized by `Look` defaults.
+pub fn scroll_reveal_transition_setting(look: design.Look) -> str {
+    let ch = format_lua_num(look.card.max_height.to_f64())
+    let cy = format_lua_num(look.card.pos_y.to_f64())
+    let pr = format_lua_num(look.palette.paper.r.to_f64())
+    let pg = format_lua_num(look.palette.paper.g.to_f64())
+    let pb = format_lua_num(look.palette.paper.b.to_f64())
+    let lines: Vec<str> = [
+        "{",
+        "  Tools = ordered() {",
+        "    BFScrollReveal = GroupOperator {",
+        "      CtrlWZoom = false,",
+        "      Inputs = ordered() {",
+        "        MainInput1 = InstanceInput { SourceOp = \"OutSplit\", Source = \"Input\", Name = \"Background\" },",
+        "        MainInput2 = InstanceInput { SourceOp = \"InCrop\", Source = \"Foreground\", Name = \"Foreground\" },",
+        "        InputCardHeight = InstanceInput { SourceOp = \"MergeOut\", Source = \"CardHeight\", Name = \"Card Height (1080p px)\", Page = \"Controls\", Default = $ch },",
+        "        InputCardPosY = InstanceInput { SourceOp = \"MergeOut\", Source = \"CardPosY\", Name = \"Card Pos Y (1080p px)\", Page = \"Controls\", Default = $cy },",
+        "        InputPaperR = InstanceInput { SourceOp = \"WhitePaper\", Source = \"TopLeftRed\", Name = \"Paper Red\", Page = \"Style\", Default = $pr },",
+        "        InputPaperG = InstanceInput { SourceOp = \"WhitePaper\", Source = \"TopLeftGreen\", Name = \"Paper Green\", Page = \"Style\", Default = $pg },",
+        "        InputPaperB = InstanceInput { SourceOp = \"WhitePaper\", Source = \"TopLeftBlue\", Name = \"Paper Blue\", Page = \"Style\", Default = $pb },",
+        "      },",
+        "      Outputs = {",
+        "        MainOutput1 = InstanceOutput { SourceOp = \"MergeOut\", Source = \"Output\" },",
+        "      },",
+        "      ViewInfo = GroupInfo { Pos = { 0, 0 } },",
+        "      Tools = ordered() {",
+        "        OutSplit = PipeRouter {",
+        "          ViewInfo = PipeRouterInfo { Pos = { -380, 0 } },",
+        "        },",
+        "        ClearBg = Background {",
+        "          Inputs = {",
+        "            UseFrameFormatSettings = Input { Value = 1 },",
+        "            TopLeftRed = Input { Value = 0 },",
+        "            TopLeftGreen = Input { Value = 0 },",
+        "            TopLeftBlue = Input { Value = 0 },",
+        "            TopLeftAlpha = Input { Value = 0 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { -380, -100 } },",
+        "        },",
+        "        CardInteriorMask = BitmapMask {",
+        "          Inputs = {",
+        "            Image = Input { SourceOp = \"OutSplit\", Source = \"Output\" },",
+        "            Channel = Input { Value = FuID { \"Alpha\" } },",
+        "            Low = Input { Value = 0.35 },",
+        "            High = Input { Value = 0.90 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { -260, -100 } },",
+        "        },",
+        "        OutCrop = Merge {",
+        "          Inputs = {",
+        "            Background = Input { SourceOp = \"ClearBg\", Source = \"Output\" },",
+        "            Foreground = Input { SourceOp = \"OutSplit\", Source = \"Output\" },",
+        "            EffectMask = Input { SourceOp = \"CardInteriorMask\", Source = \"Mask\" },",
+        "            PerformDepthMerge = Input { Value = 0 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { -200, 0 } },",
+        "        },",
+        "        InCrop = Merge {",
+        "          Inputs = {",
+        "            Background = Input { SourceOp = \"ClearBg\", Source = \"Output\" },",
+        "            EffectMask = Input { SourceOp = \"CardInteriorMask\", Source = \"Mask\" },",
+        "            PerformDepthMerge = Input { Value = 0 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { -200, 90 } },",
+        "        },",
+        "        OutMove = Transform {",
+        "          Inputs = {",
+        "            Input = Input { SourceOp = \"OutCrop\", Source = \"Output\" },",
+        "            Center = Input { Expression = \"Point(0.5, 0.5 - (MergeOut.CardHeight / 1080) * MergeOut.Progress)\" },",
+        "            Edges = Input { Value = 0 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { -70, 0 } },",
+        "        },",
+        "        InMove = Transform {",
+        "          Inputs = {",
+        "            Input = Input { SourceOp = \"InCrop\", Source = \"Output\" },",
+        "            Center = Input { Expression = \"Point(0.5, 0.5 + (MergeOut.CardHeight / 1080) * (1 - MergeOut.Progress))\" },",
+        "            Edges = Input { Value = 0 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { -70, 90 } },",
+        "        },",
+        "        WhitePaper = Background {",
+        "          Inputs = {",
+        "            UseFrameFormatSettings = Input { Value = 1 },",
+        "            TopLeftRed = Input { Value = $pr },",
+        "            TopLeftGreen = Input { Value = $pg },",
+        "            TopLeftBlue = Input { Value = $pb },",
+        "            TopLeftAlpha = Input { Value = 1 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { 50, -90 } },",
+        "        },",
+        "        FeedOut = Merge {",
+        "          Inputs = {",
+        "            Background = Input { SourceOp = \"WhitePaper\", Source = \"Output\" },",
+        "            Foreground = Input { SourceOp = \"OutMove\", Source = \"Output\" },",
+        "            PerformDepthMerge = Input { Value = 0 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { 60, 0 } },",
+        "        },",
+        "        FeedBoth = Merge {",
+        "          Inputs = {",
+        "            Background = Input { SourceOp = \"FeedOut\", Source = \"Output\" },",
+        "            Foreground = Input { SourceOp = \"InMove\", Source = \"Output\" },",
+        "            PerformDepthMerge = Input { Value = 0 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { 170, 40 } },",
+        "        },",
+        "        DividerMask = RectangleMask {",
+        "          Inputs = {",
+        "            Width = Input { Value = 1 },",
+        "            Height = Input { Value = 0.0018 },",
+        "            Center = Input { Expression = \"Point(0.5, (0.5 - MergeOut.CardPosY / 1080) + (MergeOut.CardHeight / 1080) * (0.5 - MergeOut.Progress))\" },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { 170, 140 } },",
+        "        },",
+        "        DividerInk = Background {",
+        "          Inputs = {",
+        "            UseFrameFormatSettings = Input { Value = 1 },",
+        "            TopLeftRed = Input { Value = 0.62 },",
+        "            TopLeftGreen = Input { Value = 0.69 },",
+        "            TopLeftBlue = Input { Value = 0.73 },",
+        "            TopLeftAlpha = Input { Value = 1 },",
+        "            EffectMask = Input { SourceOp = \"DividerMask\", Source = \"Mask\" },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { 280, 140 } },",
+        "        },",
+        "        FeedDiv = Merge {",
+        "          Inputs = {",
+        "            Background = Input { SourceOp = \"FeedBoth\", Source = \"Output\" },",
+        "            Foreground = Input { SourceOp = \"DividerInk\", Source = \"Output\" },",
+        "            Blend = Input { Expression = \"iif(MergeOut.Progress > 0.01 and MergeOut.Progress < 0.99, 1, 0)\" },",
+        "            PerformDepthMerge = Input { Value = 0 },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { 290, 40 } },",
+        "        },",
+        "        ScrollBlur = DirectionalBlur {",
+        "          Inputs = {",
+        "            Input = Input { SourceOp = \"FeedDiv\", Source = \"Output\" },",
+        "            Type = Input { Value = 0 },",
+        "            Angle = Input { Value = 90 },",
+        "            Length = Input { Expression = \"0.011 * 4 * MergeOut.Progress * (1 - MergeOut.Progress)\" },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { 410, 40 } },",
+        "        },",
+        "        MergeOut = Merge {",
+        "          Inputs = {",
+        "            Background = Input { SourceOp = \"OutSplit\", Source = \"Output\" },",
+        "            Foreground = Input { SourceOp = \"ScrollBlur\", Source = \"Output\" },",
+        "            EffectMask = Input { SourceOp = \"CardInteriorMask\", Source = \"Mask\" },",
+        "            Blend = Input { Value = 1 },",
+        "            PerformDepthMerge = Input { Value = 0 },",
+        "            Progress = Input { SourceOp = \"AnimCurves1\", Source = \"Value\" },",
+        "          },",
+        "          UserControls = ordered() {",
+        "            Progress = {",
+        "              LINKS_Name = \"Progress\",",
+        "              LINKID_DataType = \"Number\",",
+        "              INPID_InputControl = \"SliderControl\",",
+        "              INP_Default = 0,",
+        "              INP_MinScale = 0,",
+        "              INP_MaxScale = 1,",
+        "            },",
+        "            CardHeight = {",
+        "              LINKS_Name = \"Card Height\",",
+        "              LINKID_DataType = \"Number\",",
+        "              INPID_InputControl = \"SliderControl\",",
+        "              INP_Default = $ch,",
+        "              INP_MinScale = 180,",
+        "              INP_MaxScale = 1060,",
+        "            },",
+        "            CardPosY = {",
+        "              LINKS_Name = \"Card Pos Y\",",
+        "              LINKID_DataType = \"Number\",",
+        "              INPID_InputControl = \"SliderControl\",",
+        "              INP_Default = $cy,",
+        "              INP_MinScale = -540,",
+        "              INP_MaxScale = 540,",
+        "            },",
+        "          },",
+        "          ViewInfo = OperatorInfo { Pos = { 540, 0 } },",
+        "        },",
+        "      },",
+        "    },",
+        "    AnimCurves1 = LUTLookup {",
+        "      CtrlWZoom = false,",
+        "      Inputs = {",
+        "        Source = Input { Value = FuID { \"Transition\" } },",
+        "        Curve = Input { Value = FuID { \"Easing\" } },",
+        "        EaseIn = Input { Value = FuID { \"Cubic\" } },",
+        "        EaseOut = Input { Value = FuID { \"Cubic\" } },",
+        "      },",
+        "    },",
+        "  },",
+        "  ActiveTool = \"BFScrollReveal\"",
+        "}",
+    ]
+    join_lines(lines)
+}
+
+/// Write Fusion Generator, Effect, and Transition `.setting` files for any plugin catalogue.
+pub fn write_templates(out_dir: str, plugins: Vec<design.OfxPluginDef>, look: design.Look)
+    needs { std.sys.Fs } fails { bloodshot.Error }
+{
+    let gen_dir = "$out_dir/Edit/Generators/Bloodshot"
+    let fx_dir = "$out_dir/Edit/Effects/Bloodshot"
+    let tr_dir = "$out_dir/Edit/Transitions/Bloodshot"
+    try {
+        std.sys.Fs.make_dir_all(gen_dir)?
+        std.sys.Fs.make_dir_all(fx_dir)?
+        std.sys.Fs.make_dir_all(tr_dir)?
+        for pdef in plugins {
+            std.sys.write_text("$gen_dir/${pdef.template_name}.setting", generator_setting_from_schema(pdef, ""))?
+            if pdef.kind == "tweet" {
+                std.sys.write_text("$fx_dir/${pdef.template_name}.setting", effect_setting_from_schema(pdef, ""))?
+            }
+        }
+        std.sys.write_text("$tr_dir/BF Scroll Reveal.setting", scroll_reveal_transition_setting(look))?
+    } catch {
+        _ => fail bloodshot.err(.Io, "failed to write templates under $out_dir")
+    }
+}

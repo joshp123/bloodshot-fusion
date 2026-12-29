@@ -1,0 +1,56 @@
+/// Single-schema parity and Look token tests for `design`.
+namespace design
+
+test "design: single schema parses cleanly with exact defaults for all 6 stock primitives" {
+    let p0 = parse_kv_params("")?
+    let tw = parse_tweet_controls(mut p0)?
+    assert tw.full_quote
+    assert tw.backdrop_mode == .Clear
+    assert tw.box_width == 1360.0
+    assert tw.text_size == 40.0
+
+    let p1 = parse_kv_params("")?
+    let pic = parse_picture_controls(mut p1)?
+    assert pic.zoom == 1.0 && !pic.highlight_on
+
+    let p2 = parse_kv_params("")?
+    let ch = parse_chart_controls(mut p2)?
+    assert ch.orientation == 0i32 && ch.ring_range.is_empty()
+
+    let p3 = parse_kv_params("")?
+    let ps = parse_passage_controls(mut p3)?
+    assert ps.text_size == 42.0
+
+    let p4 = parse_kv_params("")?
+    let sp = parse_speaker_controls(mut p4)?
+    assert sp.badge_scale == 1.0
+
+    let p5 = parse_kv_params("")?
+    let nt = parse_note_controls(mut p5)?
+    assert nt.role == 0i32
+}
+
+test "design: hex colour parsing and formatting round-trip cleanly" {
+    let .Some(c) = parse_hex_color("#2563EB") else { assert false; return }
+    assert format_hex_color(c) == "#2563EB"
+    let .Some(amber) = parse_hex_color("#FACC15") else { assert false; return }
+    assert format_hex_color(amber) == "#FACC15"
+    assert parse_hex_color("not-a-color").is_none()
+}
+
+test "design: stock font slots stay strictly disjoint from channel show slots" {
+    assert tweet.CHIRP >= STOCK_FONT_SLOT_START && tweet.CHIRP <= STOCK_FONT_SLOT_END
+    assert tweet.CHIRP_BOLD >= STOCK_FONT_SLOT_START && tweet.CHIRP_BOLD <= STOCK_FONT_SLOT_END
+    assert DISPLAY_FONT >= STOCK_FONT_SLOT_START && DISPLAY_FONT <= STOCK_FONT_SLOT_END
+    assert SHOW_FONT_SLOT_START > STOCK_FONT_SLOT_END
+}
+
+test "design: encode_bars preserves focus, verdict, and custom hex colours" {
+    let .Some(teal) = parse_hex_color("#0D9488") else { assert false; return }
+    let encoded = encode_bars([
+        Bar { label: "Alpha", value: 11.0, color: .Some(teal) },
+        Bar { label: "Beta", value: 14.0, focus: true, verdict: "Peak", color: .Some(teal) },
+    ])
+    assert encoded.contains("Alpha:11:::#0D9488")
+    assert encoded.contains("Beta:14:focus:Peak:#0D9488")
+}

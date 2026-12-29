@@ -1,0 +1,44 @@
+namespace resolve
+
+test "resolve: timecode parser converts HH:MM:SS:FF at 25 fps accurately" {
+    assert parse_timecode_frames("00:00:00:00", 25u32)? == 0
+    assert parse_timecode_frames("00:03:35:00", 25u32)? == 5375
+    assert parse_timecode_frames("01:02:55:12", 25u32)? == (3775 * 25 + 12)
+    assert (try parse_timecode_frames("not-a-tc", 25u32)).is_err()
+}
+
+test "resolve: spoken-word cue lookup finds interpolated phrase timestamp" {
+    let show = Show.new(design.Look {}, 25u32)
+    show.captions.push(SpokenCue { at_s: 10.0, text: "I had to pay many thousands of pounds" })
+    show.captions.push(SpokenCue { at_s: 14.0, text: "and the model figured it out" })
+    let t = show.said("many thousands", 0.0)?
+    assert t > 10.5 && t < 13.5
+    let rel = show.said_into("model figured", 10.0)?
+    assert rel >= 4.0 && rel < 6.0
+    assert (try show.said("nonexistent phrase", 0.0)).is_err()
+}
+
+test "resolve: SyncOptions validation enforces safe defaults and explicit fresh-project cleanup" {
+    validate_sync_options(SyncOptions { project: "Cut" })?
+    assert (try validate_sync_options(SyncOptions { project: "", timeline: "Main" })).is_err()
+    assert (try validate_sync_options(SyncOptions {
+        project: "Cut", deliver_dir: "/tmp/out", deliver_name: "x", delete_after: true
+    })).is_err()
+    validate_sync_options(SyncOptions {
+        project: "Cut", create_fresh: true, deliver_dir: "/tmp/out", deliver_name: "x", delete_after: true
+    })?
+}
+
+test "resolve: templates generate cleanly from stock schema and custom Look" {
+    let plugins = design.stock_plugins()
+    assert plugins.len() == 6
+    let tweet_gen = generator_setting_from_schema(plugins[0], "")
+    assert tweet_gen.contains("InputBackdropColor")
+    assert tweet_gen.contains("InputPaperColor")
+    assert tweet_gen.contains("InputFullQuote")
+    let tr = scroll_reveal_transition_setting(design.Look {
+        card: design.CardMetrics { max_height: 760.0, pos_y: -60.0 }
+    })
+    assert tr.contains("Default = 760")
+    assert tr.contains("Default = -60")
+}

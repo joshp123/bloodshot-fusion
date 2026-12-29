@@ -1,0 +1,379 @@
+/// Pure-Blood X URL -> local Post bundle fetcher (`posts/<id>.json` + avatar/media).
+/// Strictly separated from the offline `tweet` renderer so the OpenFX plugin never touches
+/// network or external tools inside DaVinci Resolve.
+///
+/// Resolution order:
+///   1. Local cache hit (`<posts_dir>/<id>.json` already exists on disk)
+///   2. Public fxtwitter JSON API (`https://api.fxtwitter.com/i/status/<id>`) via system `curl`
+///   3. Documented OpenTrawl CLI (`trawl search` / `trawl open`, read-only, no SQLite coupling)
+///      fallback when offline or when a post is archived locally.
+namespace x_fetch
+
+pub struct Error {
+    pub detail: str
+}
+
+priv fn fail_msg(msg: str) -> Error {
+    Error { detail: msg.clone() }
+}
+
+@derive(std.Json)
+pub struct Picture {
+    pub file: str
+    pub width: f32
+    pub height: f32
+    pub thumb: str = ""
+}
+
+/// Wire-compatible with `tweet.Post` JSON schema.
+@derive(std.Json)
+pub struct Post {
+    pub name: str
+    pub handle: str
+    pub avatar: str
+    pub verified: bool = true
+    pub government: bool = false
+    pub pair_photos: bool = false
+    pub text: str
+    pub day: str = ""
+    pub time: str = ""
+    pub views: str = ""
+    pub replies: str = ""
+    pub reposts: str = ""
+    pub likes: str = ""
+    pub bookmarks: str = ""
+    pub community_note: str = ""
+    pub pictures: Vec<Picture> = []
+    pub quoted: Vec<Post> = []
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+/// Parse an X/Twitter URL (including `/status/<id>/photo/1`) or bare numeric status ID.
+pub fn extract_status_id(url_or_id: str) -> str fails { Error } {
+    let trimmed = url_or_id.trim()
+    if trimmed.is_empty() { fail fail_msg("empty tweet URL or ID") }
+    let no_q = trimmed.split("?")[0]
+    let no_frag = no_q.split("#")[0]
+    let segs = no_frag.split("/")
+    for i in 0..segs.len() {
+        if (segs[i] == "status" || segs[i] == "statuses") && i + 1 < segs.len() {
+            let next = segs[i + 1].clone()
+            if is_all_digits(next) { return next }
+        }
+    }
+    let candidate = ""
+    for s in segs {
+        if !s.is_empty() { candidate = s.clone() }
+    }
+    if candidate.ends_with(".json") {
+        candidate = candidate[0..(candidate.len() - 5)].clone()
+    }
+    if !is_all_digits(candidate) {
+        fail fail_msg("status ID '$candidate' from '$url_or_id' is not numeric")
+    }
+    candidate
+}
+
+/// Format an engagement count compactly like X (`746`, `7.3K`, `38.9M`).
+pub fn format_count(n: u64) -> str {
+    if n == 0 { return "" }
+    if n < 1000 { return "$n" }
+    if n < 1000000 {
+        let tenths = (n * 10 + 500) / 1000
+        if tenths >= 10000 { return "1M" }
+        let whole = tenths / 10
+        let rem = tenths % 10
+        return if rem == 0 { "${whole}K" } else { "${whole}.${rem}K" }
+    }
+    let tenths = (n * 10 + 500000) / 1000000
+    let whole = tenths / 10
+    let rem = tenths % 10
+    if rem == 0 { "${whole}M" } else { "${whole}.${rem}M" }
+}
+
+/// Parse Twitter RFC-style `created_at` ("Tue Dec 08 19:28:40 +0000 2026") into `(time, day)`.
+pub fn format_created_at(raw: str) -> (str, str) {
+    let parts = raw.trim().split(" ")
+    let toks: Vec<str> = []
+    for p in parts { if !p.is_empty() { toks.push(p.clone()) } }
+    if toks.len() < 6 { return ("", raw.trim().clone()) }
+    let month = toks[1]
+    let day_num = std.num.parse_u64(toks[2]) ?? 0
+    let year = toks[5]
+    let hms = toks[3].split(":")
+    let hh = if hms.len() >= 2 { std.num.parse_u64(hms[0]) ?? 0 } else { 0 }
+    let mm = if hms.len() >= 2 { hms[1].clone() } else { "00" }
+    let ampm = if hh >= 12 { "PM" } else { "AM" }
+    let h12 = if hh == 0 { 12 } else if hh > 12 { hh - 12 } else { hh }
+    let day_str = if day_num > 0 { "$month $day_num, $year" } else { "$month ${toks[2]}, $year" }
+    ("${h12}:${mm} $ampm", day_str)
+}
+
+priv fn media_ext(url: str) -> str {
+    let base = url.split("?")[0]
+    if base.ends_with(".png") { return "png" }
+    if base.ends_with(".webp") { return "webp" }
+    "jpg"
+}
+
+priv fn download_file(url: str, dst: str) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if url.is_empty() { return }
+    if std.sys.Fs.exists(dst) ?? false { return }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-fsSL", "--max-time", "20", "-o", dst.clone(), url.clone()]
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => fail fail_msg("curl failed to run for $url")
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail fail_msg("download failed for $url: ${out.stderr}")
+    }
+}
+
+priv fn cursor_opt_str(c: std.json.Cursor, key: str) -> str {
+    match (try { c.field(key)?.as_str()? }) {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn cursor_opt_u64(c: std.json.Cursor, key: str) -> u64 {
+    match (try { c.field(key)?.as_u64()? }) {
+        .Ok(v) => v
+        .Err(_) => 0
+    }
+}
+
+priv fn cursor_opt_f64(c: std.json.Cursor, key: str) -> f64 {
+    match (try { c.field(key)?.as_f64()? }) {
+        .Ok(v) => v
+        .Err(_) => (cursor_opt_u64(c, key)).to_f64()
+    }
+}
+
+priv fn cursor_opt_bool(c: std.json.Cursor, key: str, def: bool) -> bool {
+    match (try { c.field(key)?.as_bool()? }) {
+        .Ok(b) => b
+        .Err(_) => def
+    }
+}
+
+priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Post
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let id = cursor_opt_str(cur, "id")
+    let text = cursor_opt_str(cur, "text")
+    let created = cursor_opt_str(cur, "created_at")
+    let (time_s, day_s) = format_created_at(created)
+
+    let name = ""
+    let screen = ""
+    let avatar_url = ""
+    let verified = false
+    let government = false
+    if (try { cur.field("author")? }) is .Ok(author) {
+        name = cursor_opt_str(author, "name")
+        screen = cursor_opt_str(author, "screen_name")
+        avatar_url = cursor_opt_str(author, "avatar_url")
+        if (try { author.field("verification")? }) is .Ok(ver) {
+            verified = cursor_opt_bool(ver, "verified", false)
+            let vtype = cursor_opt_str(ver, "type")
+            government = vtype == "government"
+        }
+    }
+    let handle = if screen.is_empty() { "" } else if screen.starts_with("@") { screen } else { "@$screen" }
+
+    let avatar_file = ""
+    if !avatar_url.is_empty() && !id.is_empty() {
+        let ext = media_ext(avatar_url)
+        let fname = "${id}-avatar.$ext"
+        download_file(avatar_url, "$posts_dir/$fname")?
+        avatar_file = fname
+    }
+
+    let pictures: Vec<Picture> = []
+    if (try { cur.field("media")?.field("photos")? }) is .Ok(photos) {
+        let i: u64 = 0
+        while (try { photos.index(i)? }) is .Ok(ph) {
+            let purl = cursor_opt_str(ph, "url")
+            let pw = cursor_opt_f64(ph, "width").to_f32()
+            let phh = cursor_opt_f64(ph, "height").to_f32()
+            if !purl.is_empty() {
+                let ext = media_ext(purl)
+                let fname = "${id}-img-$i.$ext"
+                download_file(purl, "$posts_dir/$fname")?
+                pictures.push(Picture {
+                    file: fname
+                    width: if pw > 0.0 { pw } else { 1200.0 }
+                    height: if phh > 0.0 { phh } else { 900.0 }
+                })
+            }
+            i = i + 1
+        }
+    }
+
+    let community_note = ""
+    if (try { cur.field("community_note")? }) is .Ok(cn) {
+        community_note = cursor_opt_str(cn, "text")
+    }
+
+    let quoted: Vec<Post> = []
+    if depth < 2 {
+        if (try { cur.field("quote")? }) is .Ok(q) {
+            let qid = cursor_opt_str(q, "id")
+            if !qid.is_empty() {
+                quoted.push(decode_fx_tweet(q, posts_dir, depth + 1)?)
+            }
+        }
+    }
+
+    Post {
+        name: if name.is_empty() { handle.clone() } else { name }
+        handle
+        avatar: avatar_file
+        verified
+        government
+        pair_photos: pictures.len() == 2
+        text
+        day: day_s
+        time: time_s
+        views: format_count(cursor_opt_u64(cur, "views"))
+        replies: format_count(cursor_opt_u64(cur, "replies"))
+        reposts: format_count(cursor_opt_u64(cur, "retweets"))
+        likes: format_count(cursor_opt_u64(cur, "likes"))
+        bookmarks: format_count(cursor_opt_u64(cur, "bookmarks"))
+        community_note
+        pictures
+        quoted
+    }
+}
+
+/// Optional read-only probe of a local OpenTrawl archive via documented `trawl` CLI.
+/// Returns the opened text record if found (used to verify archive presence / recover text),
+/// or `.None` if `trawl` is unavailable or doesn't hold this ID.
+pub fn probe_opentrawl_cli(status_id: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let local_trawl = if home.is_empty() { "" } else { "$home/.local/bin/trawl" }
+    let trawl_bin = if !local_trawl.is_empty() && (std.sys.Fs.exists(local_trawl) ?? false) {
+        local_trawl
+    } else if std.sys.Fs.exists("/Applications/OpenTrawl.app/Contents/Helpers/trawl") ?? false {
+        "/Applications/OpenTrawl.app/Contents/Helpers/trawl"
+    } else {
+        "trawl"
+    }
+    let cmd = std.sys.command(trawl_bin)
+    cmd.args = ["search", status_id.clone(), "--trawler", "Twitter", "--limit", "1"]
+    let out = (try { std.sys.Process.run_status(cmd)? }).ok() ?? return .None
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) { return .None }
+    let link = ""
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if t.contains("twitter:") {
+            for tok in t.split(" ") {
+                if tok.starts_with("twitter:") { link = tok.trim().clone(); break }
+            }
+        }
+        if !link.is_empty() { break }
+    }
+    if link.is_empty() { return .None }
+    let open_cmd = std.sys.command(trawl_bin)
+    open_cmd.args = ["open", link]
+    let opened = (try { std.sys.Process.run_status(open_cmd)? }).ok() ?? return .None
+    if !(opened.status is std.sys.Exit.Code { code: 0u8 }) || opened.stdout.trim().is_empty() {
+        return .None
+    }
+    .Some(opened.stdout)
+}
+
+/// Fetch a tweet from public fxtwitter JSON API and write `<posts_dir>/<id>.json` + media.
+priv fn fetch_via_fxtwitter(posts_dir: str, status_id: str) -> Post
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let url = "https://api.fxtwitter.com/i/status/$status_id"
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-fsSL", "--max-time", "15", url.clone()]
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => fail fail_msg("curl failed to run for $url")
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail fail_msg("HTTP fetch failed for $url: ${out.stderr}")
+    }
+    let root = std.json.Cursor.new(out.stdout)
+    let tw = try { root.field("tweet")? } catch {
+        _ => fail fail_msg("unexpected JSON response from $url")
+    }
+    decode_fx_tweet(tw, posts_dir, 0)?
+}
+
+/// Ensure `<posts_dir>/<id>.json` (and its avatars/media + recursive quoted tweets) exists locally.
+/// Order:
+///   1. Local cache hit (`<posts_dir>/<id>.json`)
+///   2. Public fxtwitter JSON (plus optional OpenTrawl CLI check when HTTP fails/offline)
+/// Returns the local JSON file path.
+pub fn ensure_post(posts_dir: str, url_or_id: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Error }
+{
+    let trimmed = url_or_id.trim()
+    if trimmed.ends_with(".json") && (std.sys.Fs.exists(trimmed) ?? false) {
+        return trimmed.clone()
+    }
+    let id = extract_status_id(trimmed)?
+    let dst = "$posts_dir/$id.json"
+    if std.sys.Fs.exists(dst) ?? false {
+        return dst
+    }
+    try { std.sys.Fs.make_dir_all(posts_dir)? } catch {
+        _ => fail fail_msg("failed to create posts directory '$posts_dir'")
+    }
+    let post = match (try { fetch_via_fxtwitter(posts_dir, id)? }) {
+        .Ok(p) => p
+        .Err(http_err) => {
+            match probe_opentrawl_cli(id) {
+                .Some(archive_text) => Post {
+                    name: "Archived Post"
+                    handle: "@archived"
+                    avatar: ""
+                    verified: false
+                    text: archive_text.trim().clone()
+                }
+                .None => fail fail_msg("could not resolve tweet $id (not in cache, OpenTrawl, or HTTP: ${http_err.detail})")
+            }
+        }
+    }
+    // Also save embedded quoted posts as standalone `<qid>.json` when possible is already embedded
+    // inside `post.quoted`; write atomically via temp file + rename.
+    let encoded = std.json.encode(post)
+    let tmp = "$dst.tmp"
+    try {
+        std.sys.write_text(tmp, encoded)?
+        std.sys.Fs.rename(tmp, dst)?
+    } catch {
+        _ => fail fail_msg("failed to write tweet JSON at $dst")
+    }
+    dst
+}
+
+test "x_fetch: extracts status IDs from URLs and rejects non-numeric" {
+    assert extract_status_id("https://x.com/NASA/status/2040175881360941184?s=46")? == "2040175881360941184"
+    assert extract_status_id("https://x.com/NASA/status/2040175881360941184/photo/1")? == "2040175881360941184"
+    assert extract_status_id("2040175881360941184")? == "2040175881360941184"
+    assert (try extract_status_id("https://x.com/NASA/status/notanid")).is_err()
+}
+
+test "x_fetch: formats counts and RFC created_at timestamps cleanly" {
+    assert format_count(0) == ""
+    assert format_count(746) == "746"
+    assert format_count(7340) == "7.3K"
+    assert format_count(999999) == "1M"
+    assert format_count(38900000) == "38.9M"
+    let (t, d) = format_created_at("Tue Dec 08 19:28:40 +0000 2026")
+    assert t == "7:28 PM"
+    assert d == "Dec 8, 2026"
+}

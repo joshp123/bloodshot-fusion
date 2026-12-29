@@ -1,0 +1,82 @@
+/// Stock OpenFX C ABI exports wrapping `design.stock_*` inside `provide { bloodshot.FilmHost, tweet.MipHost }`.
+namespace ofx_host
+
+@export("bf_ofx_schema_json")
+pub fn bf_ofx_schema_json(mut out: [u8]) -> u64 {
+    let encoded = design.stock_schema_json()
+    let bytes = std.bytes.of_str(encoded)
+    if out.len() == 0 { return bytes.len() }
+    let n = std.num.min<u64>(bytes.len(), out.len())
+    for i in 0..n { out[i] = bytes[i] }
+    bytes.len()
+}
+
+@export("bf_tweet_open")
+pub fn bf_tweet_open(
+    posts_dir: [u8],
+    fonts_dir: [u8],
+    url: [u8],
+    backdrop_image: [u8],
+    width_px: u32,
+    height_px: u32,
+) -> u64 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        design.stock_tweet_open(posts_dir, fonts_dir, url, backdrop_image, width_px, height_px)
+    }
+}
+
+@export("bf_tweet_render")
+pub fn bf_tweet_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        design.stock_tweet_render_bgra(handle, controls, mut pixels)
+    }
+}
+
+@export("bf_tweet_render_gpu")
+pub fn bf_tweet_render_gpu(handle: u64, controls: [u8], dst_mtl_tex: u64) -> i32 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        design.stock_tweet_render_gpu(handle, controls, dst_mtl_tex)
+    }
+}
+
+@export("bf_tweet_close")
+pub fn bf_tweet_close(handle: u64) -> i32 {
+    provide { bloodshot.FilmHost } {
+        design.stock_tweet_close(handle)
+    }
+}
+
+@export("bf_graphic_open")
+pub fn bf_graphic_open(
+    kind: [u8],
+    asset_path: [u8],
+    fonts_dir: [u8],
+    display_font: [u8],
+    width_px: u32,
+    height_px: u32,
+) -> u64 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        design.stock_graphic_open(kind, asset_path, fonts_dir, display_font, width_px, height_px)
+    }
+}
+
+@export("bf_graphic_render")
+pub fn bf_graphic_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        design.stock_graphic_render_bgra(handle, controls, mut pixels)
+    }
+}
+
+@export("bf_graphic_render_gpu")
+pub fn bf_graphic_render_gpu(handle: u64, controls: [u8], dst_mtl_tex: u64) -> i32 {
+    provide { bloodshot.FilmHost, tweet.MipHost } {
+        design.stock_graphic_render_gpu(handle, controls, dst_mtl_tex)
+    }
+}
+
+@export("bf_graphic_close")
+pub fn bf_graphic_close(handle: u64) -> i32 {
+    provide { bloodshot.FilmHost } {
+        design.stock_graphic_close(handle)
+    }
+}

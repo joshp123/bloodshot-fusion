@@ -1,8 +1,8 @@
 // Pure C / Objective-C Metal OpenFX 1.4 host for Bloodshot Fusion.
 // Zero C++, zero Blackmagic C++ SDK wrappers, zero CPU pixel readbacks.
-// Reads the entire plugin catalog and parameter schema from `libbf_tweet.dylib` (`bf_ofx_schema_json`)
-// and composites Bloodshot's 16-bit linear float GPU `MTLTexture` directly onto Resolve's Metal queue
-// asynchronously (no `waitUntilCompleted` stall).
+// Reads the plugin catalogue and parameter schema from `libbf_host.dylib` (`bf_ofx_schema_json`)
+// and composites Bloodshot's 16-bit linear float GPU `MTLTexture` directly onto Resolve's Metal
+// queue asynchronously with per-ring-slot dispatch_group completion fencing and byte-budgeted LRU.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -19,58 +19,57 @@
 #include "ofxProperty.h"
 #include "ofxGPURender.h"
 
-#define BF_MAX_PLUGINS 16
-#define BF_MAX_SESSIONS 12
+#define BF_MAX_PLUGINS 32
 #define BF_RING_SIZE 3
+#define BF_DEFAULT_VRAM_BUDGET_MB 512
 
 // -----------------------------------------------------------------------------
-// 1. 16-bit Linear GPU-to-GPU Metal Compute Kernel (zero CPU readback / zero sRGB crush)
+// 1. 16-bit Linear GPU-to-GPU Metal Compute Kernel (zero CPU readback / row-bytes safe)
 // -----------------------------------------------------------------------------
 static const char *kBFLinearKernelSrc =
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
-"inline float lin_to_srgb(float v) {\n"
-"    v = clamp(v, 0.0f, 1.0f);\n"
-"    return (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * pow(v, 1.0f / 2.4f) - 0.055f);\n"
-"}\n"
+"struct BFCompUniforms {\n"
+"    int width;\n"
+"    int height;\n"
+"    int dstRowFloats;\n"
+"    int srcRowFloats;\n"
+"    int colorSpace;\n"
+"    int compositeOver;\n"
+"};\n"
 "kernel void BFLinearCompositeKernel(\n"
-"    constant int& p_Width         [[buffer(11)]],\n"
-"    constant int& p_Height        [[buffer(12)]],\n"
-"    constant int& p_ColorSpace    [[buffer(13)]],\n"
-"    constant int& p_CompositeOver [[buffer(14)]],\n"
-"    const device float* p_Input   [[buffer(0)]],\n"
-"    device float* p_Output        [[buffer(8)]],\n"
+"    constant BFCompUniforms& u      [[buffer(11)]],\n"
+"    const device float* p_Input     [[buffer(0)]],\n"
+"    device float* p_Output          [[buffer(8)]],\n"
 "    texture2d<float, access::read> p_Tex [[texture(0)]],\n"
-"    uint2 id                      [[thread_position_in_grid]])\n"
+"    uint2 id                        [[thread_position_in_grid]])\n"
 "{\n"
-"    if (int(id.x) >= p_Width || int(id.y) >= p_Height) return;\n"
+"    if (int(id.x) >= u.width || int(id.y) >= u.height) return;\n"
 "    // OpenFX buffer origin is bottom-left; Bloodshot MTLTexture origin is top-left.\n"
-"    const uint2 srcCoord = uint2(id.x, uint((p_Height - 1) - int(id.y)));\n"
+"    const uint2 srcCoord = uint2(id.x, uint((u.height - 1) - int(id.y)));\n"
 "    // Bloodshot deep canvas stores premultiplied linear Rec.709 float.\n"
 "    const float4 px = p_Tex.read(srcCoord);\n"
 "    const float a = clamp(px.a, 0.0f, 1.0f);\n"
 "    float3 fgPremul = float3(0.0f);\n"
 "    if (a > 1e-6f) {\n"
-"        if (p_ColorSpace == 0) {\n"
+"        if (u.colorSpace == 0) {\n"
 "            // Linear 3x3 Rec.709 -> DaVinci Wide Gamut matrix commutes with premultiplied alpha.\n"
 "            fgPremul = float3(\n"
 "                0.562767456f * px.r + 0.323516589f * px.g + 0.113715955f * px.b,\n"
 "                0.077754635f * px.r + 0.749577346f * px.g + 0.172668019f * px.b,\n"
 "                0.064669200f * px.r + 0.191998692f * px.g + 0.743332108f * px.b);\n"
-"        } else if (p_ColorSpace == 1) {\n"
-"            fgPremul = px.rgb;\n"
 "        } else {\n"
-"            const float invA = 1.0f / a;\n"
-"            fgPremul = float3(lin_to_srgb(px.r * invA), lin_to_srgb(px.g * invA), lin_to_srgb(px.b * invA)) * a;\n"
+"            fgPremul = px.rgb;\n"
 "        }\n"
 "    }\n"
-"    const int outIdx = (int(id.y) * p_Width + int(id.x)) * 4;\n"
-"    if (p_CompositeOver != 0) {\n"
+"    const int outIdx = int(id.y) * u.dstRowFloats + int(id.x) * 4;\n"
+"    if (u.compositeOver != 0) {\n"
+"        const int inIdx = int(id.y) * u.srcRowFloats + int(id.x) * 4;\n"
 "        const float inv = 1.0f - a;\n"
-"        p_Output[outIdx + 0] = fgPremul.x + p_Input[outIdx + 0] * inv;\n"
-"        p_Output[outIdx + 1] = fgPremul.y + p_Input[outIdx + 1] * inv;\n"
-"        p_Output[outIdx + 2] = fgPremul.z + p_Input[outIdx + 2] * inv;\n"
-"        p_Output[outIdx + 3] = a + p_Input[outIdx + 3] * inv;\n"
+"        p_Output[outIdx + 0] = fgPremul.x + p_Input[inIdx + 0] * inv;\n"
+"        p_Output[outIdx + 1] = fgPremul.y + p_Input[inIdx + 1] * inv;\n"
+"        p_Output[outIdx + 2] = fgPremul.z + p_Input[inIdx + 2] * inv;\n"
+"        p_Output[outIdx + 3] = a + p_Input[inIdx + 3] * inv;\n"
 "    } else {\n"
 "        p_Output[outIdx + 0] = fgPremul.x;\n"
 "        p_Output[outIdx + 1] = fgPremul.y;\n"
@@ -79,14 +78,23 @@ static const char *kBFLinearKernelSrc =
 "    }\n"
 "}\n";
 
+typedef struct {
+    int width;
+    int height;
+    int dstRowFloats;
+    int srcRowFloats;
+    int colorSpace;
+    int compositeOver;
+} BFCompUniforms;
+
 // -----------------------------------------------------------------------------
-// 2. Dynamic Blood library bindings (`libbf_tweet.dylib`)
+// 2. Dynamic Blood library bindings (`libbf_host.dylib`)
 // -----------------------------------------------------------------------------
 typedef uint64_t (*FnSchemaJson)(uint8_t *, size_t);
 typedef uint64_t (*FnTweetOpen)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, uint32_t);
 typedef int32_t  (*FnTweetRenderGpu)(uint64_t, const uint8_t *, size_t, uint64_t);
 typedef int32_t  (*FnClose)(uint64_t);
-typedef uint64_t (*FnGraphicOpen)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, uint32_t);
+typedef uint64_t (*FnGraphicOpen)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, uint32_t, uint32_t);
 typedef int32_t  (*FnGraphicRenderGpu)(uint64_t, const uint8_t *, size_t, uint64_t);
 typedef int32_t  (*FnThreadEnter)(void);
 
@@ -111,15 +119,17 @@ static const OfxParameterSuiteV1 *gParamSuite = NULL;
 static const OfxImageEffectSuiteV1 *gEffectSuite = NULL;
 
 // -----------------------------------------------------------------------------
-// 3. Resident VRAM texture cache (triple-buffered ring for async zero-stall GPU handoff)
+// 3. Byte-budgeted VRAM texture cache with per-slot dispatch_group completion fencing
 // -----------------------------------------------------------------------------
 @interface BFSession : NSObject
 @property (nonatomic, assign) uint64_t handle;
 @property (nonatomic, assign) BOOL isTweet;
 @property (nonatomic, assign) int w;
 @property (nonatomic, assign) int h;
+@property (nonatomic, assign) uint64_t vramBytes;
 @property (nonatomic, copy) NSString *frameKey;
 @property (nonatomic, strong) NSMutableArray<id<MTLTexture>> *ring;
+@property (nonatomic, strong) NSMutableArray<dispatch_group_t> *ringGroups;
 @property (nonatomic, assign) NSUInteger ringIdx;
 @property (nonatomic, assign) uint64_t lastUsed;
 @end
@@ -128,10 +138,19 @@ static const OfxImageEffectSuiteV1 *gEffectSuite = NULL;
 
 static pthread_mutex_t gRenderMu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSString *, BFSession *> *gSessions = nil;
+static uint64_t gTotalVramBytes = 0;
 static uint64_t gClock = 0;
 
 static pthread_mutex_t gPipeMu = PTHREAD_MUTEX_INITIALIZER;
 static NSMapTable<id<MTLCommandQueue>, id<MTLComputePipelineState>> *gPipelines = nil;
+
+static uint64_t bfVramBudgetBytes(void) {
+    const char *env = getenv("BF_VRAM_BUDGET_MB");
+    long mb = (env && env[0]) ? strtol(env, NULL, 10) : BF_DEFAULT_VRAM_BUDGET_MB;
+    if (mb < 128) mb = 128;
+    if (mb > 4096) mb = 4096;
+    return (uint64_t)mb * 1024uLL * 1024uLL;
+}
 
 static id<MTLComputePipelineState> bfPipelineForQueue(id<MTLCommandQueue> queue) {
     pthread_mutex_lock(&gPipeMu);
@@ -165,20 +184,56 @@ static id<MTLTexture> bfAllocPrivateTex(id<MTLDevice> dev, int w, int h) {
     return [dev newTextureWithDescriptor:desc];
 }
 
-static id<MTLTexture> bfRenderOrFetchTexture(
+static void bfCloseSessionLocked(BFSession *v) {
+    if (!v) return;
+    dispatch_time_t waitLim = dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC);
+    for (dispatch_group_t grp in v.ringGroups) {
+        dispatch_group_wait(grp, waitLim);
+    }
+    if (v.handle != 0) {
+        if (gFnThreadEnter) gFnThreadEnter();
+        if (v.isTweet) gFnTweetClose(v.handle); else gFnGraphicClose(v.handle);
+        v.handle = 0;
+    }
+    if (gTotalVramBytes >= v.vramBytes) gTotalVramBytes -= v.vramBytes;
+    else gTotalVramBytes = 0;
+}
+
+static void bfEvictToFitLocked(uint64_t incomingBytes) {
+    uint64_t budget = bfVramBudgetBytes();
+    while (gSessions.count > 0 && (gTotalVramBytes + incomingBytes) > budget) {
+        NSString *victimKey = nil;
+        uint64_t oldest = UINT64_MAX;
+        for (NSString *k in gSessions) {
+            BFSession *s = gSessions[k];
+            if (s.lastUsed < oldest) { oldest = s.lastUsed; victimKey = k; }
+        }
+        if (!victimKey) break;
+        BFSession *v = gSessions[victimKey];
+        [gSessions removeObjectForKey:victimKey];
+        bfCloseSessionLocked(v);
+    }
+}
+
+// Acquires a ready-to-read texture and enters its `dispatch_group_t` while holding `gRenderMu`.
+// Caller MUST call `dispatch_group_leave(outGroup)` once the Metal compute buffer completes (or on error).
+static BOOL bfRenderOrFetchTexture(
     NSDictionary *pdef,
     NSString *postsDir,
     NSString *fontsDir,
+    NSString *displayFont,
     NSString *assetOrUrl,
     NSString *backdropImg,
     NSString *controls,
     int w, int h,
-    id<MTLDevice> dev)
+    id<MTLDevice> dev,
+    id<MTLTexture> __strong *outTex,
+    dispatch_group_t __strong *outGroup)
 {
     NSString *kind = pdef[@"kind"];
     BOOL isTweet = [kind isEqualToString:@"tweet"];
-    NSString *sKey = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%dx%d",
-        kind, postsDir ?: @"", fontsDir ?: @"", assetOrUrl ?: @"", backdropImg ?: @"", w, h];
+    NSString *sKey = [NSString stringWithFormat:@"%@|%@|%@|%@|%@|%@|%dx%d",
+        kind, postsDir ?: @"", fontsDir ?: @"", displayFont ?: @"", assetOrUrl ?: @"", backdropImg ?: @"", w, h];
 
     pthread_mutex_lock(&gRenderMu);
     if (!gSessions) gSessions = [NSMutableDictionary new];
@@ -186,21 +241,9 @@ static id<MTLTexture> bfRenderOrFetchTexture(
 
     BFSession *sess = gSessions[sKey];
     if (!sess) {
-        if (gSessions.count >= BF_MAX_SESSIONS) {
-            NSString *victimKey = nil;
-            uint64_t oldest = UINT64_MAX;
-            for (NSString *k in gSessions) {
-                BFSession *s = gSessions[k];
-                if (s.lastUsed < oldest) { oldest = s.lastUsed; victimKey = k; }
-            }
-            if (victimKey) {
-                BFSession *v = gSessions[victimKey];
-                if (v.handle != 0) {
-                    if (v.isTweet) gFnTweetClose(v.handle); else gFnGraphicClose(v.handle);
-                }
-                [gSessions removeObjectForKey:victimKey];
-            }
-        }
+        uint64_t ringBytes = (uint64_t)w * (uint64_t)h * 8uLL * (uint64_t)BF_RING_SIZE;
+        bfEvictToFitLocked(ringBytes);
+
         uint64_t hnd = 0;
         if (isTweet) {
             const char *p = postsDir.UTF8String ?: "", *f = fontsDir.UTF8String ?: "";
@@ -209,43 +252,66 @@ static id<MTLTexture> bfRenderOrFetchTexture(
                                (const uint8_t *)u, strlen(u), (const uint8_t *)b, strlen(b),
                                (uint32_t)w, (uint32_t)h);
         } else {
-            const char *k = kind.UTF8String ?: "", *a = assetOrUrl.UTF8String ?: "", *f = fontsDir.UTF8String ?: "";
+            const char *k = kind.UTF8String ?: "", *a = assetOrUrl.UTF8String ?: "";
+            const char *f = fontsDir.UTF8String ?: "", *df = displayFont.UTF8String ?: "";
             hnd = gFnGraphicOpen((const uint8_t *)k, strlen(k), (const uint8_t *)a, strlen(a),
-                                 (const uint8_t *)f, strlen(f), (uint32_t)w, (uint32_t)h);
+                                 (const uint8_t *)f, strlen(f), (const uint8_t *)df, strlen(df),
+                                 (uint32_t)w, (uint32_t)h);
         }
-        if (hnd == 0) { pthread_mutex_unlock(&gRenderMu); return nil; }
+        if (hnd == 0) { pthread_mutex_unlock(&gRenderMu); return NO; }
 
         sess = [BFSession new];
         sess.handle = hnd;
         sess.isTweet = isTweet;
         sess.w = w;
         sess.h = h;
+        sess.vramBytes = ringBytes;
         sess.ring = [NSMutableArray arrayWithCapacity:BF_RING_SIZE];
+        sess.ringGroups = [NSMutableArray arrayWithCapacity:BF_RING_SIZE];
         for (int i = 0; i < BF_RING_SIZE; ++i) {
             id<MTLTexture> t = bfAllocPrivateTex(dev, w, h);
-            if (!t) { pthread_mutex_unlock(&gRenderMu); return nil; }
+            if (!t) {
+                if (isTweet) gFnTweetClose(hnd); else gFnGraphicClose(hnd);
+                pthread_mutex_unlock(&gRenderMu);
+                return NO;
+            }
             [sess.ring addObject:t];
+            [sess.ringGroups addObject:dispatch_group_create()];
         }
         sess.ringIdx = 0;
         sess.lastUsed = ++gClock;
         gSessions[sKey] = sess;
+        gTotalVramBytes += ringBytes;
     }
 
     sess.lastUsed = ++gClock;
     NSString *fKey = [NSString stringWithFormat:@"%@||%@", sKey, controls];
     if (![sess.frameKey isEqualToString:fKey]) {
-        sess.ringIdx = (sess.ringIdx + 1) % BF_RING_SIZE;
-        id<MTLTexture> dstTex = sess.ring[sess.ringIdx];
+        NSUInteger nextIdx = (sess.ringIdx + 1) % BF_RING_SIZE;
+        dispatch_group_t nextGrp = sess.ringGroups[nextIdx];
+        // Wait for any in-flight Resolve Metal consumer on this ring slot before overwriting it (bounded timeout).
+        if (dispatch_group_wait(nextGrp, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC)) != 0) {
+            pthread_mutex_unlock(&gRenderMu);
+            return NO;
+        }
+
+        id<MTLTexture> dstTex = sess.ring[nextIdx];
         const char *cstr = controls.UTF8String ?: "";
         int32_t rc = isTweet
             ? gFnTweetRenderGpu(sess.handle, (const uint8_t *)cstr, strlen(cstr), (uint64_t)(uintptr_t)(__bridge void *)dstTex)
             : gFnGraphicRenderGpu(sess.handle, (const uint8_t *)cstr, strlen(cstr), (uint64_t)(uintptr_t)(__bridge void *)dstTex);
-        if (rc != 0) { pthread_mutex_unlock(&gRenderMu); return nil; }
+        if (rc != 0) { pthread_mutex_unlock(&gRenderMu); return NO; }
+        sess.ringIdx = nextIdx;
         sess.frameKey = fKey;
     }
+
     id<MTLTexture> resultTex = sess.ring[sess.ringIdx];
+    dispatch_group_t resultGrp = sess.ringGroups[sess.ringIdx];
+    dispatch_group_enter(resultGrp);
+    *outTex = resultTex;
+    *outGroup = resultGrp;
     pthread_mutex_unlock(&gRenderMu);
-    return resultTex;
+    return YES;
 }
 
 // -----------------------------------------------------------------------------
@@ -390,25 +456,33 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
         if (inst->srcClip) gEffectSuite->clipGetImage(inst->srcClip, time, NULL, &srcImg);
 
         int bounds[4] = {0, 0, 0, 0};
+        int dstRowBytes = 0, srcRowBytes = 0;
         void *dstData = NULL, *srcData = NULL;
         gPropSuite->propGetIntN(dstImg, kOfxImagePropBounds, 4, bounds);
+        gPropSuite->propGetInt(dstImg, kOfxImagePropRowBytes, 0, &dstRowBytes);
         gPropSuite->propGetPointer(dstImg, kOfxImagePropData, 0, &dstData);
-        if (srcImg) gPropSuite->propGetPointer(srcImg, kOfxImagePropData, 0, &srcData);
+        if (srcImg) {
+            gPropSuite->propGetInt(srcImg, kOfxImagePropRowBytes, 0, &srcRowBytes);
+            gPropSuite->propGetPointer(srcImg, kOfxImagePropData, 0, &srcData);
+        }
 
         const int w = bounds[2] - bounds[0];
         const int h = bounds[3] - bounds[1];
         if (w <= 0 || h <= 0 || !dstData) {
             if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
             gEffectSuite->clipReleaseImage(dstImg);
-            return kOfxStatOK;
+            return kOfxStatFailed;
         }
+        const int dstRowFloats = (dstRowBytes > 0) ? (dstRowBytes / (int)sizeof(float)) : (w * 4);
+        const int srcRowFloats = (srcRowBytes > 0) ? (srcRowBytes / (int)sizeof(float)) : (w * 4);
 
         NSDictionary *pdef = gSchema[(NSUInteger)idx];
         NSString *assetParamName = pdef[@"asset_param"] ?: @"";
         NSString *postsParamName = pdef[@"posts_param"] ?: @"";
         NSString *backdropParamName = pdef[@"backdrop_param"] ?: @"";
+        NSString *displayFontParamName = pdef[@"display_font_param"] ?: @"DisplayFont";
 
-        NSString *postsDir = @"", *fontsDir = @"", *assetOrUrl = @"", *backdropImg = @"";
+        NSString *postsDir = @"", *fontsDir = @"", *displayFont = @"", *assetOrUrl = @"", *backdropImg = @"";
         int colorSpace = 0, compositeOver = 0;
         NSMutableString *kv = [NSMutableString new];
 
@@ -425,6 +499,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 gParamSuite->paramGetValueAtTime(ph, time, &val);
                 NSString *clean = bfSanitize(val);
                 if ([pname isEqualToString:@"FontsDir"]) fontsDir = clean;
+                if (displayFontParamName.length && [pname isEqualToString:displayFontParamName]) displayFont = clean;
                 if (postsParamName.length && [pname isEqualToString:postsParamName]) postsDir = clean;
                 if (assetParamName.length && [pname isEqualToString:assetParamName]) assetOrUrl = clean;
                 if (backdropParamName.length && [pname isEqualToString:backdropParamName]) backdropImg = clean;
@@ -452,38 +527,83 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
             }
         }
 
-        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)cmdQPtr;
-        id<MTLTexture> frameTex = bfRenderOrFetchTexture(pdef, postsDir, fontsDir, assetOrUrl, backdropImg, kv, w, h, queue.device);
-        id<MTLComputePipelineState> pipe = bfPipelineForQueue(queue);
-
-        if (frameTex && pipe) {
-            id<MTLBuffer> dstBuf = (__bridge id<MTLBuffer>)dstData;
-            id<MTLBuffer> srcBuf = srcData ? (__bridge id<MTLBuffer>)srcData : dstBuf;
-            int doComp = (srcData && compositeOver) ? 1 : 0;
-
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            cb.label = @"BFLinearCompositeKernel";
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            [enc setComputePipelineState:pipe];
-            [enc setBuffer:srcBuf offset:0 atIndex:0];
-            [enc setBuffer:dstBuf offset:0 atIndex:8];
-            [enc setTexture:frameTex atIndex:0];
-            [enc setBytes:&w length:sizeof(int) atIndex:11];
-            [enc setBytes:&h length:sizeof(int) atIndex:12];
-            [enc setBytes:&colorSpace length:sizeof(int) atIndex:13];
-            [enc setBytes:&doComp length:sizeof(int) atIndex:14];
-
-            NSUInteger exeW = pipe.threadExecutionWidth;
-            MTLSize tg = MTLSizeMake(exeW, 1, 1);
-            MTLSize grid = MTLSizeMake(((NSUInteger)w + exeW - 1) / exeW, (NSUInteger)h, 1);
-            [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-            [enc endEncoding];
-
-            // Retain `frameTex` until GPU completion; commit asynchronously with ZERO `waitUntilCompleted` stall!
-            id<MTLTexture> keepTex = frameTex;
-            [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) { (void)keepTex; }];
-            [cb commit];
+        if ([pdef[@"pass_time"] boolValue]) {
+            double fps = 25.0;
+            double frameRange[2] = {0.0, 0.0};
+            OfxPropertySetHandle clipProps = NULL;
+            if (inst->srcClip && gEffectSuite->clipGetPropertySet(inst->srcClip, &clipProps) == kOfxStatOK && clipProps) {
+                gPropSuite->propGetDouble(clipProps, kOfxImageEffectPropFrameRate, 0, &fps);
+                gPropSuite->propGetDoubleN(clipProps, kOfxImageEffectPropFrameRange, 2, frameRange);
+            } else if (gEffectSuite->clipGetPropertySet(inst->dstClip, &clipProps) == kOfxStatOK && clipProps) {
+                gPropSuite->propGetDouble(clipProps, kOfxImageEffectPropFrameRate, 0, &fps);
+                gPropSuite->propGetDoubleN(clipProps, kOfxImageEffectPropFrameRange, 2, frameRange);
+            }
+            [kv appendFormat:@"host_time_f=%.6f\nhost_fps=%.6f\nhost_clip_start_f=%.6f\n", time, fps, frameRange[0]];
         }
+
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)cmdQPtr;
+        id<MTLComputePipelineState> pipe = bfPipelineForQueue(queue);
+        id<MTLTexture> frameTex = nil;
+        dispatch_group_t frameGroup = nil;
+
+        BOOL ok = pipe != nil && bfRenderOrFetchTexture(
+            pdef, postsDir, fontsDir, displayFont, assetOrUrl, backdropImg, kv, w, h,
+            queue.device, &frameTex, &frameGroup);
+
+        if (!ok || !frameTex || !frameGroup) {
+            if (frameGroup) dispatch_group_leave(frameGroup);
+            if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+            gEffectSuite->clipReleaseImage(dstImg);
+            return kOfxStatFailed;
+        }
+
+        id<MTLBuffer> dstBuf = (__bridge id<MTLBuffer>)dstData;
+        id<MTLBuffer> srcBuf = srcData ? (__bridge id<MTLBuffer>)srcData : dstBuf;
+        BFCompUniforms uni = {
+            .width = w,
+            .height = h,
+            .dstRowFloats = dstRowFloats,
+            .srcRowFloats = srcRowFloats,
+            .colorSpace = colorSpace,
+            .compositeOver = (srcData && compositeOver) ? 1 : 0,
+        };
+
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) {
+            dispatch_group_leave(frameGroup);
+            if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+            gEffectSuite->clipReleaseImage(dstImg);
+            return kOfxStatFailed;
+        }
+        cb.label = @"BFLinearCompositeKernel";
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) {
+            dispatch_group_leave(frameGroup);
+            if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+            gEffectSuite->clipReleaseImage(dstImg);
+            return kOfxStatFailed;
+        }
+
+        [enc setComputePipelineState:pipe];
+        [enc setBuffer:srcBuf offset:0 atIndex:0];
+        [enc setBuffer:dstBuf offset:0 atIndex:8];
+        [enc setTexture:frameTex atIndex:0];
+        [enc setBytes:&uni length:sizeof(uni) atIndex:11];
+
+        NSUInteger exeW = pipe.threadExecutionWidth;
+        MTLSize tg = MTLSizeMake(exeW, 1, 1);
+        MTLSize grid = MTLSizeMake(((NSUInteger)w + exeW - 1) / exeW, (NSUInteger)h, 1);
+        [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+        [enc endEncoding];
+
+        // Retain `frameTex` and release ring-slot fence ONLY after Resolve's Metal command buffer finishes.
+        id<MTLTexture> keepTex = frameTex;
+        dispatch_group_t keepGroup = frameGroup;
+        [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) {
+            (void)keepTex;
+            dispatch_group_leave(keepGroup);
+        }];
+        [cb commit];
 
         if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
         gEffectSuite->clipReleaseImage(dstImg);
@@ -531,11 +651,16 @@ static OfxStatus bfMainEntry(int idx, const char *action, const void *handle, Of
 static void bfSetHost(OfxHost *host) { gHost = host; }
 
 #define DEF_ENTRY(N) static OfxStatus bfEntry##N(const char *a, const void *h, OfxPropertySetHandle i, OfxPropertySetHandle o) { return bfMainEntry(N, a, h, i, o); }
-DEF_ENTRY(0) DEF_ENTRY(1) DEF_ENTRY(2) DEF_ENTRY(3) DEF_ENTRY(4) DEF_ENTRY(5)
-DEF_ENTRY(6) DEF_ENTRY(7) DEF_ENTRY(8) DEF_ENTRY(9) DEF_ENTRY(10) DEF_ENTRY(11)
-static OfxPluginEntryPoint *const kEntries[12] = {
-    bfEntry0, bfEntry1, bfEntry2, bfEntry3, bfEntry4, bfEntry5,
-    bfEntry6, bfEntry7, bfEntry8, bfEntry9, bfEntry10, bfEntry11,
+DEF_ENTRY(0)  DEF_ENTRY(1)  DEF_ENTRY(2)  DEF_ENTRY(3)  DEF_ENTRY(4)  DEF_ENTRY(5)  DEF_ENTRY(6)  DEF_ENTRY(7)
+DEF_ENTRY(8)  DEF_ENTRY(9)  DEF_ENTRY(10) DEF_ENTRY(11) DEF_ENTRY(12) DEF_ENTRY(13) DEF_ENTRY(14) DEF_ENTRY(15)
+DEF_ENTRY(16) DEF_ENTRY(17) DEF_ENTRY(18) DEF_ENTRY(19) DEF_ENTRY(20) DEF_ENTRY(21) DEF_ENTRY(22) DEF_ENTRY(23)
+DEF_ENTRY(24) DEF_ENTRY(25) DEF_ENTRY(26) DEF_ENTRY(27) DEF_ENTRY(28) DEF_ENTRY(29) DEF_ENTRY(30) DEF_ENTRY(31)
+
+static OfxPluginEntryPoint *const kEntries[BF_MAX_PLUGINS] = {
+    bfEntry0,  bfEntry1,  bfEntry2,  bfEntry3,  bfEntry4,  bfEntry5,  bfEntry6,  bfEntry7,
+    bfEntry8,  bfEntry9,  bfEntry10, bfEntry11, bfEntry12, bfEntry13, bfEntry14, bfEntry15,
+    bfEntry16, bfEntry17, bfEntry18, bfEntry19, bfEntry20, bfEntry21, bfEntry22, bfEntry23,
+    bfEntry24, bfEntry25, bfEntry26, bfEntry27, bfEntry28, bfEntry29, bfEntry30, bfEntry31,
 };
 
 static void bfEnsureLoaded(void) {
@@ -543,11 +668,14 @@ static void bfEnsureLoaded(void) {
     dispatch_once(&once, ^{
         @autoreleasepool {
             NSMutableArray<NSString *> *paths = [NSMutableArray new];
-            const char *envPath = getenv("BF_TWEET_DYLIB");
+            const char *envPath = getenv("BF_DYLIB");
             if (envPath && envPath[0]) [paths addObject:@(envPath)];
+            const char *legacyEnv = getenv("BF_TWEET_DYLIB");
+            if (legacyEnv && legacyEnv[0]) [paths addObject:@(legacyEnv)];
             Dl_info info;
             if (dladdr((const void *)bfEnsureLoaded, &info) && info.dli_fname) {
                 NSString *dir = [@(info.dli_fname) stringByDeletingLastPathComponent];
+                [paths addObject:[dir stringByAppendingPathComponent:@"libbf_host.dylib"]];
                 [paths addObject:[dir stringByAppendingPathComponent:@"libbf_tweet.dylib"]];
             }
             for (NSString *p in paths) {
@@ -567,7 +695,7 @@ static void bfEnsureLoaded(void) {
                 }
                 dlclose(h);
             }
-            if (!gLib) { fprintf(stderr, "bf_ofx_metal: failed to load libbf_tweet.dylib\n"); return; }
+            if (!gLib) { fprintf(stderr, "bf_ofx_metal: failed to load libbf_host.dylib\n"); return; }
 
             uint64_t need = gFnSchema(NULL, 0);
             NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)need];
@@ -579,7 +707,7 @@ static void bfEnsureLoaded(void) {
                 return;
             }
             gSchema = parsed;
-            gPluginCount = (int)MIN((NSUInteger)12, gSchema.count);
+            gPluginCount = (int)MIN((NSUInteger)BF_MAX_PLUGINS, gSchema.count);
             for (int i = 0; i < gPluginCount; ++i) {
                 NSString *pid = gSchema[(NSUInteger)i][@"id"];
                 strlcpy(gPluginIds[i], pid.UTF8String, sizeof(gPluginIds[i]));

@@ -1,7 +1,7 @@
 /// Clip-local TweetCard template: orthogonal physical controls with zero episode timestamps.
+/// Transparent by default; show `Look` or Resolve Inspector can supply backdrop colour/image and card paper.
 namespace design
 
-/// All parameters exposed to Resolve's Inspector and Bloodshot `FilmParams`.
 pub struct TweetCard {
     pub url: str = ""
     /// Width of the card box in 1080p logical px. Narrowing/widening reflows text live.
@@ -12,16 +12,21 @@ pub struct TweetCard {
     pub max_height: f32 = 846.0
     /// Horizontal offset from frame centre in 1080p logical px.
     pub pos_x: f32 = 0.0
-    /// Vertical offset from frame centre in 1080p logical px (-90 sits neatly above captions).
+    /// Vertical offset from frame centre in 1080p logical px.
     pub pos_y: f32 = -90.0
     /// Physical corner radius in 1080p logical px.
     pub corners: f32 = 18.0
-    /// Transparent by default (`Clear`); show can override with `Color` or `Image`.
+    /// Theme index (0=Light, 1=Warm, 2=Dark) + optional hex paper override.
+    pub theme: i32 = 0i32
+    pub paper_color: str = ""
+    pub shadow_radius: f32 = 18.0
+    /// Transparent by default (`Clear`); show or Inspector can override with `Color` or `Image`.
     pub backdrop_mode: BackdropMode = .Clear
+    pub backdrop_color: str = "#141928"
     pub backdrop_image: str = ""
     pub include_quoted_tweet: bool = true
-    /// Show the complete quoted tweet without X's 5-line truncation.
-    pub full_quote: bool = false
+    /// Show the complete quoted tweet by default without 5-line truncation.
+    pub full_quote: bool = true
     /// Pin the author header at the top of the card while scrolling down.
     pub pin_author: bool = false
     pub include_picture: bool = true
@@ -29,25 +34,20 @@ pub struct TweetCard {
     pub show_view_metrics: bool = true
     /// Normalized scroll position 0.0 (top) .. 1.0 (bottom), directly keyframeable in Resolve.
     pub scroll: f32 = 0.0
-    /// Instantaneous normalized scroll velocity (delta scroll per frame) for 180-degree motion blur.
+    /// Instantaneous normalized scroll velocity (delta scroll per frame) for motion blur.
     pub scroll_vel: f32 = 0.0
     /// Optional word-locked phrase to highlight inside main text, embedded quote text, or note.
     pub highlight_phrase: str = ""
     /// Keyframeable 0.0..1.0 animated wipe progress for the phrase highlight.
     pub highlight_progress: f32 = 1.0
-    /// 0 = Electric Lime, 1 = Amber Yellow, 2 = Soft Blue, 3 = Coral
-    pub highlight_accent: i32 = 0i32
+    /// Optional `#RRGGBB` highlight colour override (defaults to soft warm yellow).
+    pub highlight_color: str = ""
 }
 
-pub fn tweet_highlight_color(idx: i32) -> ui.Color {
-    if idx == 1i32 {
-        ui.Color.srgb(255u8, 226u8, 74u8, 0.78)
-    } else if idx == 2i32 {
-        ui.Color.srgb(96u8, 165u8, 250u8, 0.42)
-    } else if idx == 3i32 {
-        ui.Color.srgb(255u8, 119u8, 75u8, 0.50)
-    } else {
-        ui.Color.srgb(202u8, 255u8, 56u8, 0.78)
+pub fn resolve_tweet_highlight(hex: str, pal: Palette) -> ui.Color {
+    match parse_hex_color(hex) {
+        .Some(c) => ui.Color { a: 0.72, ..c }
+        .None => ui.Color { a: 0.72, ..pal.highlight }
     }
 }
 
@@ -58,7 +58,10 @@ pub struct ReadyCard {
     pub scale: f32
     pub scroll_range_css: f32
     pub backdrop_slot: u32
-    pub look: Look
+    pub backdrop_mode: BackdropMode
+    pub backdrop_color: ui.Color
+    pub chrome: CardChrome
+    pub highlight_color: ui.Color
 }
 
 pub struct Assets {
@@ -90,15 +93,12 @@ pub fn chirp_fonts(fonts_dir: str) -> Vec<bloodshot.FontSpec> {
 }
 
 /// Lay out a post inside `(box_width, text_size, max_height, pos_x, pos_y)`.
-/// `text_size` scales the entire tweet proportionally (X desktop column = 594 CSS px).
-/// The card grows with `text_size` until it reaches `box_width`, at which point lines reflow inside `box_width`.
 pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.PictureShelf) -> ReadyCard
-    needs { bloodshot.TextHost, tweet.MipHost } {
+    needs { bloodshot.TextHost, tweet.MipHost }
+{
     let scale = std.num.max<f32>(0.5, card.text_size / tweet.X_BODY_PX)
     let max_col_css = std.num.max<f32>(240.0, card.box_width / scale)
 
-    // Natural column width: X desktop 594 CSS px (or narrower for very short single posts),
-    // clamped by `box_width / scale` so widening/narrowing `box_width` or zooming `text_size` past `box_width` reflows live.
     let col_css = if post.quoted.is_empty() && post.pictures.is_empty() && post.community_note.is_empty() {
         let longest: f32 = 0.0
         for paragraph in post.text.split("\n") {
@@ -135,13 +135,26 @@ pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.Pict
         0u32
     }
 
-    let look = Look {
-        backdrop_mode: card.backdrop_mode
-        backdrop_image: card.backdrop_image.clone()
+    let pal = resolve_palette(card.theme, card.paper_color, "", "", card.highlight_color)
+    let bg_col = parse_hex_color(card.backdrop_color) ?? ui.Color.srgb(20u8, 25u8, 40u8, 1.0)
+    let chrome = CardChrome {
+        card_paper: pal.paper
         corners: card.corners
+        shadow_radius: card.shadow_radius
+        allow_bleed: true
     }
 
-    ReadyCard { laid: move laid, paper, scale, scroll_range_css, backdrop_slot, look }
+    ReadyCard {
+        laid: move laid
+        paper
+        scale
+        scroll_range_css
+        backdrop_slot
+        backdrop_mode: card.backdrop_mode
+        backdrop_color: bg_col
+        chrome
+        highlight_color: resolve_tweet_highlight(card.highlight_color, pal)
+    }
 }
 
 pub fn ReadyCard.draw(
@@ -151,78 +164,59 @@ pub fn ReadyCard.draw(
     scroll_vel: f32,
     pin_author: bool,
     highlight_progress: f32,
-    highlight_color: ui.Color,
     mut stage: bloodshot.Stage,
     mut v: ui.View<bloodshot.PreviewMsg>,
 ) {
-    if rc.backdrop_slot > 0u32 {
+    if rc.backdrop_mode == .Image && rc.backdrop_slot > 0u32 {
         stage.image(rc.backdrop_slot, stage.canvas, 1.0)
     }
     let clamped = std.num.clamp<f32>(scroll_frac, 0.0, 1.0)
     let scroll_css = rc.scroll_range_css * clamped
     let more_below = scroll_css + rc.paper.h / rc.scale < rc.laid.height - 3.0
     let px_scale = stage.output.scale.factor().to_f32()
-    // Tasteful 90-degree editorial shutter on UI text scrolls, capped at 26 px so fast whip
-    // scrolls glide smoothly at 25 fps without smearing into unreadable vertical bars.
     let raw_blur = -scroll_vel * rc.scroll_range_css * rc.scale * px_scale * 0.28
     let blur_px = std.num.clamp<f32>(raw_blur, -26.0, 26.0)
-    rc.look.paint_card(mut stage, mut v, rc.paper, 1.0, more_below, blur_px) { mut stage, mut v =>
-        rc.laid.draw(mut stage, mut v, icons, "tweet", rc.paper, scroll_css, rc.scale, highlight_progress, highlight_color)
+    rc.chrome.paint_card(mut stage, mut v, rc.paper, 1.0, more_below, blur_px) { mut stage, mut v =>
+        rc.laid.draw(mut stage, mut v, icons, "tweet", rc.paper, scroll_css, rc.scale, highlight_progress, rc.highlight_color)
     }
-    // Optional pinned author header in a clean separate flat layer above the scrolling content.
-    if pin_author && scroll_css > 4.0 {
+    if pin_author && scroll_css > 0.01 {
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
         stage.bleed_begin(v)
-        rc.laid.draw_pinned_header(mut stage, mut v, icons, "tweet", rc.paper, rc.scale)
+        rc.laid.draw_pinned_header(mut stage, mut v, icons, "tweet", rc.paper, rc.scale, rc.chrome.card_paper)
         stage.bleed_end(v)
-        stage.layer_effect(rc.look.rounded_mask(stage, rc.paper))
+        stage.layer_effect(rc.chrome.rounded_mask(stage, rc.paper))
         stage.layer_end(v)
     }
 }
 
-/// Parse standard key=value control lines via Bloodshot `FilmParams`.
-pub fn parse_controls(mut p: bloodshot.FilmParams) -> TweetCard fails { bloodshot.Error } {
-    let url = p.text(bloodshot.TextParam { name: "url", initial: "", max_bytes: 256, help: "Tweet URL or ID" })?
-    let box_width = p.float(bloodshot.FloatParam { name: "box_width", domain: .Look, initial: 1360.0, min: 360.0, max: 1900.0, unit: "px" })?
-    let text_size = p.float(bloodshot.FloatParam { name: "text_size", domain: .Look, initial: 40.0, min: 18.0, max: 80.0, unit: "px" })?
-    let max_height = p.float(bloodshot.FloatParam { name: "max_height", domain: .Look, initial: 846.0, min: 180.0, max: 1060.0, unit: "px" })?
-    let pos_x = p.float(bloodshot.FloatParam { name: "pos_x", domain: .Look, initial: 0.0, min: -960.0, max: 960.0, unit: "px" })?
-    let pos_y = p.float(bloodshot.FloatParam { name: "pos_y", domain: .Look, initial: -90.0, min: -540.0, max: 540.0, unit: "px" })?
-    let corners = p.float(bloodshot.FloatParam { name: "corners", domain: .Look, initial: 18.0, min: 0.0, max: 48.0, unit: "px" })?
-    let backdrop = p.text(bloodshot.TextParam { name: "backdrop", initial: "clear", max_bytes: 32 })?
-    let backdrop_image = p.text(bloodshot.TextParam { name: "backdrop_image", initial: "", max_bytes: 512 })?
-    let quote = p.boolean(bloodshot.BoolParam { name: "include_quoted_tweet", initial: true })?
-    let full_quote = p.boolean(bloodshot.BoolParam { name: "full_quote", initial: false })?
-    let pin_author = p.boolean(bloodshot.BoolParam { name: "pin_author", initial: false })?
-    let picture = p.boolean(bloodshot.BoolParam { name: "include_picture", initial: true })?
-    let note = p.boolean(bloodshot.BoolParam { name: "include_community_note", initial: true })?
-    let views = p.boolean(bloodshot.BoolParam { name: "show_view_metrics", initial: true })?
-    let scroll = p.float(bloodshot.FloatParam { name: "scroll", domain: .Edit, initial: 0.0, min: 0.0, max: 1.0 })?
-    let scroll_vel = p.float(bloodshot.FloatParam { name: "scroll_vel", domain: .Edit, initial: 0.0, min: -10.0, max: 10.0 })?
-    let highlight_phrase = p.text(bloodshot.TextParam { name: "highlight_phrase", initial: "", max_bytes: 512 })?
-    let highlight_progress = p.float(bloodshot.FloatParam { name: "highlight_progress", domain: .Edit, initial: 1.0, min: 0.0, max: 1.0 })?
-    let highlight_accent = p.float(bloodshot.FloatParam { name: "highlight_accent", domain: .Look, initial: 0.0, min: 0.0, max: 3.0 })?
-
+/// Parse `TweetCard` controls directly from the single `stock_plugins()` schema (zero drift).
+pub fn parse_tweet_controls(mut p: bloodshot.FilmParams) -> TweetCard fails { bloodshot.Error } {
+    let pdef = stock_plugin_by_kind("tweet")?
+    let backdrop_idx = param_choice_i32(pdef, mut p, "backdrop")?
     TweetCard {
-        url
-        box_width: box_width.to_f32()
-        text_size: text_size.to_f32()
-        max_height: max_height.to_f32()
-        pos_x: pos_x.to_f32()
-        pos_y: pos_y.to_f32()
-        corners: corners.to_f32()
-        backdrop_mode: if backdrop == "image" || backdrop == "2" { .Image } else if backdrop == "color" || backdrop == "1" { .Color } else { .Clear }
-        backdrop_image
-        include_quoted_tweet: quote
-        full_quote
-        pin_author
-        include_picture: picture
-        include_community_note: note
-        show_view_metrics: views
-        scroll: scroll.to_f32()
-        scroll_vel: scroll_vel.to_f32()
-        highlight_phrase
-        highlight_progress: highlight_progress.to_f32()
-        highlight_accent: highlight_accent.to_i32()
+        url: param_str(pdef, mut p, "url")?
+        box_width: param_f32(pdef, mut p, "box_width")?
+        text_size: param_f32(pdef, mut p, "text_size")?
+        max_height: param_f32(pdef, mut p, "max_height")?
+        pos_x: param_f32(pdef, mut p, "pos_x")?
+        pos_y: param_f32(pdef, mut p, "pos_y")?
+        corners: param_f32(pdef, mut p, "corners")?
+        theme: param_choice_i32(pdef, mut p, "theme")?
+        paper_color: param_str(pdef, mut p, "paper_color")?
+        shadow_radius: param_f32(pdef, mut p, "shadow_radius")?
+        backdrop_mode: if backdrop_idx == 2i32 { .Image } else if backdrop_idx == 1i32 { .Color } else { .Clear }
+        backdrop_color: param_str(pdef, mut p, "backdrop_color")?
+        backdrop_image: param_str(pdef, mut p, "backdrop_image")?
+        include_quoted_tweet: param_bool(pdef, mut p, "include_quoted_tweet")?
+        full_quote: param_bool(pdef, mut p, "full_quote")?
+        pin_author: param_bool(pdef, mut p, "pin_author")?
+        include_picture: param_bool(pdef, mut p, "include_picture")?
+        include_community_note: param_bool(pdef, mut p, "include_community_note")?
+        show_view_metrics: param_bool(pdef, mut p, "show_view_metrics")?
+        scroll: param_f32(pdef, mut p, "scroll")?
+        scroll_vel: param_vel_f32(mut p, "scroll")?
+        highlight_phrase: param_str(pdef, mut p, "highlight_phrase")?
+        highlight_progress: param_f32(pdef, mut p, "highlight_progress")?
+        highlight_color: param_str(pdef, mut p, "highlight_color")?
     }
 }

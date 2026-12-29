@@ -1,13 +1,22 @@
-/// Layer 2: Show Look tokens and card chrome.
+/// Layer 2: Parameterised show `Look`, generic neutral palettes, hex token overrides,
+/// central font-slot registry, and shared card chrome.
 /// All design coordinates are 1920x1080 logical points (4K scales 2x automatically).
 namespace design
 
 pub const FRAME_W: f32 = 1920.0
 pub const FRAME_H: f32 = 1080.0
+
+/// Central font-slot registry so stock primitives and channel extensions never collide:
+///   16..=31 reserved for stock `tweet` + `design` (16=CHIRP, 17=CHIRP_BOLD, 18=DISPLAY_FONT)
+///   32..=63 available for downstream show extensions (custom operator/brand typefaces)
+pub const STOCK_FONT_SLOT_START: u8 = 16u8
 pub const DISPLAY_FONT: u8 = 18u8
+pub const STOCK_FONT_SLOT_END: u8 = 31u8
+pub const SHOW_FONT_SLOT_START: u8 = 32u8
+
 priv const FADE_PX: f32 = 34.0
 
-/// Generic surface and accent tokens; show packages override these with brand colours.
+/// Generic surface and accent tokens; private shows supply their own brand colours via `Look`.
 @derive(Copy)
 pub struct Palette {
     pub paper: ui.Color
@@ -19,109 +28,248 @@ pub struct Palette {
     pub highlight: ui.Color
 }
 
-pub fn palette_by_index(idx: i32) -> Palette {
+/// Three clean generic neutral presets (zero show-specific colours hardcoded in the public library):
+///   0 = Light Paper, 1 = Warm Paper, 2 = Dark Slate
+pub fn neutral_palette(idx: i32) -> Palette {
     if idx == 1i32 {
-        // Warm editorial cream
+        // Warm paper
         Palette {
-            paper: ui.Color.srgb(255u8, 249u8, 233u8, 1.0)
-            ink: ui.Color.srgb(12u8, 11u8, 29u8, 1.0)
-            quiet: ui.Color.srgb(88u8, 92u8, 110u8, 1.0)
-            rule: ui.Color.srgb(218u8, 212u8, 196u8, 1.0)
-            accent: ui.Color.srgb(34u8, 64u8, 220u8, 1.0)
+            paper: ui.Color.srgb(248u8, 244u8, 234u8, 1.0)
+            ink: ui.Color.srgb(20u8, 22u8, 28u8, 1.0)
+            quiet: ui.Color.srgb(96u8, 98u8, 108u8, 1.0)
+            rule: ui.Color.srgb(218u8, 212u8, 200u8, 1.0)
+            accent: ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
             accent_ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-            highlight: ui.Color.srgb(202u8, 255u8, 56u8, 1.0)
+            highlight: ui.Color.srgb(250u8, 204u8, 21u8, 1.0)
         }
     } else if idx == 2i32 {
-        // Deep dark slate
+        // Dark slate
         Palette {
-            paper: ui.Color.srgb(16u8, 20u8, 32u8, 1.0)
-            ink: ui.Color.srgb(245u8, 247u8, 252u8, 1.0)
+            paper: ui.Color.srgb(18u8, 22u8, 32u8, 1.0)
+            ink: ui.Color.srgb(244u8, 246u8, 251u8, 1.0)
             quiet: ui.Color.srgb(154u8, 165u8, 186u8, 1.0)
-            rule: ui.Color.srgb(48u8, 56u8, 76u8, 1.0)
-            accent: ui.Color.srgb(202u8, 255u8, 56u8, 1.0)
-            accent_ink: ui.Color.srgb(12u8, 14u8, 22u8, 1.0)
-            highlight: ui.Color.srgb(255u8, 85u8, 44u8, 1.0)
-        }
-    } else if idx == 3i32 {
-        // Electric lime badge
-        Palette {
-            paper: ui.Color.srgb(202u8, 255u8, 56u8, 1.0)
-            ink: ui.Color.srgb(12u8, 11u8, 29u8, 1.0)
-            quiet: ui.Color.srgb(44u8, 50u8, 42u8, 1.0)
-            rule: ui.Color.srgb(166u8, 214u8, 38u8, 1.0)
-            accent: ui.Color.srgb(12u8, 11u8, 29u8, 1.0)
-            accent_ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-            highlight: ui.Color.srgb(255u8, 85u8, 44u8, 1.0)
-        }
-    } else if idx == 4i32 {
-        // Cobalt blue surface
-        Palette {
-            paper: ui.Color.srgb(34u8, 64u8, 220u8, 1.0)
-            ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-            quiet: ui.Color.srgb(208u8, 218u8, 255u8, 1.0)
-            rule: ui.Color.srgb(82u8, 108u8, 236u8, 1.0)
-            accent: ui.Color.srgb(202u8, 255u8, 56u8, 1.0)
-            accent_ink: ui.Color.srgb(12u8, 11u8, 29u8, 1.0)
-            highlight: ui.Color.srgb(255u8, 85u8, 44u8, 1.0)
+            rule: ui.Color.srgb(52u8, 60u8, 78u8, 1.0)
+            accent: ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+            accent_ink: ui.Color.srgb(12u8, 15u8, 24u8, 1.0)
+            highlight: ui.Color.srgb(251u8, 191u8, 36u8, 1.0)
         }
     } else {
-        // Clean crisp white paper (default)
+        // Clean white paper (default)
         Palette {
             paper: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
             ink: ui.Color.srgb(15u8, 20u8, 25u8, 1.0)
             quiet: ui.Color.srgb(83u8, 100u8, 113u8, 1.0)
             rule: ui.Color.srgb(207u8, 217u8, 222u8, 1.0)
-            accent: ui.Color.srgb(34u8, 64u8, 220u8, 1.0)
+            accent: ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
             accent_ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-            highlight: ui.Color.srgb(255u8, 85u8, 44u8, 1.0)
+            highlight: ui.Color.srgb(250u8, 204u8, 21u8, 1.0)
         }
     }
 }
 
-pub fn accent_by_index(idx: i32) -> (ui.Color, ui.Color) {
+pub fn neutral_accent(idx: i32) -> (ui.Color, ui.Color) {
     if idx == 1i32 {
-        (ui.Color.srgb(202u8, 255u8, 56u8, 1.0), ui.Color.srgb(12u8, 11u8, 29u8, 1.0))
+        (ui.Color.srgb(245u8, 158u8, 11u8, 1.0), ui.Color.srgb(15u8, 20u8, 25u8, 1.0))
     } else if idx == 2i32 {
-        (ui.Color.srgb(255u8, 85u8, 44u8, 1.0), ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        (ui.Color.srgb(239u8, 68u8, 68u8, 1.0), ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
     } else {
-        (ui.Color.srgb(34u8, 64u8, 220u8, 1.0), ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        (ui.Color.srgb(37u8, 99u8, 235u8, 1.0), ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
     }
 }
 
-/// Build font table including optional Display font (`Display.ttf`/`Display.otf`,
-/// `LeagueSpartan-ExtraBold.ttf`, or `Chirp-Bold.woff2` fallback).
-pub fn design_fonts(fonts_dir: str) -> Vec<bloodshot.FontSpec> needs { std.sys.Fs } {
-    let regular = "$fonts_dir/Chirp-Regular.woff2"
-    let bold = "$fonts_dir/Chirp-Bold.woff2"
-    let display_ttf = "$fonts_dir/Display.ttf"
-    let display_otf = "$fonts_dir/Display.otf"
-    let spartan = "$fonts_dir/LeagueSpartan-ExtraBold.ttf"
-    let display = if std.sys.Fs.exists(display_ttf) ?? false {
-        display_ttf
-    } else if std.sys.Fs.exists(display_otf) ?? false {
-        display_otf
-    } else if std.sys.Fs.exists(spartan) ?? false {
-        spartan
+priv fn hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i32() }
+    else { -1i32 }
+}
+
+/// Parse `#RRGGBB` or `#RRGGBBAA` into an sRGB `ui.Color`.
+pub fn parse_hex_color(raw: str) -> Option<ui.Color> {
+    let s = raw.trim()
+    if s.len() != 7 && s.len() != 9 { return .None }
+    if s.byte(0) != 35u8 { return .None }
+    let r0 = hex_nibble(s.byte(1)); let r1 = hex_nibble(s.byte(2))
+    let g0 = hex_nibble(s.byte(3)); let g1 = hex_nibble(s.byte(4))
+    let b0 = hex_nibble(s.byte(5)); let b1 = hex_nibble(s.byte(6))
+    if r0 < 0i32 || r1 < 0i32 || g0 < 0i32 || g1 < 0i32 || b0 < 0i32 || b1 < 0i32 { return .None }
+    let a: f32 = if s.len() == 9 {
+        let a0 = hex_nibble(s.byte(7)); let a1 = hex_nibble(s.byte(8))
+        if a0 < 0i32 || a1 < 0i32 { return .None }
+        (a0 * 16i32 + a1).to_f32() / 255.0
     } else {
-        bold.clone()
+        1.0
     }
+    .Some(ui.Color.srgb((r0 * 16i32 + r1).to_u8(), (g0 * 16i32 + g1).to_u8(), (b0 * 16i32 + b1).to_u8(), a))
+}
+
+priv fn hex_digit(n: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let i = (n & 15u8).to_u64()
+    digits[i..(i + 1)].clone()
+}
+
+/// Format an `ui.Color` (linear floats from `ui.Color.srgb`) back into `#RRGGBB`.
+priv fn linear_to_srgb_byte(c: f32) -> u8 {
+    let v = std.num.clamp<f32>(c, 0.0, 1.0)
+    let s = if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 }
+    (std.num.clamp<f32>(s, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+pub fn format_hex_color(c: ui.Color) -> str {
+    let r = linear_to_srgb_byte(c.r)
+    let g = linear_to_srgb_byte(c.g)
+    let b = linear_to_srgb_byte(c.b)
+    "#${hex_digit(r >> 4u8)}${hex_digit(r & 15u8)}${hex_digit(g >> 4u8)}${hex_digit(g & 15u8)}${hex_digit(b >> 4u8)}${hex_digit(b & 15u8)}"
+}
+
+pub fn contrasting_ink(bg: ui.Color) -> ui.Color {
+    let luma = 0.2126 * bg.r + 0.7152 * bg.g + 0.0722 * bg.b
+    if luma > 0.36 {
+        ui.Color.srgb(12u8, 14u8, 22u8, 1.0)
+    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    }
+}
+
+pub fn resolve_palette(
+    theme: i32,
+    paper_hex: str,
+    ink_hex: str,
+    accent_hex: str,
+    highlight_hex: str,
+) -> Palette {
+    let base = neutral_palette(theme)
+    let paper = parse_hex_color(paper_hex) ?? base.paper
+    let ink = parse_hex_color(ink_hex) ?? base.ink
+    let accent = parse_hex_color(accent_hex) ?? base.accent
+    let accent_ink = if parse_hex_color(accent_hex).is_some() { contrasting_ink(accent) } else { base.accent_ink }
+    let highlight = parse_hex_color(highlight_hex) ?? base.highlight
+    Palette { paper, ink, accent, accent_ink, highlight, ..base }
+}
+
+pub fn resolve_accent(accent_idx: i32, accent_hex: str) -> (ui.Color, ui.Color) {
+    match parse_hex_color(accent_hex) {
+        .Some(c) => (c, contrasting_ink(c))
+        .None => neutral_accent(accent_idx)
+    }
+}
+
+/// Backdrop configuration for cards and shows. Transparent by default.
+pub enum Backdrop {
+    Clear
+    Color { color: ui.Color }
+    Image { path: str }
+}
+
+@derive(Copy, Eq)
+pub enum BackdropMode {
+    Clear
+    Color
+    Image
+}
+
+/// Default card geometry in 1920x1080 logical points.
+@derive(Copy)
+pub struct CardMetrics {
+    pub box_width: f32 = 1360.0
+    pub text_size: f32 = 40.0
+    pub max_height: f32 = 846.0
+    pub pos_x: f32 = 0.0
+    pub pos_y: f32 = -90.0
+    pub corners: f32 = 18.0
+    pub shadow_radius: f32 = 18.0
+}
+
+/// Optional show-provided speaker sticker art & anchor geometry (zero show pixels in `bloodshot-fusion`).
+pub struct StickerSpec {
+    pub image_path: str = ""
+    pub left_center_x: f32 = 960.0
+    pub left_center_y: f32 = 540.0
+    pub right_center_x: f32 = 960.0
+    pub right_center_y: f32 = 540.0
+    pub name_ink: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub handle_ink: ui.Color = ui.Color.srgb(250u8, 204u8, 21u8, 1.0)
+    pub tilt_deg: f32 = 3.0
+}
+
+/// Reading-pace policy enforced by `Show` when placing text-heavy cards.
+@derive(Copy)
+pub struct ReadingPolicy {
+    pub words_per_second: f64 = 4.5
+    pub max_words_per_second: f64 = 8.0
+    pub min_seconds: f64 = 3.0
+    pub max_seconds: f64 = 15.0
+}
+
+pub fn ReadingPolicy.recommended_seconds(rp: ReadingPolicy, words: u64) -> f64 {
+    if words == 0 { return rp.min_seconds }
+    std.num.clamp<f64>(words.to_f64() / rp.words_per_second, rp.min_seconds, rp.max_seconds)
+}
+
+/// Complete show `Look`: defined once in a channel repository and passed to `resolve.Show`.
+pub struct Look {
+    pub name: str = "Default"
+    pub fonts_dir: str = ""
+    pub display_font: str = ""
+    pub posts_dir: str = ""
+    pub backdrop: Backdrop = .Clear
+    pub palette: Palette = neutral_palette(0i32)
+    pub editorial_paper: ui.Color = ui.Color.srgb(248u8, 244u8, 234u8, 1.0)
+    pub card: CardMetrics = CardMetrics {}
+    pub speaker_sticker: Option<StickerSpec> = .None
+    pub reading: ReadingPolicy = ReadingPolicy {}
+}
+
+/// Build the stock font table for slots `16..=18`.
+/// Uses explicit `display_font_path` when provided; otherwise checks `Display.ttf`, `Display.otf`,
+/// or `Chirp-Bold.woff2` inside `fonts_dir` (no show-specific font filenames hardcoded here).
+pub fn design_fonts(fonts_dir: str, display_font_path: str) -> Vec<bloodshot.FontSpec> needs { std.sys.Fs } {
     let out: Vec<bloodshot.FontSpec> = []
-    if std.sys.Fs.exists(regular) ?? false {
-        out.push(bloodshot.FontSpec { slot: tweet.CHIRP, spec: regular })
+    let regular = if fonts_dir.is_empty() { "" } else { "$fonts_dir/Chirp-Regular.woff2" }
+    let bold = if fonts_dir.is_empty() { "" } else { "$fonts_dir/Chirp-Bold.woff2" }
+    if !regular.is_empty() && (std.sys.Fs.exists(regular) ?? false) {
+        out.push(bloodshot.FontSpec { slot: tweet.CHIRP, spec: regular.clone() })
     }
-    if std.sys.Fs.exists(bold) ?? false {
-        out.push(bloodshot.FontSpec { slot: tweet.CHIRP_BOLD, spec: bold })
+    if !bold.is_empty() && (std.sys.Fs.exists(bold) ?? false) {
+        out.push(bloodshot.FontSpec { slot: tweet.CHIRP_BOLD, spec: bold.clone() })
     }
-    if std.sys.Fs.exists(display) ?? false {
-        out.push(bloodshot.FontSpec { slot: DISPLAY_FONT, spec: display })
+    let display = if !display_font_path.is_empty() {
+        display_font_path.clone()
+    } else if !fonts_dir.is_empty() && (std.sys.Fs.exists("$fonts_dir/Display.ttf") ?? false) {
+        "$fonts_dir/Display.ttf"
+    } else if !fonts_dir.is_empty() && (std.sys.Fs.exists("$fonts_dir/Display.otf") ?? false) {
+        "$fonts_dir/Display.otf"
+    } else if !bold.is_empty() && (std.sys.Fs.exists(bold) ?? false) {
+        bold.clone()
+    } else {
+        ""
+    }
+    if !display.is_empty() && (std.sys.Fs.exists(display) ?? false) {
+        out.push(bloodshot.FontSpec { slot: DISPLAY_FONT, spec: display.clone() })
+        // Keep body slot 16 populated when Chirp is absent (e.g. non-tweet graphic scenes).
+        if regular.is_empty() || !(std.sys.Fs.exists(regular) ?? false) {
+            out.push(bloodshot.FontSpec { slot: tweet.CHIRP, spec: display.clone() })
+        }
+        if bold.is_empty() || !(std.sys.Fs.exists(bold) ?? false) {
+            out.push(bloodshot.FontSpec { slot: tweet.CHIRP_BOLD, spec: display })
+        }
     }
     out
 }
 
-pub fn register_design_fonts(fonts_dir: str) -> Vec<bloodshot.FontSpec> needs { std.sys.Fs, bloodshot.TextHost } {
-    let fonts = design_fonts(fonts_dir)
+/// Register stock fonts and fail loudly if an explicitly requested font file cannot be registered.
+pub fn register_design_fonts(fonts_dir: str, display_font_path: str) -> Vec<bloodshot.FontSpec>
+    needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error }
+{
+    if !display_font_path.is_empty() && !(std.sys.Fs.exists(display_font_path) ?? false) {
+        fail bloodshot.err(.Io, "display font not found: $display_font_path")
+    }
+    let fonts = design_fonts(fonts_dir, display_font_path)
     for f in fonts {
-        let _ = bloodshot.register_font_file(f.spec, f.slot)
+        if !bloodshot.register_font_file(f.spec, f.slot) {
+            fail bloodshot.err(.Io, "failed to register font ${f.spec} into slot ${f.slot}")
+        }
     }
     fonts
 }
@@ -137,24 +285,21 @@ pub fn select_mip(mips: tweet.MipSet, dst_w_pt: f32, px_scale: f32) -> u32 {
     }
 }
 
-@derive(Copy, Eq)
-pub enum BackdropMode {
-    Clear
-    Color
-    Image
-}
-
-pub struct Look {
-    pub backdrop_mode: BackdropMode = .Clear
-    pub backdrop_image: str = ""
-    pub backdrop_color: ui.Color = ui.Color.srgb(34u8, 64u8, 220u8, 1.0)
+/// Card surface chrome used by `paint_card`.
+@derive(Copy)
+pub struct CardChrome {
     pub card_paper: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
     pub corners: f32 = 18.0
     pub shadow_radius: f32 = 18.0
+    /// Enable `stage.bleed_begin` only for scrolling cards (Tweet, Passage) so non-scrolling cards
+    /// retain Bloodshot's overflow verifier diagnostics.
+    pub allow_bleed: bool = false
+    /// Optional numeric key tag so multiple cards in the same frame never share Bloodshot panel IDs.
+    pub key_id: u32 = 0u32
 }
 
-pub fn Look.paint_card(
-    look: Look,
+pub fn CardChrome.paint_card(
+    chrome: CardChrome,
     mut stage: bloodshot.Stage,
     mut v: ui.View<bloodshot.PreviewMsg>,
     card: ui.Rect,
@@ -163,15 +308,15 @@ pub fn Look.paint_card(
     scroll_blur_px: f32,
     content: (mut bloodshot.Stage, mut ui.View<bloodshot.PreviewMsg>) -> (),
 ) {
-    // Subtle drop shadow behind the card when composited over camera or dots.
-    if look.shadow_radius > 0.0 {
+    let k = if chrome.key_id == 0u32 { "" } else { "-${chrome.key_id}" }
+    if chrome.shadow_radius > 0.0 {
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
-        let _ = bloodshot.draw_panel(mut v, "shadow-base", card, bloodshot.PanelSpec {
-            radius: look.corners
-            fill: look.card_paper
+        let _ = bloodshot.draw_panel(mut v, "shadow-base$k", card, bloodshot.PanelSpec {
+            radius: chrome.corners
+            fill: chrome.card_paper
         })
         stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
-            radius_px: look.shadow_radius
+            radius_px: chrome.shadow_radius
             spread_px: 0.0
             dx_px: 0.0
             dy_px: 8.0
@@ -182,29 +327,28 @@ pub fn Look.paint_card(
 
     // Layer 2: Opaque rounded card paper (flat layer — Bloodshot layers do not nest).
     stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
-    let _ = bloodshot.draw_panel(mut v, "paper", card, bloodshot.PanelSpec {
-        radius: look.corners
-        fill: look.card_paper
+    let _ = bloodshot.draw_panel(mut v, "paper$k", card, bloodshot.PanelSpec {
+        radius: chrome.corners
+        fill: chrome.card_paper
     })
     stage.layer_end(v)
 
-    // Layer 3: Tweet content in one flat layer. When scrolling, DirectionalBlur runs first and
-    // RoundedBox mask runs second so BOTH text and blur tails clip cleanly inside the card corners.
+    // Layer 3: Card content clipped to rounded box (with optional directional scroll blur).
     stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
-    stage.bleed_begin(v)
+    if chrome.allow_bleed { stage.bleed_begin(v) }
     content(mut stage, mut v)
-    stage.bleed_end(v)
+    if chrome.allow_bleed { stage.bleed_end(v) }
     if scroll_blur_px.abs() >= 0.5 {
         stage.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(
             bloodshot.gpu.DirectionalBlur.from_velocity(0.0, scroll_blur_px, 1.0)
         ))
     }
-    stage.layer_effect(look.rounded_mask(stage, card))
+    stage.layer_effect(chrome.rounded_mask(stage, card))
     stage.layer_end(v)
 
-    // Soft bottom fade cue when content continues below the card window.
+    // Soft bottom fade cue when scrollable content continues below the card window.
     if more_below {
-        let clear = ui.Color { a: 0.0, ..look.card_paper }
+        let clear = ui.Color { a: 0.0, ..chrome.card_paper }
         let y = card.y + card.h - FADE_PX
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
         stage.fill_quad_gradient(
@@ -214,18 +358,18 @@ pub fn Look.paint_card(
                 ui.canvas.Pt.new(card.x + card.w, y + FADE_PX),
                 ui.canvas.Pt.new(card.x, y + FADE_PX),
             ],
-            [clear, clear, look.card_paper, look.card_paper],
+            [clear, clear, chrome.card_paper, chrome.card_paper],
         )
-        stage.layer_effect(look.rounded_mask(stage, card))
+        stage.layer_effect(chrome.rounded_mask(stage, card))
         stage.layer_end(v)
     }
 }
 
-pub fn Look.rounded_mask(look: Look, stage: bloodshot.Stage, card: ui.Rect) -> bloodshot.gpu.LayerEffect {
+pub fn CardChrome.rounded_mask(chrome: CardChrome, stage: bloodshot.Stage, card: ui.Rect) -> bloodshot.gpu.LayerEffect {
     let px = stage.output.scale.factor().to_f32()
     bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
         shape: .RoundedBox
-        corner_radius_px: look.corners * px
+        corner_radius_px: chrome.corners * px
         center_x_px: (card.x + card.w * 0.5) * px
         center_y_px: (card.y + card.h * 0.5) * px
         half_width_px: card.w * 0.5 * px
