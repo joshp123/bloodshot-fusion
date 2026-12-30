@@ -1270,6 +1270,7 @@ priv fn Moment.place_thing(
                 reveal: .Some(Cue.glide(0.0, 0.35))
             })?
         }
+        let note_track = if cm.overlay_arrows.is_empty() { ov_track } else { ov_track + 1u32 }
         for ni in 0..cm.overlay_notes.len() {
             let on = cm.overlay_notes[ni]
             let rem_s = std.num.max<f64>(1.2, dur_s - on.offset_s)
@@ -1279,7 +1280,7 @@ priv fn Moment.place_thing(
                 name: on.head.clone()
                 at: At.seconds(tl_s + on.offset_s)
                 seconds: rem_s
-                track: ov_track
+                track: note_track
                 text: on.head.clone()
                 subtext: on.rest.clone()
                 role: 0i32
