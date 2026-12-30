@@ -1,10 +1,9 @@
 /// Layer 2 Picture / Screenshot Card primitive (`BF Picture`).
 /// Displays any photo or UI screenshot inside the shared rounded card chrome with:
 /// - Linear-light Lanczos5 mipmaps (never aliases at any width/zoom)
-/// - Keyframeable Pan & Zoom (`zoom`, `pan_x`, `pan_y`)
-/// - Image-locked Highlight / Callout (`target_x`, `target_y`, `target_w`, `target_h` in 0..1
-///   normalized image coordinates so resizing, moving, zooming, or panning keeps the highlight
-///   locked onto the exact pixels it marks).
+/// - Keyframeable Pan & Zoom (`zoom`, `pan_x`, `pan_y`) AND named `push_in_target` + `push_in` (via Vision OCR)
+/// - Unified OCR word/passage/section highlighter (`highlight_phrase`) matching the TweetCard highlighter
+///   via Multiply blending, plus legacy manual image-locked highlight rects (`highlight_on`, `target_*`).
 namespace design
 
 pub struct PictureCard {
@@ -19,8 +18,14 @@ pub struct PictureCard {
     pub zoom: f32 = 1.0
     pub pan_x: f32 = 0.5
     pub pan_y: f32 = 0.5
+    /// Optional named place(s) to push into (e.g. `Launch Plan` or `@picture || Launch Plan`).
+    pub push_in_target: str = ""
+    pub push_in: f32 = 0.0
     pub title: str = ""
     pub credit: str = ""
+    /// Optional OCR word/passage/section highlight(s), separated by ` || `, drawn in the unified highlighter style.
+    pub highlight_phrase: str = ""
+    pub highlight_color: str = ""
     pub theme: i32 = 0i32
     pub paper_color: str = ""
     pub ink_color: str = ""
@@ -50,8 +55,12 @@ pub fn parse_picture_controls(mut p: bloodshot.FilmParams) -> PictureCard fails 
         zoom: param_f32(pdef, mut p, "zoom")?
         pan_x: param_f32(pdef, mut p, "pan_x")?
         pan_y: param_f32(pdef, mut p, "pan_y")?
+        push_in_target: param_str(pdef, mut p, "push_in_target")?
+        push_in: param_f32(pdef, mut p, "push_in")?
         title: param_str(pdef, mut p, "title")?
         credit: param_str(pdef, mut p, "credit")?
+        highlight_phrase: param_str(pdef, mut p, "highlight_phrase")?
+        highlight_color: param_str(pdef, mut p, "highlight_color")?
         theme: param_choice_i32(pdef, mut p, "theme")?
         paper_color: param_str(pdef, mut p, "paper_color")?
         ink_color: param_str(pdef, mut p, "ink_color")?
@@ -68,19 +77,132 @@ pub fn parse_picture_controls(mut p: bloodshot.FilmParams) -> PictureCard fails 
     }
 }
 
+@derive(Copy)
+pub struct PicOcrHighlight {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub frac_lo: f32
+    pub frac_hi: f32
+    pub group: u32
+}
+
+@derive(Copy)
+pub struct PicPushStop {
+    pub zoom: f32
+    pub pan_x: f32
+    pub pan_y: f32
+}
+
 pub struct ReadyPicture {
     pub card: PictureCard
     pub mips: tweet.MipSet
     pub highlight_label_w: f32
     pub title_w: f32
     pub credit_w: f32
+    pub ocr_highlights: Vec<PicOcrHighlight> = []
+    pub ocr_group_count: u32 = 0u32
+    pub push_stops: Vec<PicPushStop> = []
 }
 
-pub fn PictureCard.layout(pc: PictureCard, mips: tweet.MipSet) -> ReadyPicture needs { bloodshot.TextHost } {
+priv fn locate_pic_place(doc: tweet.OcrDoc, pl: tweet.PlaceSpec) -> Vec<tweet.OcrBox> {
+    match pl {
+        .Words { text } => doc.locate_words(text)
+        .Passage { first, last } => doc.locate_passage(first, last)
+        .Section { name } => doc.locate_section(name)
+        _ => []
+    }
+}
+
+pub fn PictureCard.layout(pc: PictureCard, mips: tweet.MipSet) -> ReadyPicture needs { bloodshot.TextHost, tweet.MipHost } {
     let highlight_label_w = if pc.highlight_label.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.highlight_label, 24.0, DISPLAY_FONT) }
     let title_w = if pc.title.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.title, 28.0, DISPLAY_FONT) }
     let credit_w = if pc.credit.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.credit, 20.0, tweet.CHIRP) }
-    ReadyPicture { card: pc.clone(), mips, highlight_label_w, title_w, credit_w }
+
+    let hl_places = tweet.parse_place_list(pc.highlight_phrase)
+    let push_places = tweet.parse_place_list(pc.push_in_target)
+    let ocr_highlights: Vec<PicOcrHighlight> = []
+    let push_stops: Vec<PicPushStop> = []
+
+    if (!hl_places.is_empty() || !push_places.is_empty()) && !pc.image_path.is_empty() {
+        let doc = (try tweet.ocr_image(pc.image_path)).ok() ?? tweet.OcrDoc { lines: [] }
+        for g in 0..hl_places.len() {
+            let boxes = locate_pic_place(doc, hl_places[g])
+            if boxes.is_empty() { continue }
+            let pitch = doc.line_pitch(boxes)
+            let total_w: f32 = 0.0
+            for b in boxes { total_w += std.num.max<f32>(0.001, b.w) }
+            let acc: f32 = 0.0
+            for b in boxes {
+                let cy = b.y + b.h * 0.5
+                let hh = if pitch > 0.0 { pitch * 0.92 } else { b.h * 1.18 }
+                let w_norm = std.num.max<f32>(0.001, b.w)
+                ocr_highlights.push(PicOcrHighlight {
+                    x: std.num.max<f32>(0.0, b.x - 0.004)
+                    y: std.num.max<f32>(0.0, cy - hh * 0.5)
+                    w: std.num.min<f32>(1.0, b.w + 0.008)
+                    h: hh
+                    frac_lo: acc / total_w
+                    frac_hi: (acc + w_norm) / total_w
+                    group: g.to_u32()
+                })
+                acc += w_norm
+            }
+        }
+        if !push_places.is_empty() {
+            let starts_rest = (push_places[0] is .Top) || (push_places[0] is .PictureInside)
+            if !starts_rest {
+                push_stops.push(PicPushStop { zoom: 1.0, pan_x: 0.5, pan_y: 0.5 })
+            }
+            for pl in push_places {
+                if (pl is .Top) || (pl is .PictureInside) {
+                    push_stops.push(PicPushStop { zoom: 1.0, pan_x: 0.5, pan_y: 0.5 })
+                } else {
+                    let boxes = locate_pic_place(doc, pl)
+                    if tweet.ocr_union_box(boxes) is .Some(u) {
+                        let z = std.num.clamp<f32>(
+                            std.num.min<f32>(0.55 / std.num.max<f32>(u.w, 0.08), 0.50 / std.num.max<f32>(u.h, 0.08)),
+                            1.35,
+                            4.5,
+                        )
+                        push_stops.push(PicPushStop {
+                            zoom: z
+                            pan_x: std.num.clamp<f32>(u.x + u.w * 0.5, 0.0, 1.0)
+                            pan_y: std.num.clamp<f32>(u.y + u.h * 0.5, 0.0, 1.0)
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    ReadyPicture {
+        card: pc.clone()
+        mips
+        highlight_label_w
+        title_w
+        credit_w
+        ocr_highlights
+        ocr_group_count: hl_places.len().to_u32()
+        push_stops
+    }
+}
+
+priv fn eval_pic_push_stops(stops: Vec<PicPushStop>, progress: f32) -> (f32, f32, f32) {
+    if stops.len() < 2 { return (1.0, 0.5, 0.5) }
+    let u = std.num.clamp<f32>(progress, 0.0, 1.0)
+    let segs = (stops.len() - 1).to_f32()
+    let scaled = u * segs
+    let idx = std.num.min<u64>(scaled.floor().to_u64(), stops.len() - 2)
+    let t = scaled - idx.to_f32()
+    let a = stops[idx]
+    let b = stops[idx + 1]
+    (
+        a.zoom + (b.zoom - a.zoom) * t,
+        a.pan_x + (b.pan_x - a.pan_x) * t,
+        a.pan_y + (b.pan_y - a.pan_y) * t,
+    )
 }
 
 pub fn ReadyPicture.draw(
@@ -90,7 +212,7 @@ pub fn ReadyPicture.draw(
 ) {
     let pc = rp.card
     let mips = rp.mips
-    let pal = resolve_palette(pc.theme, pc.paper_color, pc.ink_color, pc.accent_color, "")
+    let pal = resolve_palette(pc.theme, pc.paper_color, pc.ink_color, pc.accent_color, pc.highlight_color)
     let (acc_col, acc_ink) = resolve_accent(pc.accent, pc.accent_color)
     let full_bleed = pc.fit_mode == 1i32
     let has_header = !full_bleed && (!pc.title.is_empty() || !pc.credit.is_empty())
@@ -121,11 +243,16 @@ pub fn ReadyPicture.draw(
     }
     let view_rect = ui.Rect.new(card.x, card.y + header_h, card.w, card.h - header_h)
 
-    let z = std.num.max<f32>(1.0, pc.zoom)
-    let draw_w = img_fit_w * z
-    let draw_h = img_fit_h * z
-    let raw_x = view_rect.x + view_rect.w * 0.5 - pc.pan_x * draw_w
-    let raw_y = view_rect.y + view_rect.h * 0.5 - pc.pan_y * draw_h
+    let (eff_zoom, eff_pan_x, eff_pan_y) = if pc.push_in > 0.001 && rp.push_stops.len() >= 2 {
+        let (pz, px, py) = eval_pic_push_stops(rp.push_stops, pc.push_in)
+        (std.num.max<f32>(1.0, pc.zoom * pz), px, py)
+    } else {
+        (std.num.max<f32>(1.0, pc.zoom), pc.pan_x, pc.pan_y)
+    }
+    let draw_w = img_fit_w * eff_zoom
+    let draw_h = img_fit_h * eff_zoom
+    let raw_x = view_rect.x + view_rect.w * 0.5 - eff_pan_x * draw_w
+    let raw_y = view_rect.y + view_rect.h * 0.5 - eff_pan_y * draw_h
     let img_x = if draw_w > view_rect.w {
         std.num.clamp<f32>(raw_x, view_rect.x + view_rect.w - draw_w, view_rect.x)
     } else {
@@ -180,7 +307,37 @@ pub fn ReadyPicture.draw(
     stage.layer_effect(chrome.rounded_mask(stage, card))
     stage.layer_end(v)
 
-    // Image-locked highlight/spotlight + optional header bar composited cleanly ON TOP of image layer.
+    // Unified OCR word/passage/section highlights using the exact same Multiply highlighter as TweetCard.
+    if !rp.ocr_highlights.is_empty() && pc.highlight_progress > 0.005 {
+        let hl_col = resolve_tweet_highlight(pc.highlight_color, pal)
+        let mul_col = multiply_highlight_color(hl_col)
+        let n_groups = std.num.max<u32>(1u32, rp.ocr_group_count).to_f32()
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0, blend: .Multiply })
+        stage.bleed_begin(v)
+        for i in 0..rp.ocr_highlights.len() {
+            let oh = rp.ocr_highlights[i]
+            let raw_g = std.num.clamp<f32>(pc.highlight_progress * n_groups - oh.group.to_f32(), 0.0, 1.0)
+            let gp = bloodshot.ease_at(bloodshot.Ease.whip(), raw_g)
+            if gp <= 0.005 { continue }
+            let span = std.num.max<f32>(0.001, oh.frac_hi - oh.frac_lo)
+            let seg_p = std.num.clamp<f32>((gp - oh.frac_lo) / span, 0.0, 1.0)
+            if seg_p <= 0.005 { continue }
+            let r = ui.Rect.new(
+                img_rect.x + oh.x * img_rect.w,
+                img_rect.y + oh.y * img_rect.h,
+                oh.w * img_rect.w * seg_p,
+                oh.h * img_rect.h,
+            )
+            tweet.draw_signed_panel(mut stage, mut v, "pic-ocr-hl-$i", r, bloodshot.PanelSpec {
+                radius: 6.0, fill: mul_col
+            })
+        }
+        stage.bleed_end(v)
+        stage.layer_effect(chrome.rounded_mask(stage, card))
+        stage.layer_end(v)
+    }
+
+    // Legacy manual highlight/spotlight + optional header bar composited cleanly ON TOP of image layer.
     stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
     stage.bleed_begin(v)
     let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(pc.highlight_progress, 0.0, 1.0))
@@ -197,7 +354,6 @@ pub fn ReadyPicture.draw(
             let vy0 = view_rect.y
             let vx1 = view_rect.x + view_rect.w
             let vy1 = view_rect.y + view_rect.h
-            // Tuck scrim 2px behind the 5px highlight border so no square corners peek outside.
             let cx0 = std.num.clamp<f32>(hx + 2.0, vx0, vx1)
             let cy0 = std.num.clamp<f32>(hy + 2.0, vy0, vy1)
             let cx1 = std.num.clamp<f32>(hx + hw - 2.0, vx0, vx1)
@@ -222,7 +378,6 @@ pub fn ReadyPicture.draw(
             let lw = rp.highlight_label_w + 32.0
             let lh: f32 = 42.0
             let lx = std.num.clamp<f32>(hx + hw * 0.5 - lw * 0.5, view_rect.x + 12.0, view_rect.x + view_rect.w - lw - 12.0)
-            // Anchor deterministically from target_y so zooming never flips the label from below to above mid-shot.
             let ly = if pc.target_y < 0.25 {
                 std.num.min<f32>(hy + hh + 12.0, view_rect.y + view_rect.h - lh - 10.0)
             } else {

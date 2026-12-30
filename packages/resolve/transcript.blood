@@ -1,0 +1,408 @@
+/// Diarized word-level transcript loader, spoken-moment matcher, and subtitle/caption generator.
+/// Single source of truth for BOTH `when(speaker, "...")` moments AND captions/SRT subtitles.
+namespace resolve
+
+@derive(std.Json)
+pub struct SpokenWord {
+    pub start: f64
+    pub end: f64
+    pub speaker: str
+    pub word: str
+    pub turn: i64 = 0
+}
+
+@derive(std.Json)
+priv struct TranscriptDoc {
+    pub words: Vec<SpokenWord> = []
+}
+
+/// Matched spoken phrase with exact start/end timestamps from the diarized word stream.
+pub struct SpokenSpan {
+    pub speaker: str
+    pub start_s: f64
+    pub end_s: f64
+    pub stream_start_idx: u64
+    pub stream_end_idx: u64
+}
+
+/// One caption cue derived directly from the diarized transcript.
+pub struct CaptionCue {
+    pub start_s: f64
+    pub end_s: f64
+    pub speaker: str
+    pub lines: Vec<str>
+}
+
+pub struct CaptionOptions {
+    pub max_chars: u64 = 36
+    pub max_lines: u64 = 2
+    pub pause_gap_s: f64 = 1.6
+    pub max_words_before: u64 = 22
+    pub max_words_after: u64 = 26
+    pub spellings: Map<str, str> = Map.new()
+}
+
+pub struct Transcript {
+    pub words: Vec<SpokenWord> = []
+}
+
+pub fn Transcript.from_words(move words: Vec<SpokenWord>) -> Transcript {
+    Transcript { words: move words }
+}
+
+/// Load a diarized word-level `words.json` file (`{ "words": [{ "start", "end", "speaker", "word", "turn" }] }`).
+pub fn Transcript.load_json(path: str) -> Transcript needs { std.sys.Fs } fails { bloodshot.Error } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        _ => fail bloodshot.err(.Io, "cannot read diarized transcript at '$path'")
+    }
+    let doc = try { std.json.decode<TranscriptDoc>(raw)? } catch {
+        _ => fail bloodshot.err(.InvalidInput, "invalid diarized transcript JSON at '$path'")
+    }
+    Transcript { words: doc.words }
+}
+
+priv fn norm_word(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn is_filler(nw: str) -> bool {
+    nw == "um" || nw == "uh" || nw == "mm"
+}
+
+priv fn ascii_eq_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let ly = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+priv fn ends_sentence(w: str) -> bool {
+    let i = w.len()
+    while i > 0 {
+        let b = w.byte(i - 1)
+        // Skip trailing quotes/brackets/spaces.
+        if b == 34u8 || b == 39u8 || b == 41u8 || b == 93u8 || b == 32u8 {
+            i -= 1
+            continue
+        }
+        return b == 46u8 || b == 63u8 || b == 33u8 || b == 58u8
+    }
+    false
+}
+
+/// Filter one speaker's word stream, stripping fillers (`um`, `uh`, `mm`), immediate single-word
+/// repeats within 1.0 s, and immediate two-word stutters (`"what I, what I"`).
+pub fn Transcript.speaker_stream(t: Transcript, speaker: str) -> Vec<SpokenWord> {
+    let out: Vec<SpokenWord> = []
+    let norms: Vec<str> = []
+    for w in t.words {
+        if !ascii_eq_icase(w.speaker, speaker) { continue }
+        let nw = norm_word(w.word)
+        if nw.is_empty() || is_filler(nw) { continue }
+        if !out.is_empty() {
+            let last_idx = out.len() - 1
+            if norms[last_idx] == nw && (w.start - out[last_idx].end) < 1.0 {
+                out[last_idx] = w.clone()
+                norms[last_idx] = nw
+                continue
+            }
+        }
+        out.push(w.clone())
+        norms.push(nw)
+        // Collapse immediate 2-word repeat (`a b a b` -> `a b`).
+        if out.len() >= 4 {
+            let n = out.len()
+            if norms[n - 4] == norms[n - 2] && norms[n - 3] == norms[n - 1] {
+                let keep0 = out[n - 2].clone()
+                let keep1 = out[n - 1].clone()
+                let kn0 = norms[n - 2].clone()
+                let kn1 = norms[n - 1].clone()
+                for _ in 0..4 {
+                    let _ = (try out.pop()).ok()
+                    let _ = (try norms.pop()).ok()
+                }
+                out.push(keep0)
+                out.push(keep1)
+                norms.push(kn0)
+                norms.push(kn1)
+            }
+        }
+    }
+    out
+}
+
+/// Find exact spoken timestamps for `phrase` by `speaker`.
+/// Allows optional intervening `"like"` after the first matched word (matching speech transcripts).
+/// Disambiguates multiple occurrences via `near_s` (closest), or first occurrence at/after `after_s`.
+pub fn Transcript.find_phrase(
+    t: Transcript,
+    speaker: str,
+    phrase: str,
+    after_s: f64 = 0.0,
+    near_s: Option<f64> = .None,
+) -> SpokenSpan fails { bloodshot.Error } {
+    let q: Vec<str> = []
+    for tok in phrase.split(" ") {
+        let nt = norm_word(tok)
+        if !nt.is_empty() { q.push(nt) }
+    }
+    if q.is_empty() {
+        fail bloodshot.err(.InvalidInput, "spoken phrase is empty")
+    }
+    let stream = t.speaker_stream(speaker)
+    let hits: Vec<(u64, u64)> = []
+    for i in 0..stream.len() {
+        let j = i
+        let k: u64 = 0
+        while j < stream.len() && k < q.len() {
+            let tok = norm_word(stream[j].word)
+            if tok == q[k] {
+                k += 1
+                j += 1
+            } else if k > 0 && tok == "like" {
+                j += 1
+            } else {
+                break
+            }
+        }
+        if k == q.len() {
+            hits.push((i, j))
+        }
+    }
+    if hits.is_empty() {
+        fail bloodshot.err(.InvalidInput, "$speaker never says '$phrase'")
+    }
+
+    let chosen: (u64, u64) = if hits.len() == 1 {
+        hits[0]
+    } else if near_s is .Some(target) {
+        let best = hits[0]
+        let best_d = (stream[best.0].start - target).abs()
+        for h in hits {
+            let d = (stream[h.0].start - target).abs()
+            if d < best_d { best = h; best_d = d }
+        }
+        best
+    } else if after_s > 0.0 {
+        let found: Option<(u64, u64)> = .None
+        for h in hits {
+            if stream[h.0].start >= after_s - 0.05 {
+                found = .Some(h)
+                break
+            }
+        }
+        match found {
+            .Some(h) => h
+            .None => fail bloodshot.err(.InvalidInput, "$speaker: '$phrase' not found at or after ${after_s}s")
+        }
+    } else {
+        let times: Vec<str> = []
+        for h in hits { times.push("${stream[h.0].start}s") }
+        fail bloodshot.err(.InvalidInput, "$speaker says '$phrase' ${hits.len()} times at [${std.text.join(times, ", ")}]; pass after_s or near_s")
+    }
+
+    let (si, ei) = chosen
+    SpokenSpan {
+        speaker: speaker.clone()
+        start_s: stream[si].start
+        end_s: stream[ei - 1].end
+        stream_start_idx: si
+        stream_end_idx: ei
+    }
+}
+
+priv fn is_word_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8
+}
+
+priv fn apply_spelling(word: str, spellings: Map<str, str>) -> str {
+    if spellings.is_empty() || word.is_empty() { return word.clone() }
+    let lo: u64 = 0
+    while lo < word.len() && !is_word_char(word.byte(lo)) { lo += 1 }
+    let hi: u64 = word.len()
+    while hi > lo && !is_word_char(word.byte(hi - 1)) { hi -= 1 }
+    let core = word[lo..hi]
+    match spellings.lookup(core) {
+        .Some(rep) => "${word[0..lo]}$rep${word[hi..word.len()]}"
+        .None => word.clone()
+    }
+}
+
+priv fn strip_trailing_comma(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with(",") { t[0..(t.len() - 1)].clone() } else { t }
+}
+
+priv fn wrap_caption_segment(words: Vec<SpokenWord>, opts: CaptionOptions) -> Vec<CaptionCue> {
+    if words.is_empty() { return [] }
+    let line_texts: Vec<str> = []
+    let line_starts: Vec<f64> = []
+    let line_ends: Vec<f64> = []
+
+    let cur = ""
+    let cur_start = words[0].start
+    let cur_end = words[0].end
+    for w in words {
+        let shown = apply_spelling(w.word, opts.spellings)
+        let candidate = if cur.is_empty() { shown.clone() } else { "$cur $shown" }
+        if !cur.is_empty() && candidate.len() > opts.max_chars {
+            line_texts.push(cur.clone())
+            line_starts.push(cur_start)
+            line_ends.push(cur_end)
+            cur = shown
+            cur_start = w.start
+            cur_end = w.end
+        } else {
+            cur = candidate
+            cur_end = w.end
+        }
+    }
+    if !cur.is_empty() {
+        line_texts.push(cur)
+        line_starts.push(cur_start)
+        line_ends.push(cur_end)
+    }
+
+    let cues: Vec<CaptionCue> = []
+    let step = std.num.max<u64>(1, opts.max_lines)
+    let k: u64 = 0
+    while k < line_texts.len() {
+        let end_k = std.num.min<u64>(line_texts.len(), k + step)
+        let ls: Vec<str> = []
+        for idx in k..end_k {
+            let ln = line_texts[idx].clone()
+            if idx + 1 == end_k {
+                ls.push(strip_trailing_comma(ln))
+            } else {
+                ls.push(ln)
+            }
+        }
+        cues.push(CaptionCue {
+            start_s: line_starts[k]
+            end_s: line_ends[end_k - 1]
+            speaker: words[0].speaker.clone()
+            lines: ls
+        })
+        k = end_k
+    }
+    cues
+}
+
+/// Return the caption cue displayed on screen at the moment `speaker` says `phrase`
+/// (matching the sentence-bounded 2-line wrapping logic of the approved review page).
+pub fn Transcript.caption_for_phrase(
+    t: Transcript,
+    speaker: str,
+    phrase: str,
+    opts: CaptionOptions = CaptionOptions {},
+    after_s: f64 = 0.0,
+    near_s: Option<f64> = .None,
+) -> CaptionCue fails { bloodshot.Error } {
+    let span = t.find_phrase(speaker, phrase, after_s, near_s)?
+    let stream = t.speaker_stream(speaker)
+    let i = span.stream_start_idx
+    let j = span.stream_end_idx
+    let a = i
+    while a > 0 && !ends_sentence(stream[a - 1].word) && (stream[a].start - stream[a - 1].end) < opts.pause_gap_s && (i - a) < opts.max_words_before {
+        a -= 1
+    }
+    let b = j
+    while b < stream.len() && !ends_sentence(stream[b - 1].word) && (stream[b].start - stream[b - 1].end) < opts.pause_gap_s && (b - i) < opts.max_words_after {
+        b += 1
+    }
+    let seg: Vec<SpokenWord> = []
+    for idx in a..b { seg.push(stream[idx].clone()) }
+    let cues = wrap_caption_segment(seg, opts)
+    for c in cues {
+        if span.start_s >= c.start_s - 0.001 && span.start_s <= c.end_s + 0.001 {
+            return c.clone()
+        }
+    }
+    if !cues.is_empty() { return cues[0].clone() }
+    CaptionCue { start_s: span.start_s, end_s: span.end_s, speaker: speaker.clone(), lines: [phrase.clone()] }
+}
+
+/// Generate a complete chronological caption track from the diarized transcript.
+pub fn Transcript.generate_captions(t: Transcript, opts: CaptionOptions = CaptionOptions {}) -> Vec<CaptionCue> {
+    let cleaned: Vec<SpokenWord> = []
+    for w in t.words {
+        let nw = norm_word(w.word)
+        if nw.is_empty() || is_filler(nw) { continue }
+        if !cleaned.is_empty() {
+            let last_idx = cleaned.len() - 1
+            if ascii_eq_icase(cleaned[last_idx].speaker, w.speaker)
+                && norm_word(cleaned[last_idx].word) == nw
+                && (w.start - cleaned[last_idx].end) < 1.0
+            {
+                cleaned[last_idx] = w.clone()
+                continue
+            }
+        }
+        cleaned.push(w.clone())
+    }
+    let cues: Vec<CaptionCue> = []
+    let seg: Vec<SpokenWord> = []
+    for w in cleaned {
+        if !seg.is_empty() {
+            let prev = seg[seg.len() - 1]
+            let speaker_changed = !ascii_eq_icase(prev.speaker, w.speaker)
+            let paused = (w.start - prev.end) >= opts.pause_gap_s
+            let sentence_done = ends_sentence(prev.word)
+            if speaker_changed || paused || sentence_done {
+                for c in wrap_caption_segment(seg, opts) { cues.push(c.clone()) }
+                seg.clear()
+            }
+        }
+        seg.push(w.clone())
+    }
+    if !seg.is_empty() {
+        for c in wrap_caption_segment(seg, opts) { cues.push(c.clone()) }
+    }
+    cues
+}
+
+priv fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn pad3(n: u64) -> str {
+    if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+}
+
+priv fn format_srt_time(seconds: f64) -> str {
+    let ms_total = std.num.max<i64>(0, (seconds * 1000.0 + 0.5).to_i64()).to_u64()
+    let ms = ms_total % 1000
+    let s_total = ms_total / 1000
+    let s = s_total % 60
+    let m_total = s_total / 60
+    let m = m_total % 60
+    let h = m_total / 60
+    "${pad2(h)}:${pad2(m)}:${pad2(s)},${pad3(ms)}"
+}
+
+/// Format caption cues as a SubRip (`.srt`) string for Resolve's native Subtitle track.
+pub fn format_srt(cues: Vec<CaptionCue>) -> str {
+    let blocks: Vec<str> = []
+    for i in 0..cues.len() {
+        let c = cues[i]
+        let t0 = format_srt_time(c.start_s)
+        let t1 = format_srt_time(std.num.max<f64>(c.start_s + 0.2, c.end_s))
+        let body = std.text.join(c.lines, "\n")
+        blocks.push("${i + 1}\n$t0 --> $t1\n$body")
+    }
+    "${std.text.join(blocks, "\n\n")}\n"
+}

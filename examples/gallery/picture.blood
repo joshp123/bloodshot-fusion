@@ -7,7 +7,7 @@ priv struct PictureRig {
 }
 
 priv fn build_picture_rig(mut seq: bloodshot.Seq, start_ns: u64, earth: tweet.MipSet) -> PictureRig
-    needs { bloodshot.TextHost }
+    needs { bloodshot.TextHost, tweet.MipHost }
 {
     let zoom = seq.prop("pic.zoom", 0.0)
     zoom.ease_at(mut seq, 1.0, bloodshot.EaseSpan {

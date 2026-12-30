@@ -78,7 +78,7 @@ priv fn paint_tweet(
     let w = std.num.clamp<f32>(rig.wipe.at(stage, sample), 0.0, 1.0)
     let sp = rig.scroll.pose(stage, sample)
     let sc = std.num.clamp<f32>(sp.x, 0.0, 1.0)
-    rig.card.draw(rig.icons, sc, sp.v / 50.0, true, w, mut stage, mut v)
+    rig.card.draw(rig.icons, sc, sp.v / 50.0, true, w, 0.0, mut stage, mut v)
     let control = if sc > 0.02 { "Scroll" } else { "Highlight Wipe" }
     let part = if sc > 0.02 { sc } else { w }
     draw_meter(mut stage, mut v, Meter { key: "tweet", name: "BF Tweet", control, value: pct(part), part })

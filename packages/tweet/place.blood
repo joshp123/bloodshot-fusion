@@ -1,0 +1,178 @@
+/// Named places inside any graphic (`Tweet`, `Picture`, `Passage`, `Chart`, `Page`), plus
+/// human-readable Resolve Inspector encoding and quote-tolerant text span matching.
+namespace tweet
+
+pub enum PlaceSpec {
+    Top
+    Bottom
+    QuotedTweet
+    PictureInside
+    CommunityNote
+    Views
+    Words { text: str }
+    Passage { first: str, last: str }
+    Section { name: str }
+    Bar { name: str }
+    Undecided
+}
+
+pub fn PlaceSpec.top() -> PlaceSpec { .Top }
+pub fn PlaceSpec.bottom() -> PlaceSpec { .Bottom }
+pub fn PlaceSpec.quoted_tweet() -> PlaceSpec { .QuotedTweet }
+pub fn PlaceSpec.picture_inside() -> PlaceSpec { .PictureInside }
+pub fn PlaceSpec.community_note() -> PlaceSpec { .CommunityNote }
+pub fn PlaceSpec.views() -> PlaceSpec { .Views }
+pub fn PlaceSpec.words(text: str) -> PlaceSpec { .Words { text: text.clone() } }
+pub fn PlaceSpec.passage(first: str, last: str) -> PlaceSpec { .Passage { first: first.clone(), last: last.clone() } }
+pub fn PlaceSpec.section(name: str) -> PlaceSpec { .Section { name: name.clone() } }
+pub fn PlaceSpec.bar(name: str) -> PlaceSpec { .Bar { name: name.clone() } }
+
+/// Encode a single `PlaceSpec` into a human-readable Resolve Inspector string.
+pub fn encode_place(p: PlaceSpec) -> str {
+    match p {
+        .Top => "@top"
+        .Bottom => "@bottom"
+        .QuotedTweet => "@quoted_tweet"
+        .PictureInside => "@picture"
+        .CommunityNote => "@community_note"
+        .Views => "@views"
+        .Words { text } => text.clone()
+        .Passage { first, last } => "$first … $last"
+        .Section { name } => "section:$name"
+        .Bar { name } => "bar:$name"
+        .Undecided => ""
+    }
+}
+
+/// Parse one Resolve Inspector place token back into a `PlaceSpec`.
+pub fn parse_place(raw: str) -> Option<PlaceSpec> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if s == "@top" { return .Some(.Top) }
+    if s == "@bottom" { return .Some(.Bottom) }
+    if s == "@quoted_tweet" || s == "@quote" { return .Some(.QuotedTweet) }
+    if s == "@picture" || s == "@picture_inside" { return .Some(.PictureInside) }
+    if s == "@community_note" || s == "@note" { return .Some(.CommunityNote) }
+    if s == "@views" { return .Some(.Views) }
+    if s.starts_with("section:") {
+        let name = s[8..s.len()].trim()
+        if !name.is_empty() { return .Some(.Section { name: name.clone() }) }
+    }
+    if s.starts_with("bar:") {
+        let name = s[4..s.len()].trim()
+        if !name.is_empty() { return .Some(.Bar { name: name.clone() }) }
+    }
+    // Passage delimiter: ` … ` (Unicode ellipsis U+2026) or ` ... ` (three ASCII dots).
+    if (try s.find(" … ")).ok() is .Some(pos) {
+        let a = s[0..pos].trim()
+        let b = s[(pos + 5)..s.len()].trim()
+        if !a.is_empty() && !b.is_empty() {
+            return .Some(.Passage { first: a.clone(), last: b.clone() })
+        }
+    }
+    if (try s.find(" ... ")).ok() is .Some(pos) {
+        let a = s[0..pos].trim()
+        let b = s[(pos + 5)..s.len()].trim()
+        if !a.is_empty() && !b.is_empty() {
+            return .Some(.Passage { first: a.clone(), last: b.clone() })
+        }
+    }
+    .Some(.Words { text: s.clone() })
+}
+
+/// Encode multiple places into one Inspector string separated by ` || `.
+pub fn encode_place_list(places: Vec<PlaceSpec>) -> str {
+    let parts: Vec<str> = []
+    for p in places {
+        let s = encode_place(p)
+        if !s.is_empty() { parts.push(s) }
+    }
+    std.text.join(parts, " || ")
+}
+
+/// Parse a `||`-separated Resolve Inspector place list.
+pub fn parse_place_list(raw: str) -> Vec<PlaceSpec> {
+    let out: Vec<PlaceSpec> = []
+    if raw.trim().is_empty() { return out }
+    for seg in raw.split("||") {
+        if parse_place(seg) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Fold smart quotes and ASCII case while recording a byte-index map back into the original string,
+/// so phrases authored with curly quotes or different casing find exact byte spans in `hay`.
+priv fn fold_with_map(s: str) -> (str, Vec<u64>) {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let map: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 128u8 {
+            let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            out.push_byte(lb)
+            map.push(i)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            let cp = dec.c
+            if cp == 0x201Cu32 || cp == 0x201Du32 {
+                out.push_byte(34u8)
+                map.push(i)
+            } else if cp == 0x2018u32 || cp == 0x2019u32 {
+                out.push_byte(39u8)
+                map.push(i)
+            } else {
+                let end = std.num.min<u64>(s.len(), i + std.num.max<u64>(1, dec.len))
+                for k in i..end {
+                    out.push_byte(s.byte(k))
+                    map.push(i)
+                }
+            }
+            i += std.num.max<u64>(1, dec.len)
+        }
+    }
+    map.push(s.len())
+    let folded = (try out.to_str()).ok() ?? ""
+    (folded, map)
+}
+
+/// Locate a phrase inside `hay` starting at or after `from_byte`, returning exact `(start_byte, end_byte)`
+/// in `hay`. Tries exact match first, then smart-quote & case-folded match.
+pub fn find_words_span_from(hay: str, needle: str, from_byte: u64) -> Option<(u64, u64)> {
+    let clean = needle.trim()
+    if clean.is_empty() || from_byte > hay.len() { return .None }
+    if (try hay.find_from(clean, from_byte)).ok() is .Some(pos) {
+        return .Some((pos, pos + clean.len()))
+    }
+    let (f_hay, map) = fold_with_map(hay)
+    let (f_needle, _) = fold_with_map(clean)
+    if f_needle.is_empty() { return .None }
+    // Convert `from_byte` in `hay` to starting offset in `f_hay`.
+    let f_start: u64 = 0
+    while f_start < f_hay.len() && map[f_start] < from_byte {
+        f_start += 1
+    }
+    let .Some(fpos) = (try f_hay.find_from(f_needle, f_start)).ok() else { return .None }
+    let orig_start = map[fpos]
+    let f_end = std.num.min<u64>(fpos + f_needle.len(), f_hay.len())
+    let orig_end = map[f_end]
+    if orig_end > orig_start && orig_end <= hay.len() {
+        .Some((orig_start, orig_end))
+    } else {
+        .None
+    }
+}
+
+pub fn find_words_span(hay: str, needle: str) -> Option<(u64, u64)> {
+    find_words_span_from(hay, needle, 0)
+}
+
+/// Locate a passage from `first` through `last` inside `hay`, returning `(start_byte, end_byte)`.
+pub fn find_passage_span(hay: str, first: str, last: str) -> Option<(u64, u64)> {
+    let .Some((s0, s1)) = find_words_span(hay, first) else { return .None }
+    let .Some((_, e1)) = find_words_span_from(hay, last, s0) else { return .None }
+    if e1 >= s1 { .Some((s0, e1)) } else { .Some((s0, s1)) }
+}

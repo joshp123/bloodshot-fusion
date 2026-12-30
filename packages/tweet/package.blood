@@ -7,11 +7,11 @@ Package {
     ]
     caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
     ffi: .Some { value: Ffi {
-        symbols: ["bf_tweet_ensure_mip"]
+        symbols: ["bf_tweet_ensure_mip", "bf_tweet_ocr_image"]
         macos: Link {
-            c_sources: ["mip_mac.m"]
+            c_sources: ["mip_mac.m", "ocr_mac.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-O2"]
-            frameworks: ["Accelerate", "CoreGraphics", "ImageIO", "Foundation", "UniformTypeIdentifiers"]
+            frameworks: ["Accelerate", "CoreGraphics", "ImageIO", "Foundation", "UniformTypeIdentifiers", "Vision"]
         }
     } }
 }

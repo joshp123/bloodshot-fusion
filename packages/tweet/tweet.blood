@@ -66,6 +66,7 @@ pub struct Include {
 
 pub extern service MipHost {
     fn ensure_mip(path: [u8], divisor: u32, mut out: [u8], mut meta: [u64]) -> u64 = "bf_tweet_ensure_mip"
+    fn ocr_image(path: [u8], mut out: [u8]) -> u64 = "bf_tweet_ocr_image"
 }
 
 /// Linear-light Lanczos5 mip levels for one image so Bloodshot's bilinear sampler never minifies > 1.6x.
@@ -131,9 +132,34 @@ pub fn PictureShelf.avatar_slot(mut shelf: PictureShelf, file: str) -> MipSet ne
     }
 }
 
+pub struct ImageBox {
+    pub file: str
+    pub rect: ui.Rect
+    pub is_quoted: bool
+}
+
+pub struct TextRegion {
+    pub source_text: str
+    pub lines: Vec<TrackedLine>
+    pub max_lines: u64
+    pub x: f32
+    pub y0: f32
+    pub line_step: f32
+    pub size: f32
+}
+
+@derive(Copy)
+pub struct HighlightMark {
+    pub rect: ui.Rect
+    pub frac_lo: f32
+    pub frac_hi: f32
+    pub radius: f32
+    pub group: u32
+}
+
 pub enum Mark {
     Line { text: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color }
-    Highlight { rect: ui.Rect, frac_lo: f32, frac_hi: f32, radius: f32 }
+    Highlight { rect: ui.Rect, frac_lo: f32, frac_hi: f32, radius: f32, group: u32 }
     Image { mips: MipSet, rect: ui.Rect }
     FillBox { rect: ui.Rect, radius: f32, ink: ui.Color }
     Outline { rect: ui.Rect, radius: f32 }
@@ -142,7 +168,7 @@ pub enum Mark {
     Icon { icon: u64, rect: ui.Rect, ink: ui.Color }
 }
 
-/// A post laid out at one CSS column width, with semantic scroll anchors.
+/// A post laid out at one CSS column width, with semantic scroll anchors and named place rects.
 pub struct Tweet {
     pub marks: Vec<Mark> = []
     pub width: f32
@@ -154,6 +180,15 @@ pub struct Tweet {
     pub quote_top: f32 = 0.0
     pub note_top: f32 = 0.0
     pub words: u64 = 0
+    pub quote_rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub picture_rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub quoted_picture_rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub note_rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub views_rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub pictures: Vec<ImageBox> = []
+    pub text_regions: Vec<TextRegion> = []
+    pub image_highlights: Vec<HighlightMark> = []
+    pub highlight_group_count: u32 = 0u32
 }
 
 priv fn is_numeric_seg(s: str) -> bool {
@@ -267,7 +302,10 @@ pub fn wrap_tracked(text: str, width: f32, size: f32) -> Vec<TrackedLine> needs 
 
 pub fn find_sub_byte(hay: str, needle: str) -> Option<u64> {
     if needle.is_empty() { return .None }
-    (try hay.find(needle)).ok()
+    match find_words_span(hay, needle) {
+        .Some((s, _)) => .Some(s)
+        .None => .None
+    }
 }
 
 pub fn slice_str(s: str, lo: u64, hi: u64) -> str {
@@ -276,21 +314,28 @@ pub fn slice_str(s: str, lo: u64, hi: u64) -> str {
     s[lo..end].clone()
 }
 
-priv fn Tweet.emit_highlights(
+priv fn match_place_in_text(source_text: str, place: PlaceSpec) -> Option<(u64, u64)> {
+    match place {
+        .Words { text } => find_words_span(source_text, text)
+        .Passage { first, last } => find_passage_span(source_text, first, last)
+        .Section { name } => find_words_span(source_text, name)
+        _ => .None
+    }
+}
+
+priv fn Tweet.emit_span_highlights(
     mut t: Tweet,
-    source_text: str,
     lines: Vec<TrackedLine>,
     max_lines: u64,
     x: f32,
     y0: f32,
     line_step: f32,
     size: f32,
-    phrase: str,
+    h0: u64,
+    h1: u64,
+    group: u32,
 ) needs { bloodshot.TextHost } {
-    let clean_phrase = phrase.trim()
-    if clean_phrase.is_empty() { return }
-    let .Some(h0) = find_sub_byte(source_text, clean_phrase) else { return }
-    let h1 = h0 + clean_phrase.len()
+    if h1 <= h0 { return }
     let total = std.num.max<u64>(1, h1 - h0).to_f32()
     let shown = std.num.min<u64>(lines.len(), max_lines)
     for i in 0..shown {
@@ -308,18 +353,59 @@ priv fn Tweet.emit_highlights(
                 frac_lo: (ov0 - h0).to_f32() / total
                 frac_hi: (ov1 - h0).to_f32() / total
                 radius: 3.0
+                group
             })
         }
     }
 }
 
-/// Greedy word wrap using exact CoreText/Chirp advances, preserving explicit line breaks.
-priv fn wrap(text: str, width: f32, size: f32) -> Vec<str> needs { bloodshot.TextHost } {
-    let out: Vec<str> = []
-    for ln in wrap_tracked(text, width, size) {
-        out.push(ln.text.clone())
+priv fn Tweet.emit_place_highlights(
+    mut t: Tweet,
+    source_text: str,
+    lines: Vec<TrackedLine>,
+    max_lines: u64,
+    x: f32,
+    y0: f32,
+    line_step: f32,
+    size: f32,
+    places: Vec<PlaceSpec>,
+    mut matched: Vec<bool>,
+    is_community_note: bool,
+) needs { bloodshot.TextHost } {
+    for g in 0..places.len() {
+        let pl = places[g]
+        if is_community_note && pl is .CommunityNote {
+            let shown = std.num.min<u64>(lines.len(), max_lines)
+            let total_w: f32 = 0.0
+            let widths: Vec<f32> = []
+            for i in 0..shown {
+                let w = bloodshot.exact_advance(lines[i].text, size, CHIRP) + 4.0
+                widths.push(w)
+                total_w += std.num.max<f32>(1.0, w)
+            }
+            let acc: f32 = 0.0
+            let denom = std.num.max<f32>(1.0, total_w)
+            for i in 0..shown {
+                if lines[i].text.trim().is_empty() { continue }
+                let w = widths[i]
+                let ly = y0 + i.to_f32() * line_step
+                t.marks.push(.Highlight {
+                    rect: ui.Rect.new(x - 2.0, ly - 1.5, w, size * 1.24)
+                    frac_lo: acc / denom
+                    frac_hi: (acc + w) / denom
+                    radius: 3.0
+                    group: g.to_u32()
+                })
+                acc += std.num.max<f32>(1.0, w)
+            }
+            matched[g] = true
+            continue
+        }
+        if match_place_in_text(source_text, pl) is .Some((h0, h1)) {
+            t.emit_span_highlights(lines, max_lines, x, y0, line_step, size, h0, h1, g.to_u32())
+            matched[g] = true
+        }
     }
-    out
 }
 
 priv fn is_x_link_token(tok: str) -> bool {
@@ -372,7 +458,15 @@ priv fn Tweet.byline(mut t: Tweet, post: Post, x: f32, y: f32) needs { bloodshot
     let _ = t.line(meta, after_badge + 4.0, y, 15.0, CHIRP, QUIET_INK)
 }
 
-priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, highlight_phrase: str, full_quote: bool, mut shelf: PictureShelf) -> f32 needs { bloodshot.TextHost, MipHost } {
+priv fn Tweet.quote_box(
+    mut t: Tweet,
+    post: Post,
+    top: f32,
+    hl_places: Vec<PlaceSpec>,
+    mut matched: Vec<bool>,
+    full_quote: bool,
+    mut shelf: PictureShelf,
+) -> f32 needs { bloodshot.TextHost, MipHost } {
     let left = PAD + 12.0
     let inner = t.width - 2.0 * left
     if !post.avatar.is_empty() {
@@ -382,7 +476,11 @@ priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, highlight_phrase: st
     let y0 = top + 40.0
     let lines = wrap_tracked(post.text, inner, 15.0)
     let shown = if full_quote { lines.len() } else { std.num.min<u64>(lines.len(), QUOTE_LINE_LIMIT) }
-    t.emit_highlights(post.text, lines, shown, left, y0, 20.0, 15.0, highlight_phrase)
+    t.text_regions.push(TextRegion {
+        source_text: post.text.clone(), lines: lines.clone(), max_lines: shown,
+        x: left, y0, line_step: 20.0, size: 15.0
+    })
+    t.emit_place_highlights(post.text, lines, shown, left, y0, 20.0, 15.0, hl_places, mut matched, false)
     let y = y0
     for i in 0..shown {
         let cut = !full_quote && i + 1 == shown && lines.len() > shown
@@ -393,14 +491,19 @@ priv fn Tweet.quote_box(mut t: Tweet, post: Post, top: f32, highlight_phrase: st
     for picture in post.pictures {
         y += 10.0
         let height = inner * picture.height / std.num.max<f32>(1.0, picture.width)
-        t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect: ui.Rect.new(left, y, inner, height) })
+        let rect = ui.Rect.new(left, y, inner, height)
+        t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect })
+        t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: true })
+        if t.quoted_picture_rect.h <= 0.0 { t.quoted_picture_rect = rect }
         y += height
     }
     for deeper in post.quoted {
-        y = t.quote_strip(deeper, left, y + 10.0, inner, highlight_phrase, full_quote, mut shelf)
+        y = t.quote_strip(deeper, left, y + 10.0, inner, hl_places, mut matched, full_quote, mut shelf)
     }
     let bottom = y + 12.0
-    t.marks.push(.Outline { rect: ui.Rect.new(PAD, top, t.width - 2.0 * PAD, bottom - top), radius: 14.0 })
+    let qbox = ui.Rect.new(PAD, top, t.width - 2.0 * PAD, bottom - top)
+    t.marks.push(.Outline { rect: qbox, radius: 14.0 })
+    if t.quote_rect.h <= 0.0 { t.quote_rect = qbox }
     bottom
 }
 
@@ -410,7 +513,8 @@ priv fn Tweet.quote_strip(
     left: f32,
     top: f32,
     width: f32,
-    highlight_phrase: str,
+    hl_places: Vec<PlaceSpec>,
+    mut matched: Vec<bool>,
     full_quote: bool,
     mut shelf: PictureShelf,
 ) -> f32 needs { bloodshot.TextHost, MipHost } {
@@ -422,13 +526,19 @@ priv fn Tweet.quote_strip(
     let text_x = x
     for picture in post.pictures {
         let thumb_path = if !picture.thumb.is_empty() { picture.thumb.clone() } else { picture.file.clone() }
-        t.marks.push(.Image { mips: shelf.mip_slot(thumb_path), rect: ui.Rect.new(x, top + 30.0, 60.0, 60.0) })
-        t.marks.push(.Outline { rect: ui.Rect.new(x, top + 30.0, 60.0, 60.0), radius: 8.0 })
+        let rect = ui.Rect.new(x, top + 30.0, 60.0, 60.0)
+        t.marks.push(.Image { mips: shelf.mip_slot(thumb_path), rect })
+        t.marks.push(.Outline { rect, radius: 8.0 })
+        t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: true })
         text_x = x + 68.0
     }
     let wrapped = wrap_tracked(post.text, left + width - text_x, 15.0)
     let shown = if full_quote { wrapped.len() } else { std.num.min<u64>(wrapped.len(), 2) }
-    t.emit_highlights(post.text, wrapped, shown, text_x, top + 40.0, 20.0, 15.0, highlight_phrase)
+    t.text_regions.push(TextRegion {
+        source_text: post.text.clone(), lines: wrapped.clone(), max_lines: shown,
+        x: text_x, y0: top + 40.0, line_step: 20.0, size: 15.0
+    })
+    t.emit_place_highlights(post.text, wrapped, shown, text_x, top + 40.0, 20.0, 15.0, hl_places, mut matched, false)
     for i in 0..shown {
         let cut = !full_quote && i + 1 == shown && wrapped.len() > shown
         let line_text = if cut { "${wrapped[i].text.trim()}…" } else { wrapped[i].text.clone() }
@@ -439,17 +549,28 @@ priv fn Tweet.quote_strip(
     top + strip_h
 }
 
-priv fn Tweet.community_note_box(mut t: Tweet, note: str, top: f32, highlight_phrase: str) -> f32 needs { bloodshot.TextHost } {
+priv fn Tweet.community_note_box(
+    mut t: Tweet,
+    note: str,
+    top: f32,
+    hl_places: Vec<PlaceSpec>,
+    mut matched: Vec<bool>,
+) -> f32 needs { bloodshot.TextHost } {
     let left = PAD + 14.0
     let inner = t.width - 2.0 * left
     let lines = wrap_tracked(note, inner, 15.0)
     let box_h = 40.0 + lines.len().to_f32() * 20.0 + 14.0
     let rect = ui.Rect.new(PAD, top, t.width - 2.0 * PAD, box_h)
+    t.note_rect = rect
     t.marks.push(.FillBox { rect, radius: 12.0, ink: NOTE_BG })
     t.marks.push(.Outline { rect, radius: 12.0 })
     let _ = t.line("Readers added context", left, top + 12.0, 15.0, CHIRP_BOLD, TEXT_INK)
     let y0 = top + 38.0
-    t.emit_highlights(note, lines, lines.len(), left, y0, 20.0, 15.0, highlight_phrase)
+    t.text_regions.push(TextRegion {
+        source_text: note.clone(), lines: lines.clone(), max_lines: lines.len(),
+        x: left, y0, line_step: 20.0, size: 15.0
+    })
+    t.emit_place_highlights(note, lines, lines.len(), left, y0, 20.0, 15.0, hl_places, mut matched, true)
     let y = y0
     for ln in lines {
         t.styled_line(ln.text, left, y, 15.0)
@@ -458,7 +579,13 @@ priv fn Tweet.community_note_box(mut t: Tweet, note: str, top: f32, highlight_ph
     top + box_h
 }
 
-priv fn Tweet.metrics(mut t: Tweet, post: Post, top: f32) -> f32 needs { bloodshot.TextHost } {
+priv fn Tweet.metrics(
+    mut t: Tweet,
+    post: Post,
+    top: f32,
+    hl_places: Vec<PlaceSpec>,
+    mut matched: Vec<bool>,
+) -> f32 needs { bloodshot.TextHost } {
     let y = top
     if !post.time.is_empty() || !post.day.is_empty() || !post.views.is_empty() {
         let x = PAD
@@ -476,6 +603,22 @@ priv fn Tweet.metrics(mut t: Tweet, post: Post, top: f32) -> f32 needs { bloodsh
             }
         }
         if !post.views.is_empty() {
+            let vx = x
+            let vw = bloodshot.exact_advance(post.views, 15.0, CHIRP_BOLD) + bloodshot.exact_advance(" Views", 15.0, CHIRP)
+            let vrect = ui.Rect.new(vx - 3.0, y - 2.0, vw + 6.0, 15.0 * 1.28)
+            t.views_rect = vrect
+            for g in 0..hl_places.len() {
+                if hl_places[g] is .Views {
+                    t.marks.push(.Highlight {
+                        rect: vrect
+                        frac_lo: 0.0
+                        frac_hi: 1.0
+                        radius: 3.0
+                        group: g.to_u32()
+                    })
+                    matched[g] = true
+                }
+            }
             x = t.line(post.views, x, y, 15.0, CHIRP_BOLD, TEXT_INK)
             let _ = t.line(" Views", x, y, 15.0, CHIRP, QUIET_INK)
         }
@@ -496,12 +639,24 @@ priv fn Tweet.metrics(mut t: Tweet, post: Post, top: f32) -> f32 needs { bloodsh
     row + 30.0
 }
 
+priv fn locate_place_in_ocr(doc: OcrDoc, place: PlaceSpec) -> Vec<OcrBox> {
+    match place {
+        .Words { text } => doc.locate_words(text)
+        .Passage { first, last } => doc.locate_passage(first, last)
+        .Section { name } => doc.locate_section(name)
+        _ => []
+    }
+}
+
 /// Lay out `post` at `width` CSS pixels. Always preserves body text above any photo.
-/// Optional `highlight_phrase` attaches word-locked highlight marks across main text, quote text,
-/// and community notes so highlights reflow and scroll seamlessly with the words.
+/// Supports multiple `||`-separated highlights in `highlight_phrase`, including named places
+/// (`@views`, `@community_note`), passages (`first … last`), and OCR words inside embedded pictures.
 pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, mut shelf: PictureShelf) -> Tweet needs { bloodshot.TextHost, MipHost } {
     let col_w = std.num.max<f32>(220.0, width)
-    let t = Tweet { width: col_w }
+    let hl_places = parse_place_list(highlight_phrase)
+    let matched: Vec<bool> = std.Vec.filled<bool>(hl_places.len(), false)
+    let t = Tweet { width: col_w, highlight_group_count: hl_places.len().to_u32() }
+
     if !post.avatar.is_empty() {
         t.marks.push(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(PAD, 12.0, 40.0, 40.0) })
     }
@@ -512,7 +667,11 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
 
     let y0: f32 = 66.0
     let body_lines = wrap_tracked(post.text, col_w - 2.0 * PAD, X_BODY_PX)
-    t.emit_highlights(post.text, body_lines, body_lines.len(), PAD, y0, 24.0, X_BODY_PX, highlight_phrase)
+    t.text_regions.push(TextRegion {
+        source_text: post.text.clone(), lines: body_lines.clone(), max_lines: body_lines.len(),
+        x: PAD, y0, line_step: 24.0, size: X_BODY_PX
+    })
+    t.emit_place_highlights(post.text, body_lines, body_lines.len(), PAD, y0, 24.0, X_BODY_PX, hl_places, mut matched, false)
     let y = y0
     for ln in body_lines {
         for word in ln.text.split(" ") {
@@ -543,8 +702,13 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
             let x0 = PAD + std.num.max<f32>(0.0, (inner - total_w) * 0.5)
             y += 12.0
             let x1 = x0 + height * a + 2.0
-            t.marks.push(.Image { mips: shelf.mip_slot(left.file), rect: ui.Rect.new(x0, y, height * a, height) })
-            t.marks.push(.Image { mips: shelf.mip_slot(right.file), rect: ui.Rect.new(x1, y, height * b, height) })
+            let r0 = ui.Rect.new(x0, y, height * a, height)
+            let r1 = ui.Rect.new(x1, y, height * b, height)
+            t.marks.push(.Image { mips: shelf.mip_slot(left.file), rect: r0 })
+            t.marks.push(.Image { mips: shelf.mip_slot(right.file), rect: r1 })
+            t.pictures.push(ImageBox { file: left.file.clone(), rect: r0, is_quoted: false })
+            t.pictures.push(ImageBox { file: right.file.clone(), rect: r1, is_quoted: false })
+            t.picture_rect = ui.Rect.new(x0, y, total_w, height)
             y += height
         } else {
             for picture in post.pictures {
@@ -557,6 +721,8 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
                 let rect = ui.Rect.new(draw_x, y, draw_w, height)
                 t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect })
                 t.marks.push(.Outline { rect, radius: 2.0 })
+                t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: false })
+                if t.picture_rect.h <= 0.0 { t.picture_rect = rect }
                 y += height
             }
         }
@@ -568,17 +734,177 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
     t.quote_top = y + 12.0
     if include.quoted_tweet && !post.quoted.is_empty() {
         for quoted in post.quoted {
-            y = t.quote_box(quoted, y + 12.0, highlight_phrase, include.full_quote, mut shelf)
+            y = t.quote_box(quoted, y + 12.0, hl_places, mut matched, include.full_quote, mut shelf)
         }
     }
 
     t.note_top = y + 12.0
     if include.community_note && !post.community_note.is_empty() {
-        y = t.community_note_box(post.community_note, y + 12.0, highlight_phrase)
+        y = t.community_note_box(post.community_note, y + 12.0, hl_places, mut matched)
     }
 
-    t.height = if include.view_metrics { t.metrics(post, y + 14.0) } else { y + 16.0 }
+    t.height = if include.view_metrics { t.metrics(post, y + 14.0, hl_places, mut matched) } else { y + 16.0 }
+
+    // Lazily run Vision OCR ONLY for highlight phrases not already matched in native tweet text.
+    let need_ocr = for g in 0..matched.len() {
+        if !matched[g] {
+            match hl_places[g] {
+                .Words { .. } | .Passage { .. } | .Section { .. } => break true
+                _ => {}
+            }
+        }
+    } else { false }
+    if need_ocr && !t.pictures.is_empty() {
+        for pic in t.pictures {
+            let .Some(doc) = (try ocr_image(pic.file)).ok() else { continue }
+            for g in 0..hl_places.len() {
+                if matched[g] { continue }
+                let boxes = locate_place_in_ocr(doc, hl_places[g])
+                if boxes.is_empty() { continue }
+                let pitch = doc.line_pitch(boxes)
+                let total_w: f32 = 0.0
+                for b in boxes { total_w += std.num.max<f32>(0.001, b.w) }
+                let acc: f32 = 0.0
+                for b in boxes {
+                    let cy = pic.rect.y + (b.y + b.h * 0.5) * pic.rect.h
+                    let hh = if pitch > 0.0 { pitch * 0.92 * pic.rect.h } else { b.h * 1.18 * pic.rect.h }
+                    let rx = pic.rect.x + b.x * pic.rect.w - 2.0
+                    let rw = b.w * pic.rect.w + 4.0
+                    let ry = cy - hh * 0.5
+                    let w_norm = std.num.max<f32>(0.001, b.w)
+                    t.image_highlights.push(HighlightMark {
+                        rect: ui.Rect.new(rx, ry, rw, hh)
+                        frac_lo: acc / total_w
+                        frac_hi: (acc + w_norm) / total_w
+                        radius: 3.0
+                        group: g.to_u32()
+                    })
+                    acc += w_norm
+                }
+                matched[g] = true
+            }
+        }
+    }
+
     t
+}
+
+/// Resolve any named `PlaceSpec` inside a laid-out `Tweet` into its CSS-px bounding rectangle.
+pub fn Tweet.resolve_place_rect(t: Tweet, place: PlaceSpec) -> Option<ui.Rect> needs { bloodshot.TextHost, MipHost } {
+    match place {
+        .Top | .Undecided => .Some(ui.Rect.new(0.0, 0.0, t.width, t.header_bottom))
+        .Bottom => .Some(ui.Rect.new(0.0, std.num.max<f32>(0.0, t.height - 64.0), t.width, 64.0))
+        .QuotedTweet => if t.quote_rect.h > 0.0 { .Some(t.quote_rect) } else { .None }
+        .PictureInside => {
+            if t.picture_rect.h > 0.0 { .Some(t.picture_rect) }
+            else if t.quoted_picture_rect.h > 0.0 { .Some(t.quoted_picture_rect) }
+            else { .None }
+        }
+        .CommunityNote => if t.note_rect.h > 0.0 { .Some(t.note_rect) } else { .None }
+        .Views => if t.views_rect.h > 0.0 { .Some(t.views_rect) } else { .None }
+        .Bar { .. } => .None
+        .Words { .. } | .Passage { .. } | .Section { .. } => {
+            for reg in t.text_regions {
+                if match_place_in_text(reg.source_text, place) is .Some((h0, h1)) {
+                    let shown = std.num.min<u64>(reg.lines.len(), reg.max_lines)
+                    let found = false
+                    let x0: f32 = 0.0
+                    let y0: f32 = 0.0
+                    let x1: f32 = 0.0
+                    let y1: f32 = 0.0
+                    for i in 0..shown {
+                        let ln = reg.lines[i]
+                        let ov0 = std.num.max<u64>(ln.start_off, h0)
+                        let ov1 = std.num.min<u64>(ln.end_off, h1)
+                        if ov1 > ov0 {
+                            let pre = slice_str(ln.text, 0, ov0 - ln.start_off)
+                            let mid = slice_str(ln.text, ov0 - ln.start_off, ov1 - ln.start_off)
+                            let lx0 = reg.x + bloodshot.exact_advance(pre, reg.size, CHIRP)
+                            let lx1 = lx0 + bloodshot.exact_advance(mid, reg.size, CHIRP)
+                            let ly0 = reg.y0 + i.to_f32() * reg.line_step
+                            let ly1 = ly0 + reg.size * 1.24
+                            if !found {
+                                x0 = lx0; y0 = ly0; x1 = lx1; y1 = ly1; found = true
+                            } else {
+                                x0 = std.num.min<f32>(x0, lx0)
+                                y0 = std.num.min<f32>(y0, ly0)
+                                x1 = std.num.max<f32>(x1, lx1)
+                                y1 = std.num.max<f32>(y1, ly1)
+                            }
+                        }
+                    }
+                    if found {
+                        return .Some(ui.Rect.new(x0, y0, std.num.max<f32>(1.0, x1 - x0), std.num.max<f32>(1.0, y1 - y0)))
+                    }
+                }
+            }
+            for pic in t.pictures {
+                let .Some(doc) = (try ocr_image(pic.file)).ok() else { continue }
+                let boxes = locate_place_in_ocr(doc, place)
+                if ocr_union_box(boxes) is .Some(u) {
+                    return .Some(ui.Rect.new(
+                        pic.rect.x + u.x * pic.rect.w,
+                        pic.rect.y + u.y * pic.rect.h,
+                        u.w * pic.rect.w,
+                        u.h * pic.rect.h,
+                    ))
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Resolve a named `PlaceSpec` into the ideal normalized scroll fraction `0.0 .. 1.0` for `window_css`.
+pub fn Tweet.scroll_frac_for_place(t: Tweet, place: PlaceSpec, window_css: f32) -> f32 needs { bloodshot.TextHost, MipHost } {
+    let scroll_range = std.num.max<f32>(0.0, t.height - window_css)
+    if scroll_range <= 0.5 { return 0.0 }
+    match place {
+        .Top | .Undecided => 0.0
+        .Bottom | .Views => 1.0
+        .QuotedTweet => {
+            if t.quote_rect.h > 0.0 {
+                std.num.clamp<f32>((t.quote_rect.y - 12.0) / scroll_range, 0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        .PictureInside => {
+            let pr = if t.picture_rect.h > 0.0 { t.picture_rect } else { t.quoted_picture_rect }
+            if pr.h > 0.0 {
+                let target_y = if pr.h < window_css * 0.85 {
+                    pr.y - (window_css - pr.h) * 0.42
+                } else {
+                    pr.y - 24.0
+                }
+                std.num.clamp<f32>(target_y / scroll_range, 0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
+        .CommunityNote => {
+            if t.note_rect.h > 0.0 {
+                let target_y = if t.note_rect.h < window_css * 0.85 {
+                    t.note_rect.y - (window_css - t.note_rect.h) * 0.42
+                } else {
+                    t.note_rect.y - 24.0
+                }
+                std.num.clamp<f32>(target_y / scroll_range, 0.0, 1.0)
+            } else {
+                1.0
+            }
+        }
+        .Words { .. } | .Passage { .. } | .Section { .. } => {
+            match t.resolve_place_rect(place) {
+                .Some(r) => {
+                    let target_y = r.y - window_css * 0.22
+                    std.num.clamp<f32>(target_y / scroll_range, 0.0, 1.0)
+                }
+                .None => 0.0
+            }
+        }
+        .Bar { .. } => 0.0
+    }
 }
 
 /// Draw a styled panel at signed coordinates (`r.x`, `r.y` may be negative when scrolled above the viewport).
@@ -605,6 +931,12 @@ pub fn draw_signed_panel(
     v.end(move place)
 }
 
+priv fn group_wipe_progress(highlight_progress: f32, group: u32, group_count: u32) -> f32 {
+    let n = std.num.max<u32>(1u32, group_count).to_f32()
+    let raw = std.num.clamp<f32>(highlight_progress * n - group.to_f32(), 0.0, 1.0)
+    bloodshot.ease_at(bloodshot.Ease.whip(), raw)
+}
+
 /// Draw the visible portion of `t` inside `window`, scrolled down by `scroll_css` CSS px.
 /// `scale` is output 1080p points per CSS px.
 pub fn Tweet.draw(
@@ -622,10 +954,10 @@ pub fn Tweet.draw(
     let place = Placement { x: window.x, y: window.y - scroll_css * scale, scale }
     let vis_top = scroll_css - 32.0
     let vis_bottom = scroll_css + window.h / scale + 32.0
-    let hl_p = bloodshot.ease_at(bloodshot.Ease.whip(), std.num.clamp<f32>(highlight_progress, 0.0, 1.0))
     for i in 0..t.marks.len() {
         match t.marks[i] {
-            .Highlight { rect, frac_lo, frac_hi, radius } => {
+            .Highlight { rect, frac_lo, frac_hi, radius, group } => {
+                let hl_p = group_wipe_progress(highlight_progress, group, t.highlight_group_count)
                 if hl_p > 0.005 && rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
                     let span = std.num.max<f32>(0.001, frac_hi - frac_lo)
                     let seg_p = std.num.clamp<f32>((hl_p - frac_lo) / span, 0.0, 1.0)
@@ -695,6 +1027,40 @@ pub fn Tweet.draw(
                 if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
                     icons.draw(mut stage, mut v, icon, place.rect(rect), ink)
                 }
+            }
+        }
+    }
+}
+
+/// Draw OCR highlights placed over embedded tweet pictures. Caller wraps this inside a flat
+/// `LayerTransform { blend: .Multiply }` layer clipped to the card rounded box so black text
+/// inside rasterized screenshots stays razor sharp and white paper matches the text highlighter.
+pub fn Tweet.draw_image_highlights(
+    t: Tweet,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    key: str,
+    window: ui.Rect,
+    scroll_css: f32,
+    scale: f32,
+    highlight_progress: f32,
+    multiply_color: ui.Color,
+) {
+    if t.image_highlights.is_empty() { return }
+    let place = Placement { x: window.x, y: window.y - scroll_css * scale, scale }
+    let vis_top = scroll_css - 32.0
+    let vis_bottom = scroll_css + window.h / scale + 32.0
+    for i in 0..t.image_highlights.len() {
+        let hm = t.image_highlights[i]
+        let hl_p = group_wipe_progress(highlight_progress, hm.group, t.highlight_group_count)
+        if hl_p > 0.005 && hm.rect.y + hm.rect.h >= vis_top && hm.rect.y <= vis_bottom {
+            let span = std.num.max<f32>(0.001, hm.frac_hi - hm.frac_lo)
+            let seg_p = std.num.clamp<f32>((hl_p - hm.frac_lo) / span, 0.0, 1.0)
+            if seg_p > 0.005 {
+                let sweep = ui.Rect.new(hm.rect.x, hm.rect.y, hm.rect.w * seg_p, hm.rect.h)
+                draw_signed_panel(mut stage, mut v, "$key-imghl-$i", place.rect(sweep), bloodshot.PanelSpec {
+                    radius: hm.radius * scale, fill: multiply_color
+                })
             }
         }
     }

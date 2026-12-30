@@ -152,10 +152,17 @@ pub struct TweetPlacement {
     pub scroll: Option<Cue> = .None
     /// Multi-stop scroll cues (e.g. hold at top, glide to 0.52, pause to read, glide to 1.0).
     pub scroll_stops: Vec<Cue> = []
+    /// Optional named place(s) to scroll to (`@quoted_tweet`, `@picture`, `@bottom`, words, or `||`-separated stops).
+    pub scroll_target: str = ""
+    /// Optional named place(s) to push into (`@picture`, OCR words inside picture, or `||`-separated stops).
+    pub push_in_target: str = ""
+    pub push_in_stops: Vec<Cue> = []
     /// Optional spoken phrase from `Show.load_captions_tsv`; triggers a 1.28s scroll glide at that moment.
     pub scroll_on_words: str = ""
     pub highlight_phrase: str = ""
     pub highlight: Option<Cue> = .None
+    /// Multi-stop highlight wipe cues (for sequential highlights separated by ` || `).
+    pub highlight_stops: Vec<Cue> = []
     pub highlight_color: Option<ui.Color> = .None
     pub transition: str = ""
     pub transition_frames: i64 = 20
@@ -222,6 +229,11 @@ pub struct PicturePlacement {
     pub zoom: Option<Cue> = .None
     pub pan_x: Option<Cue> = .None
     pub pan_y: Option<Cue> = .None
+    pub push_in_target: str = ""
+    pub push_in_stops: Vec<Cue> = []
+    pub highlight_phrase: str = ""
+    pub highlight_stops: Vec<Cue> = []
+    pub highlight_color: Option<ui.Color> = .None
     pub highlight: Option<ImageHighlight> = .None
 }
 
@@ -339,6 +351,10 @@ pub fn Show.new(move look: design.Look, fps: u32 = 25u32) -> Show {
 /// Attach a native `.srt` subtitle file to import onto Resolve's Subtitle track.
 pub fn Show.subtitles(mut show: Show, srt_path: str) {
     show.subtitles_srt = srt_path.clone()
+}
+
+pub fn Show.update_clip_end(mut show: Show, id: str, end_frame: i64) {
+    show.clip_ends.insert(id.clone(), end_frame)
 }
 
 /// Add a Resolve timeline marker (e.g. Cyan section cue) at `at`.
@@ -587,6 +603,8 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
         j_bool("InputFitPhoto", tp.fit_photo),
         j_bool("InputIncludeNote", tp.include_community_note),
         j_bool("InputShowViews", tp.show_view_metrics),
+        j_str("InputScrollTarget", tp.scroll_target),
+        j_str("InputPushInTarget", tp.push_in_target),
         j_str("InputHighlightPhrase", tp.highlight_phrase),
         j_str("InputHighlightColor", design.format_hex_color(hl_col)),
     ])
@@ -602,7 +620,12 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
         let c = Cue.glide(rel_s, rel_s + 1.28)
         splines.push(PlannedSpline { input_name: "InputScroll", keys: cue_to_keys(c, show.fps, dur_f) })
     }
-    if tp.highlight is .Some(c) {
+    if !tp.push_in_stops.is_empty() {
+        splines.push(PlannedSpline { input_name: "InputPushIn", keys: cues_to_keys(tp.push_in_stops, show.fps, dur_f) })
+    }
+    if !tp.highlight_stops.is_empty() {
+        splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cues_to_keys(tp.highlight_stops, show.fps, dur_f) })
+    } else if tp.highlight is .Some(c) {
         splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cue_to_keys(c, show.fps, dur_f) })
     }
 
@@ -798,6 +821,9 @@ pub fn Show.picture(mut show: Show, pp: PicturePlacement) fails { bloodshot.Erro
         j_num("InputCorners", show.look.card.corners.to_f64()),
         j_str("InputTitle", pp.title),
         j_str("InputCredit", pp.credit),
+        j_str("InputPushInTarget", pp.push_in_target),
+        j_str("InputHighlightPhrase", pp.highlight_phrase),
+        j_str("InputHighlightColor", design.format_hex_color(pp.highlight_color ?? show.look.palette.highlight)),
         j_bool("InputHighlightOn", hl_on),
         j_int("InputHighlightStyle", hl_style),
         j_num("InputTargetX", tx.to_f64()),
@@ -814,7 +840,12 @@ pub fn Show.picture(mut show: Show, pp: PicturePlacement) fails { bloodshot.Erro
     if pp.zoom is .Some(c) { splines.push(PlannedSpline { input_name: "InputZoom", keys: cue_to_keys(c, show.fps, dur_f) }) }
     if pp.pan_x is .Some(c) { splines.push(PlannedSpline { input_name: "InputPanX", keys: cue_to_keys(c, show.fps, dur_f) }) }
     if pp.pan_y is .Some(c) { splines.push(PlannedSpline { input_name: "InputPanY", keys: cue_to_keys(c, show.fps, dur_f) }) }
-    if pp.highlight is .Some(h) {
+    if !pp.push_in_stops.is_empty() {
+        splines.push(PlannedSpline { input_name: "InputPushIn", keys: cues_to_keys(pp.push_in_stops, show.fps, dur_f) })
+    }
+    if !pp.highlight_stops.is_empty() {
+        splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cues_to_keys(pp.highlight_stops, show.fps, dur_f) })
+    } else if pp.highlight is .Some(h) {
         if h.reveal is .Some(c) { splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cue_to_keys(c, show.fps, dur_f) }) }
     }
 

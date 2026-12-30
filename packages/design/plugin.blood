@@ -10,6 +10,7 @@ pub struct CardRig {
     pub scroll_vel: f32
     pub pin_author: bool
     pub highlight_progress: f32
+    pub push_in: f32 = 0.0
     pub ground: Option<ui.Color>
 }
 
@@ -17,7 +18,7 @@ impl bloodshot.Painter for CardRig {
     fn draw(rig: CardRig, _sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         let root = v.style(ui.Style { bg: rig.ground })
         v.stack("frame", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            rig.ready.draw(rig.icons, rig.scroll, rig.scroll_vel, rig.pin_author, rig.highlight_progress, mut stage, mut v)
+            rig.ready.draw(rig.icons, rig.scroll, rig.scroll_vel, rig.pin_author, rig.highlight_progress, rig.push_in, mut stage, mut v)
         }
     }
 }
@@ -146,6 +147,8 @@ priv fn card_layout_eq(a: TweetCard, b: TweetCard) -> bool {
         && a.fit_photo == b.fit_photo
         && a.include_community_note == b.include_community_note
         && a.show_view_metrics == b.show_view_metrics
+        && a.scroll_target == b.scroll_target
+        && a.push_in_target == b.push_in_target
         && a.highlight_phrase == b.highlight_phrase
         && a.highlight_color == b.highlight_color
 }
@@ -262,6 +265,7 @@ priv fn render_tweet_inner(
                     scroll_vel: q_card.scroll_vel
                     pin_author: q_card.pin_author
                     highlight_progress: q_card.highlight_progress
+                    push_in: q_card.push_in
                     ground
                 }
             }

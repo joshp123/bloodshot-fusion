@@ -70,6 +70,7 @@ proj:SetSetting("colorSpaceOutput", "Rec.709-A")
 local tl = proj:GetMediaPool():CreateEmptyTimeline($tname)
 assert(tl, "Cannot create timeline '" .. $tname .. "'")
 for _ = 1, 4 do tl:AddTrack("video") end
+resolve:OpenPage("edit")
 """
     } else {
         """
@@ -638,7 +639,8 @@ local tr_name = ${lua_quote(tr_name)}
 local tr_frames = $tr_frames
 
 local function apply_one_spline(comp, node, inp_name, kf_list)
-  comp.CurrentTime = 0
+  local attrs = comp:GetAttrs() or {}
+  comp.CurrentTime = attrs.COMPN_GlobalStart or 0
   local sp = comp:BezierSpline()
   node[inp_name] = sp
   local kfs = {}
@@ -849,7 +851,7 @@ else
       saved_splines[sp_k] = read_live_spline_sig(node, sp_k)
       saved_specs[sp_k] = desired_spline_sig(kf_list)
     end
-    node:SetData("BF_SYNC", { id = stable_id, last = desired, splines = saved_splines, spline_specs = saved_specs, transition = "", srt_sig = $srt_sig_lua })
+    node:SetData("BF_SYNC", { id = stable_id, origin_frame = rec_frame, last = desired, splines = saved_splines, spline_specs = saved_specs, transition = "", srt_sig = $srt_sig_lua })
   end)
   comp:Unlock()
   if not ok then error(err) end
@@ -1043,11 +1045,15 @@ for f_off, mk in pairs(tl:GetMarkers() or {}) do
     overlapping_tl_markers[tostring(f_off)] = mk
   end
 end
+local c_attrs = comp:GetAttrs() or {}
 result = {
   uniqueId = clip:GetUniqueId(),
   name = clip:GetName(),
   tool = node.Name,
   syncId = sync_meta and sync_meta.id or nil,
+  originFrame = sync_meta and sync_meta.origin_frame or nil,
+  globalStart = c_attrs.COMPN_GlobalStart,
+  globalEnd = c_attrs.COMPN_GlobalEnd,
   comments = node:GetInput("Comments") or "",
   start = c_start,
   end_frame = c_end,

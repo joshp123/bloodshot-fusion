@@ -7,7 +7,7 @@ priv struct SpotlightRig {
 }
 
 priv fn build_spotlight_rig(mut seq: bloodshot.Seq, start_ns: u64, earth: tweet.MipSet) -> SpotlightRig
-    needs { bloodshot.TextHost }
+    needs { bloodshot.TextHost, tweet.MipHost }
 {
     let zoom = seq.prop("spot.zoom", 0.0)
     let highlight = seq.prop("spot.hl", 0.0)

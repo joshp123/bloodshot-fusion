@@ -88,7 +88,7 @@ priv fn cmd_patch(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.E
     let num_flags: Vec<(str, str)> = [
         ("--box-width", "InputBoxWidth"), ("--text-size", "InputTextSize"), ("--max-height", "InputMaxHeight"),
         ("--pos-x", "InputPosX"), ("--pos-y", "InputPosY"), ("--corners", "InputCorners"),
-        ("--scroll", "InputScroll"), ("--zoom", "InputZoom"), ("--reveal", "InputReveal"), ("--focus", "InputFocus"),
+        ("--scroll", "InputScroll"), ("--push-in", "InputPushIn"), ("--zoom", "InputZoom"), ("--reveal", "InputReveal"), ("--focus", "InputFocus"),
         ("--badge-scale", "InputBadgeScale"),
     ]
     for (flag, key) in num_flags {
@@ -111,6 +111,8 @@ priv fn cmd_patch(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.E
     }
     let str_flags: Vec<(str, str)> = [
         ("--highlight", "InputHighlightPhrase"),
+        ("--scroll-target", "InputScrollTarget"),
+        ("--push-in-target", "InputPushInTarget"),
         ("--paper-color", "InputPaperColor"),
         ("--backdrop-color", "InputBackdropColor"),
         ("--backdrop-image", "InputBackdropImage"),

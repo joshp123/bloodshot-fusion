@@ -155,6 +155,41 @@ pub fn resolve_accent(accent_idx: i32, accent_hex: str) -> (ui.Color, ui.Color) 
     }
 }
 
+/// Convert a translucent highlight color (drawn SrcOver white paper behind text) into its exact
+/// linear Multiply equivalent (drawn over rasterized screenshots so black text stays crisp and
+/// white paper matches the text highlighter identically).
+pub fn multiply_highlight_color(hl: ui.Color) -> ui.Color {
+    let a = std.num.clamp<f32>(hl.a, 0.0, 1.0)
+    ui.Color {
+        r: hl.r * a + (1.0 - a)
+        g: hl.g * a + (1.0 - a)
+        b: hl.b * a + (1.0 - a)
+        a: 1.0
+    }
+}
+
+/// Evaluate piecewise-linear stop interpolation across named scroll or push-in targets.
+/// - Empty `stops`: returns `(progress, 1.0)` (raw 0..1 slider behaviour).
+/// - Single stop `[s0]`: returns `(s0, 0.0)` so typing a named place in Inspector jumps directly there.
+/// - `N >= 2` stops: interpolates `progress` in `[0, 1]` through every stop in order, returning
+///   `(resolved_value, local_slope)` so directional motion blur matches real pixel velocity.
+pub fn eval_place_stops(stops: Vec<f32>, progress: f32) -> (f32, f32) {
+    if stops.is_empty() {
+        return (std.num.clamp<f32>(progress, 0.0, 1.0), 1.0)
+    }
+    if stops.len() == 1 {
+        return (stops[0], 0.0)
+    }
+    let u = std.num.clamp<f32>(progress, 0.0, 1.0)
+    let segs = (stops.len() - 1).to_f32()
+    let scaled = u * segs
+    let idx = std.num.min<u64>(scaled.floor().to_u64(), stops.len() - 2)
+    let local_t = scaled - idx.to_f32()
+    let a = stops[idx]
+    let b = stops[idx + 1]
+    (a + (b - a) * local_t, (b - a) * segs)
+}
+
 /// Backdrop configuration for cards and shows. Transparent by default.
 pub enum Backdrop {
     Clear

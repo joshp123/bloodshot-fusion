@@ -1,0 +1,490 @@
+/// Generic spoken-moment & named-place authoring layer (`Episode`, `Moment`, `MoveTrack`).
+/// Compiles human-readable episode scripts (`when(speaker, "...")`, `show(...)`, `animate(...)`,
+/// `scroll_to(place)`, `highlight(place)`, `push_in(place)`) into trim-safe `EditPlan` clips
+/// driven by the diarized word-level `Transcript` and Resolve Fusion `BezierSpline` keyframes.
+namespace resolve
+
+@derive(Copy, Eq)
+pub enum PictureLayout { Below, Beside, Off }
+
+@derive(Copy)
+pub struct TweetLook {
+    pub picture: PictureLayout = .Below
+    pub quoted_tweet: bool = true
+    pub counts: bool = true
+}
+
+@derive(Copy)
+pub struct ChartLook {
+    pub lower_is_better: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum ArrangeAs { Row, Pile }
+
+@derive(Copy, Eq)
+pub enum AddMode { Together, SlowThenFaster }
+
+@derive(Copy, Eq)
+pub enum UnderMode { Nothing, CameraSettings }
+
+@derive(Copy)
+pub struct Arrange {
+    pub as_layout: ArrangeAs = .Row
+    pub spread: f64 = 0.5
+    pub add: AddMode = .Together
+    pub thin_outline: bool = false
+    pub under: UnderMode = .Nothing
+}
+
+@derive(Copy, Eq)
+pub enum Behind { Dots, Camera, LastThing }
+
+@derive(Copy, Eq)
+pub enum On { Card, TornPaper }
+
+@derive(Copy, Eq)
+pub enum AtPos { Middle, Left, Right, Top }
+
+@derive(Copy, Eq)
+pub enum Drift { Still, SlowPush, SlowPull }
+
+@derive(Copy)
+pub struct Put {
+    pub then: bool = false
+    pub over: Behind = .Dots
+    pub on: On = .Card
+    pub at: AtPos = .Middle
+    pub drift: Drift = .Still
+}
+
+pub enum Thing {
+    Tweet { name: str, look: TweetLook }
+    Page { name: str }
+    Picture { name: str }
+    Clip { name: str }
+    Chart { name: str, look: ChartLook }
+    Prompt { words: str }
+    Text { head: str, rest: str }
+    Several { things: Vec<Thing>, arrange: Arrange }
+}
+
+pub fn thing_tweet(name: str, look: TweetLook = TweetLook {}) -> Thing { .Tweet { name: name.clone(), look } }
+pub fn thing_page(name: str) -> Thing { .Page { name: name.clone() } }
+pub fn thing_picture(name: str) -> Thing { .Picture { name: name.clone() } }
+pub fn thing_clip(name: str) -> Thing { .Clip { name: name.clone() } }
+pub fn thing_chart(name: str, look: ChartLook = ChartLook {}) -> Thing { .Chart { name: name.clone(), look } }
+pub fn thing_prompt(words: str) -> Thing { .Prompt { words: words.clone() } }
+pub fn thing_text(head: str, rest: str = "") -> Thing { .Text { head: head.clone(), rest: rest.clone() } }
+pub fn thing_several(move things: Vec<Thing>, arrange: Arrange = Arrange {}) -> Thing {
+    .Several { things: move things, arrange }
+}
+
+/// Asset lookup table mapping short names (e.g. `"hero_post"`) to URLs/IDs or file paths.
+pub struct EpisodeAssets {
+    pub tweets: Map<str, str> = Map.new()
+    pub pictures: Map<str, str> = Map.new()
+    pub clips: Map<str, str> = Map.new()
+    pub pages: Map<str, str> = Map.new()
+}
+
+/// Default animation timing policy for unpinned and spoken-word-pinned moves.
+@derive(Copy)
+pub struct MoveTiming {
+    pub scroll_duration_s: f64 = 1.2
+    pub highlight_duration_s: f64 = 0.65
+    pub push_in_duration_s: f64 = 1.0
+    pub lead_in_s: f64 = 0.6
+    pub step_gap_s: f64 = 0.85
+    pub tail_hold_s: f64 = 1.4
+    pub default_clip_s: f64 = 6.0
+}
+
+pub enum MoveAction {
+    ScrollTo { place: tweet.PlaceSpec, offset_s: f64, pinned: bool }
+    Highlight { place: tweet.PlaceSpec, offset_s: f64, pinned: bool }
+    PushIn { place: tweet.PlaceSpec, offset_s: f64, pinned: bool }
+}
+
+/// Collects moves inside `Moment.animate(...)`, resolving inner `when(speaker, said)` against the
+/// diarized transcript relative to the enclosing clip's start timestamp.
+pub struct MoveTrack {
+    pub transcript: Transcript
+    pub clip_start_s: f64
+    pub timing: MoveTiming
+    pub actions: Vec<MoveAction> = []
+    pub pinned_word_frames: Vec<i64> = []
+    pub fps: u32 = 25u32
+    priv seq_cursor_s: f64
+    priv active_pin_s: Option<f64> = .None
+    priv pin_local_offset_s: f64 = 0.0
+    priv error: Option<str> = .None
+}
+
+priv fn MoveTrack.next_offset(mut t: MoveTrack, dur_s: f64) -> (f64, bool) {
+    match t.active_pin_s {
+        .Some(pin_s) => {
+            let start = pin_s + t.pin_local_offset_s
+            t.pin_local_offset_s += dur_s * 0.85
+            if start + dur_s > t.seq_cursor_s {
+                t.seq_cursor_s = start + dur_s + t.timing.step_gap_s
+            }
+            (start, true)
+        }
+        .None => {
+            let start = t.seq_cursor_s
+            t.seq_cursor_s = start + dur_s + t.timing.step_gap_s
+            (start, false)
+        }
+    }
+}
+
+pub fn MoveTrack.scroll_to(mut t: MoveTrack, to: tweet.PlaceSpec) {
+    if to is .Undecided { return }
+    let (off, pinned) = t.next_offset(t.timing.scroll_duration_s)
+    t.actions.push(.ScrollTo { place: to.clone(), offset_s: off, pinned })
+}
+
+pub fn MoveTrack.highlight(mut t: MoveTrack, what: tweet.PlaceSpec) {
+    if what is .Undecided { return }
+    let (off, pinned) = t.next_offset(t.timing.highlight_duration_s)
+    t.actions.push(.Highlight { place: what.clone(), offset_s: off, pinned })
+}
+
+pub fn MoveTrack.push_in(mut t: MoveTrack, to: tweet.PlaceSpec) {
+    if to is .Undecided { return }
+    let (off, pinned) = t.next_offset(t.timing.push_in_duration_s)
+    t.actions.push(.PushIn { place: to.clone(), offset_s: off, pinned })
+}
+
+/// Pin nested moves to a spoken phrase inside the clip.
+pub fn MoveTrack.when(mut t: MoveTrack, speaker: str, said: str, body: (mut MoveTrack) -> ()) {
+    let found: Result<SpokenSpan, str> = try {
+        .Ok(t.transcript.find_phrase(speaker, said, t.clip_start_s, .None)?)
+    } catch {
+        e => .Err(e.detail)
+    }
+    match found {
+        .Err(msg) => {
+            if t.error.is_none() { t.error = .Some(msg) }
+        }
+        .Ok(span) => {
+            let rel = std.num.max<f64>(0.0, span.start_s - t.clip_start_s)
+            t.pinned_word_frames.push((span.start_s * t.fps.to_f64() + 0.5).to_i64())
+            let prev_pin = t.active_pin_s
+            let prev_off = t.pin_local_offset_s
+            t.active_pin_s = .Some(rel)
+            t.pin_local_offset_s = 0.0
+            body(mut t)
+            t.active_pin_s = prev_pin
+            t.pin_local_offset_s = prev_off
+        }
+    }
+}
+
+pub struct CompiledMoves {
+    pub scroll_target: str
+    pub scroll_stops: Vec<Cue>
+    pub highlight_phrase: str
+    pub highlight_stops: Vec<Cue>
+    pub push_in_target: str
+    pub push_in_stops: Vec<Cue>
+    pub min_duration_s: f64
+}
+
+/// Compile a `MoveTrack`'s ordered / word-pinned actions into Inspector strings and BezierSpline cues.
+pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMoves {
+    let scroll_places: Vec<tweet.PlaceSpec> = [.Top]
+    let scroll_times: Vec<(f64, f64)> = []
+    let hl_places: Vec<tweet.PlaceSpec> = []
+    let hl_times: Vec<(f64, f64)> = []
+    let push_places: Vec<tweet.PlaceSpec> = [.Top]
+    let push_times: Vec<(f64, f64)> = []
+    let max_end_s: f64 = 0.0
+
+    for act in actions {
+        match act {
+            .ScrollTo { place, offset_s, .. } => {
+                scroll_places.push(place.clone())
+                let end_s = offset_s + timing.scroll_duration_s
+                scroll_times.push((offset_s, end_s))
+                if end_s > max_end_s { max_end_s = end_s }
+            }
+            .Highlight { place, offset_s, .. } => {
+                hl_places.push(place.clone())
+                let end_s = offset_s + timing.highlight_duration_s
+                hl_times.push((offset_s, end_s))
+                if end_s > max_end_s { max_end_s = end_s }
+            }
+            .PushIn { place, offset_s, .. } => {
+                push_places.push(place.clone())
+                let end_s = offset_s + timing.push_in_duration_s
+                push_times.push((offset_s, end_s))
+                if end_s > max_end_s { max_end_s = end_s }
+            }
+        }
+    }
+
+    let scroll_target = if scroll_times.is_empty() { "" } else { tweet.encode_place_list(scroll_places) }
+    let scroll_stops: Vec<Cue> = []
+    if !scroll_times.is_empty() {
+        let n = scroll_times.len().to_f32()
+        for i in 0..scroll_times.len() {
+            let (s0, s1) = scroll_times[i]
+            scroll_stops.push(Cue.range(s0, s1, i.to_f32() / n, (i + 1).to_f32() / n))
+        }
+    }
+
+    let highlight_phrase = if hl_places.is_empty() { "" } else { tweet.encode_place_list(hl_places) }
+    let highlight_stops: Vec<Cue> = []
+    if !hl_times.is_empty() {
+        let n = hl_times.len().to_f32()
+        for i in 0..hl_times.len() {
+            let (s0, s1) = hl_times[i]
+            highlight_stops.push(Cue.range(s0, s1, i.to_f32() / n, (i + 1).to_f32() / n))
+        }
+    }
+
+    let push_in_target = if push_times.is_empty() { "" } else { tweet.encode_place_list(push_places) }
+    let push_in_stops: Vec<Cue> = []
+    if !push_times.is_empty() {
+        let n = push_times.len().to_f32()
+        for i in 0..push_times.len() {
+            let (s0, s1) = push_times[i]
+            push_in_stops.push(Cue.range(s0, s1, i.to_f32() / n, (i + 1).to_f32() / n))
+        }
+    }
+
+    let min_dur = if max_end_s > 0.0 {
+        std.num.max<f64>(timing.default_clip_s, max_end_s + timing.tail_hold_s)
+    } else {
+        timing.default_clip_s
+    }
+
+    CompiledMoves {
+        scroll_target
+        scroll_stops
+        highlight_phrase
+        highlight_stops
+        push_in_target
+        push_in_stops
+        min_duration_s: min_dur
+    }
+}
+
+/// Top-level spoken-word-driven episode builder wrapping `Show` + `Transcript` + `EpisodeAssets`.
+pub struct Episode {
+    pub show: Show
+    pub transcript: Transcript
+    pub assets: EpisodeAssets
+    pub timing: MoveTiming = MoveTiming {}
+    pub cursor_s: f64 = 0.0
+    pub clip_seq: u64 = 0
+    pub last_clip_id: str = ""
+    pub track: u32 = 2u32
+    /// Optional explicit timeline origin offset subtracted from transcript timestamps (e.g. for excerpts).
+    pub origin_s: f64 = 0.0
+}
+
+pub fn Episode.new(
+    move show: Show,
+    move transcript: Transcript,
+    move assets: EpisodeAssets,
+    timing: MoveTiming = MoveTiming {},
+) -> Episode {
+    Episode { show: move show, transcript: move transcript, assets: move assets, timing }
+}
+
+/// Active spoken moment inside `Episode.when(...)`.
+pub struct Moment {
+    pub ep: Episode
+    pub moment_s: f64
+    pub speaker: str
+    pub said: str
+    priv error: Option<str> = .None
+}
+
+/// Start a block at the exact word-level timestamp when `speaker` says `said`.
+pub fn Episode.when(
+    mut ep: Episode,
+    speaker: str,
+    said: str,
+    body: (mut Moment) -> (),
+) fails { bloodshot.Error } {
+    let span = ep.transcript.find_phrase(speaker, said, ep.cursor_s, .None) catch {
+        _ => ep.transcript.find_phrase(speaker, said, 0.0, .None)?
+    }
+    ep.cursor_s = span.start_s
+
+    let moved_ep = std.mem.replace(mut ep, Episode {
+        show: Show.new(design.Look {}, 25u32)
+        transcript: Transcript { words: [] }
+        assets: EpisodeAssets {}
+    })
+    let m = Moment { ep: move moved_ep, moment_s: span.start_s, speaker: speaker.clone(), said: said.clone() }
+    body(mut m)
+    let err = m.error.clone()
+    ep = move m.ep
+    if err is .Some(msg) {
+        fail bloodshot.err(.InvalidInput, msg)
+    }
+}
+
+priv fn Moment.next_id(mut m: Moment, prefix: str, name: str) -> str {
+    m.ep.clip_seq += 1
+    "${prefix}_${m.ep.clip_seq}_$name"
+}
+
+priv fn Moment.place_thing(
+    mut m: Moment,
+    thing: Thing,
+    put: Put,
+    compiled: Option<CompiledMoves>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
+    let tl_s = std.num.max<f64>(0.0, m.moment_s - m.ep.origin_s)
+    let at_frame = (tl_s * m.ep.show.fps.to_f64() + 0.5).to_i64()
+    let target_track = if put.over == .LastThing { m.ep.track + 1u32 } else { m.ep.track }
+    if !put.then && !m.ep.show.generators.is_empty() {
+        let last_idx = m.ep.show.generators.len() - 1
+        let prev_track = m.ep.show.generators[last_idx].track
+        let prev_at = m.ep.show.generators[last_idx].at_frame
+        let prev_dur = m.ep.show.generators[last_idx].duration_frames
+        let prev_id = m.ep.show.generators[last_idx].id.clone()
+        if prev_track == target_track && prev_at < at_frame && (prev_at + prev_dur) > at_frame {
+            m.ep.show.generators[last_idx].duration_frames = std.num.max<i64>(1, at_frame - prev_at)
+            m.ep.show.update_clip_end(prev_id, at_frame)
+        }
+    }
+    let at = if put.then && !m.ep.last_clip_id.is_empty() {
+        At.after(m.ep.last_clip_id)
+    } else {
+        At.seconds(tl_s)
+    }
+    let backdrop: Option<design.Backdrop> = match put.over {
+        .Camera => .Some(.Clear)
+        .LastThing => .Some(.Clear)
+        .Dots => .None
+    }
+    let dur_s = match compiled {
+        .Some(cm) => cm.min_duration_s
+        .None => m.ep.timing.default_clip_s
+    }
+
+    match thing {
+        .Tweet { name, look } => {
+            let url = m.ep.assets.tweets.lookup(name) ?? name.clone()
+            let id = m.next_id("tw", name)
+            let (sc_target, sc_stops, hl_phrase, hl_stops, pi_target, pi_stops): (str, Vec<Cue>, str, Vec<Cue>, str, Vec<Cue>) = match compiled {
+                .Some(cm) => (cm.scroll_target.clone(), cm.scroll_stops.clone(), cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.push_in_target.clone(), cm.push_in_stops.clone())
+                .None => ("", [], "", [], "", [])
+            }
+            let transition = if put.then && !m.ep.last_clip_id.is_empty() { "BF Scroll Reveal" } else { "" }
+            m.ep.show.tweet(TweetPlacement {
+                id: id.clone()
+                name: name.clone()
+                url
+                at
+                seconds: dur_s
+                track: if put.over == .LastThing { m.ep.track + 1u32 } else { m.ep.track }
+                backdrop
+                include_quoted_tweet: look.quoted_tweet
+                full_quote: true
+                include_picture: look.picture != .Off
+                show_view_metrics: look.counts
+                scroll_target: sc_target
+                scroll_stops: sc_stops
+                push_in_target: pi_target
+                push_in_stops: pi_stops
+                highlight_phrase: hl_phrase
+                highlight_stops: hl_stops
+                transition
+                enforce_reading_pace: false
+            })?
+            m.ep.last_clip_id = id
+        }
+        .Picture { name } => {
+            let img = m.ep.assets.pictures.lookup(name) ?? name.clone()
+            let id = m.next_id("pic", name)
+            let (hl_phrase, hl_stops, pi_target, pi_stops): (str, Vec<Cue>, str, Vec<Cue>) = match compiled {
+                .Some(cm) => (cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.push_in_target.clone(), cm.push_in_stops.clone())
+                .None => ("", [], "", [])
+            }
+            m.ep.show.picture(PicturePlacement {
+                id: id.clone()
+                name: name.clone()
+                image: img
+                at
+                seconds: dur_s
+                track: if put.over == .LastThing { m.ep.track + 1u32 } else { m.ep.track }
+                highlight_phrase: hl_phrase
+                highlight_stops: hl_stops
+                push_in_target: pi_target
+                push_in_stops: pi_stops
+            })?
+            m.ep.last_clip_id = id
+        }
+        .Clip { name } => {
+            let path = m.ep.assets.clips.lookup(name) ?? name.clone()
+            let id = m.next_id("clip", name)
+            m.ep.show.media(MediaPlacement {
+                id: id.clone()
+                name: name.clone()
+                path
+                at
+                seconds: dur_s
+                track: m.ep.track
+            })?
+            m.ep.last_clip_id = id
+        }
+        .Text { head, rest } => {
+            let id = m.next_id("txt", "note")
+            let pos_x: f32 = match put.at { .Left => -480.0, .Right => 480.0, _ => 0.0 }
+            let pos_y: f32 = match put.at { .Top => -340.0, _ => -220.0 }
+            m.ep.show.note(NotePlacement {
+                id: id.clone()
+                name: head.clone()
+                at
+                seconds: dur_s
+                track: if put.over == .LastThing || put.over == .Camera { m.ep.track + 1u32 } else { m.ep.track }
+                text: head.clone()
+                subtext: rest.clone()
+                pos_x
+                pos_y
+            })?
+        }
+        _ => {
+            // Extension point for later primitives (`Page`, `Chart`, `Prompt`, `Several`).
+        }
+    }
+}
+
+pub fn Moment.show(mut m: Moment, move thing: Thing, put: Put = Put {})
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+{
+    let res: Result<(), str> = try { m.place_thing(thing, put, .None)?; .Ok(()) } catch { e => .Err(e.detail) }
+    if res is .Err(msg) && m.error.is_none() { m.error = .Some(msg) }
+}
+
+pub fn Moment.animate(mut m: Moment, move thing: Thing, put: Put = Put {}, moves: (mut MoveTrack) -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env }
+{
+    let mt = MoveTrack {
+        transcript: m.ep.transcript.clone()
+        clip_start_s: m.moment_s
+        timing: m.ep.timing
+        fps: m.ep.show.fps
+        seq_cursor_s: m.ep.timing.lead_in_s
+    }
+    moves(mut mt)
+    if mt.error is .Some(msg) {
+        if m.error.is_none() { m.error = .Some(msg) }
+        return
+    }
+    let compiled = compile_moves(mt.actions, m.ep.timing)
+    let res: Result<(), str> = try { m.place_thing(thing, put, .Some(compiled))?; .Ok(()) } catch { e => .Err(e.detail) }
+    if res is .Err(msg) && m.error.is_none() { m.error = .Some(msg) }
+}
+
+pub fn Episode.finish(move ep: Episode) -> EditPlan {
+    (move ep.show).finish()
+}
