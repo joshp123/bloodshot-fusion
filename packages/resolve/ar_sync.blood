@@ -211,9 +211,9 @@ end
 local summary = {}
 local existing_markers = tl:GetMarkers() or {}
 local function find_marker_frame(sid)
-  local needle = "id=" .. sid
   for mf, m in pairs(existing_markers) do
-    if (m.note or ""):find(needle, 1, true) then return mf end
+    local note = m.note or ""
+    if note:match("^id=([^%s]+)") == sid then return mf end
   end
   return nil
 end
@@ -251,11 +251,12 @@ for _, cg in ipairs(plan_clips) do
     if type(meta) == "table" and meta.id then by_id[meta.id] = tool end
   end
 
-  local prev = mi
+  -- Preserve any existing Fusion tools upstream of MediaOut1 instead of bypassing them
+  local mo_in = mo:FindMainInput(1)
+  local prev_out = (mo_in and mo_in:GetConnectedOutput()) or mi:FindMainOutput(1)
   local placed_n, updated_n = 0, 0
   for idx, sg in ipairs(cg.signs) do
     local node = by_id[sg.id]
-    local is_new = false
     if not node then
       node = comp:AddTool("ofx.com.bloodshotfusion.BFARSign", idx, 0)
       assert(node, "Failed to add BFARSign — check BloodshotFusion.ofx.bundle")
@@ -266,8 +267,9 @@ for _, cg in ipairs(plan_clips) do
       node:SetInput("FocusMatch", 1.0)
       node.SourceOffset:SetExpression("-MediaIn1.GlobalIn")
       node:SetData("BF_SYNC_AR", { id = sg.id, spec = sg.spec, bsoc = sg.bsoc })
+      assert(node:ConnectInput("Source", prev_out), "ConnectInput Source failed on " .. sg.id)
+      prev_out = node:FindMainOutput(1)
       placed_n = placed_n + 1
-      is_new = true
     else
       local meta = node:GetData("BF_SYNC_AR") or {}
       if meta.spec ~= sg.spec then node:SetInput("SpecPath", sg.spec); meta.spec = sg.spec end
@@ -275,10 +277,6 @@ for _, cg in ipairs(plan_clips) do
       node:SetData("BF_SYNC_AR", meta)
       updated_n = updated_n + 1
     end
-    if is_new then
-      assert(node:ConnectInput("Source", prev:FindMainOutput(1)), "ConnectInput Source failed on " .. sg.id)
-    end
-    prev = node
 
     local want_mf = clip_offset_tl + sg.cue
     local old_mf = find_marker_frame(sg.id)
@@ -291,8 +289,8 @@ for _, cg in ipairs(plan_clips) do
       existing_markers[want_mf] = { note = "id=" .. sg.id }
     end
   end
-  if placed_n > 0 and #cg.signs > 0 then
-    assert(mo:ConnectInput("Input", prev:FindMainOutput(1)), "ConnectInput MediaOut1 failed")
+  if placed_n > 0 then
+    assert(mo:ConnectInput("Input", prev_out), "ConnectInput MediaOut1 failed")
   end
   summary[#summary + 1] = { clip = titem:GetName(), placed = placed_n, updated = updated_n, signs = #cg.signs }
 end

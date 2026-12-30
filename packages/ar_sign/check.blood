@@ -39,8 +39,7 @@ priv fn srgb_u8_to_lin(u: u8) -> f32 {
     if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
 }
 
-priv fn bt709_u8_to_lin(u: u8) -> f32 {
-    let e = u.to_f32() / 255.0
+priv fn bt709_to_lin(e: f32) -> f32 {
     if e < 0.081 { e / 4.5 } else { std.f32.pow((e + 0.099) / 1.099, 1.0 / 0.45) }
 }
 
@@ -350,21 +349,52 @@ pub fn check_ar_sign_frame(
                 let mx = fx - rx.to_f32()
                 let my = fy - ry.to_f32()
                 if mx >= 0.0 && mx < rw.to_f32() && my >= 0.0 && my < rh.to_f32() {
-                    let ix = std.num.max<i64>(0, std.num.min<i64>(rw.to_i64() - 1, mx.to_i64())).to_u64()
-                    let iy = std.num.max<i64>(0, std.num.min<i64>(rh.to_i64() - 1, my.to_i64())).to_u64()
-                    vis = w_plane[iy * rw.to_u64() + ix].to_f32() / 255.0
+                    // Exact bilinear normalized sampling parity with Metal BFArCompositeKernel (coord::normalized, filter::linear, clamp_to_edge)
+                    let muv_x = (mx + 0.5) / rw.to_f32()
+                    let muv_y = (my + 0.5) / rh.to_f32()
+                    let wx = std.f32.clamp(muv_x * rw.to_f32() - 0.5, 0.0, (rw - 1).to_f32())
+                    let wy = std.f32.clamp(muv_y * rh.to_f32() - 0.5, 0.0, (rh - 1).to_f32())
+                    let wx0 = std.f32.floor(wx).to_u64()
+                    let wy0 = std.f32.floor(wy).to_u64()
+                    let wx1 = std.num.min<u64>(rw.to_u64() - 1, wx0 + 1)
+                    let wy1 = std.num.min<u64>(rh.to_u64() - 1, wy0 + 1)
+                    let wtx = wx - wx0.to_f32()
+                    let wty = wy - wy0.to_f32()
+                    let rw_u = rw.to_u64()
+                    let w00 = w_plane[wy0 * rw_u + wx0].to_f32() / 255.0
+                    let w10 = w_plane[wy0 * rw_u + wx1].to_f32() / 255.0
+                    let w01 = w_plane[wy1 * rw_u + wx0].to_f32() / 255.0
+                    let w11 = w_plane[wy1 * rw_u + wx1].to_f32() / 255.0
+                    vis = (w00 * (1.0 - wtx) + w10 * wtx) * (1.0 - wty) + (w01 * (1.0 - wtx) + w11 * wtx) * wty
                     if vis < 0.5 { occl_px += 1 }
                     if vis > 0.01 && vis < 0.99 {
-                        let hx = std.num.min<u64>(hw - 1, ix / 2)
-                        let hy = std.num.min<u64>(hh - 1, iy / 2)
-                        let fo = (hy * hw + hx) * 3u64
-                        let r8 = f_plane[fo + 0]
-                        let g8 = f_plane[fo + 1]
-                        let b8 = f_plane[fo + 2]
-                        if (r8 | g8 | b8) != 0u8 {
-                            fr = bt709_u8_to_lin(r8)
-                            fg = bt709_u8_to_lin(g8)
-                            fb = bt709_u8_to_lin(b8)
+                        let fxf = std.f32.clamp(muv_x * hw.to_f32() - 0.5, 0.0, (hw - 1).to_f32())
+                        let fyf = std.f32.clamp(muv_y * hh.to_f32() - 0.5, 0.0, (hh - 1).to_f32())
+                        let fx0 = std.f32.floor(fxf).to_u64()
+                        let fy0 = std.f32.floor(fyf).to_u64()
+                        let fx1 = std.num.min<u64>(hw - 1, fx0 + 1)
+                        let fy1 = std.num.min<u64>(hh - 1, fy0 + 1)
+                        let ftx = fxf - fx0.to_f32()
+                        let fty = fyf - fy0.to_f32()
+                        let c00 = (fy0 * hw + fx0) * 3u64
+                        let c10 = (fy0 * hw + fx1) * 3u64
+                        let c01 = (fy1 * hw + fx0) * 3u64
+                        let c11 = (fy1 * hw + fx1) * 3u64
+                        let a00 = if (f_plane[c00] | f_plane[c00 + 1] | f_plane[c00 + 2]) != 0u8 { 1.0f32 } else { 0.0f32 }
+                        let a10 = if (f_plane[c10] | f_plane[c10 + 1] | f_plane[c10 + 2]) != 0u8 { 1.0f32 } else { 0.0f32 }
+                        let a01 = if (f_plane[c01] | f_plane[c01 + 1] | f_plane[c01 + 2]) != 0u8 { 1.0f32 } else { 0.0f32 }
+                        let a11 = if (f_plane[c11] | f_plane[c11 + 1] | f_plane[c11 + 2]) != 0u8 { 1.0f32 } else { 0.0f32 }
+                        let fa = (a00 * (1.0 - ftx) + a10 * ftx) * (1.0 - fty) + (a01 * (1.0 - ftx) + a11 * ftx) * fty
+                        if fa > 0.5 {
+                            let fr_e = ((f_plane[c00].to_f32() * (1.0 - ftx) + f_plane[c10].to_f32() * ftx) * (1.0 - fty)
+                                      + (f_plane[c01].to_f32() * (1.0 - ftx) + f_plane[c11].to_f32() * ftx) * fty) / 255.0
+                            let fg_e = ((f_plane[c00 + 1].to_f32() * (1.0 - ftx) + f_plane[c10 + 1].to_f32() * ftx) * (1.0 - fty)
+                                      + (f_plane[c01 + 1].to_f32() * (1.0 - ftx) + f_plane[c11 + 1].to_f32() * ftx) * fty) / 255.0
+                            let fb_e = ((f_plane[c00 + 2].to_f32() * (1.0 - ftx) + f_plane[c10 + 2].to_f32() * ftx) * (1.0 - fty)
+                                      + (f_plane[c01 + 2].to_f32() * (1.0 - ftx) + f_plane[c11 + 2].to_f32() * ftx) * fty) / 255.0
+                            fr = bt709_to_lin(fr_e)
+                            fg = bt709_to_lin(fg_e)
+                            fb = bt709_to_lin(fb_e)
                             has_f = true
                         }
                     }
