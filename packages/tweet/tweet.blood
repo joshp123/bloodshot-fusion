@@ -455,11 +455,11 @@ priv fn Tweet.emit_place_highlights(
             let include_line: Vec<bool> = []
             for i in 0..shown {
                 let txt = lines[i].text.trim()
-                let keep = !txt.is_empty() && !is_link_only_line(txt)
-                include_line.push(keep)
-                let w = if keep { bloodshot.exact_advance(lines[i].text, size, CHIRP) + 4.0 } else { 0.0 }
+                let is_prose = !txt.is_empty() && !is_link_only_line(txt)
+                include_line.push(is_prose)
+                let w = if is_prose { bloodshot.exact_advance(lines[i].text, size, CHIRP) + 4.0 } else { 0.0 }
                 widths.push(w)
-                if keep { total_w += std.num.max<f32>(1.0, w) }
+                if is_prose { total_w += std.num.max<f32>(1.0, w) }
             }
             let acc: f32 = 0.0
             let denom = std.num.max<f32>(1.0, total_w)
@@ -491,8 +491,8 @@ priv fn is_x_link_token(tok: str) -> bool {
     if tok.starts_with("@") && tok.len() > 1 { return true }
     if tok.starts_with("#") && tok.len() > 1 { return true }
     if tok.starts_with("http://") || tok.starts_with("https://") { return true }
-    if tok.contains(".com/") || tok.contains(".org/") || tok.contains(".dev/") || tok.contains(".ai/")
-        || tok.contains(".gov/") || tok.contains(".edu/") || tok.contains(".io/") || tok.contains(".net/")
+    if tok.contains(".com/") || tok.contains(".org/") || tok.contains(".gov/") || tok.contains(".edu/")
+        || tok.contains(".net/") || tok.contains(".io/") || tok.contains(".dev/") || tok.contains(".ai/")
         || tok.contains(".co/") || tok.contains(".uk/")
     {
         return true
@@ -500,15 +500,15 @@ priv fn is_x_link_token(tok: str) -> bool {
     false
 }
 
-priv fn is_link_only_line(text: str) -> bool {
-    let any = false
-    for tok in text.split(" ") {
-        let s = tok.trim()
-        if s.is_empty() { continue }
-        any = true
-        if !is_x_link_token(s) { return false }
+priv fn is_link_only_line(line: str) -> bool {
+    let any_tok = false
+    for raw in line.split(" ") {
+        let tok = raw.trim()
+        if tok.is_empty() { continue }
+        any_tok = true
+        if !is_x_link_token(tok) { return false }
     }
-    any
+    any_tok
 }
 
 /// Emit a body line with authentic X blue tinting for @mentions, #hashtags, and links.

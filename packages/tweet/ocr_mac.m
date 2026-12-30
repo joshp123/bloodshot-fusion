@@ -66,7 +66,8 @@ static NSData *ocr_run_vision(NSString *srcPath) {
 
     VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] init];
     req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-    req.usesLanguageCorrection = NO;
+    req.usesLanguageCorrection = YES;
+    req.automaticallyDetectsLanguage = YES;
     req.minimumTextHeight = 0.004f;
     req.recognitionLanguages = @[ @"en-US", @"zh-Hans" ];
 
@@ -182,7 +183,7 @@ uint64_t bf_tweet_ocr_image(
             key = ocr_fnv1a64(&mt, sizeof(mt), key);
             key = ocr_fnv1a64(&sz, sizeof(sz), key);
             mkdir("/tmp/bf-ocr", 0755);
-            NSString *cachePath = [NSString stringWithFormat:@"/tmp/bf-ocr/%016llx_v1.json",
+            NSString *cachePath = [NSString stringWithFormat:@"/tmp/bf-ocr/%016llx_v2.json",
                                    (unsigned long long)key];
 
             json = [NSData dataWithContentsOfFile:cachePath];

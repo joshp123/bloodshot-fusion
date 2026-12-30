@@ -9,11 +9,11 @@ pub struct TweetCard {
     /// Body text size in 1080p logical px (X body = 17 CSS px). Scales entire tweet proportionally.
     pub text_size: f32 = 40.0
     /// Maximum vertical window height in 1080p logical px before scrolling.
-    pub max_height: f32 = 846.0
+    pub max_height: f32 = 810.0
     /// Horizontal offset from frame centre in 1080p logical px.
     pub pos_x: f32 = 0.0
     /// Vertical offset from frame centre in 1080p logical px.
-    pub pos_y: f32 = -90.0
+    pub pos_y: f32 = -99.0
     /// Physical corner radius in 1080p logical px.
     pub corners: f32 = 18.0
     /// Theme index (0=Light, 1=Warm, 2=Dark) + optional hex paper override.
@@ -253,7 +253,7 @@ priv fn layout_beside(
 ) -> ReadyCard needs { bloodshot.TextHost, tweet.MipHost } {
     let pic = post.pictures[0]
     let pad: f32 = 36.0
-    let card_h = std.num.clamp<f32>(card.max_height, 360.0, 860.0)
+    let card_h = std.num.clamp<f32>(card.max_height, 360.0, 810.0)
     let max_card_w = std.num.clamp<f32>(card.box_width * 1.2941, 680.0, 1820.0)
     let pw = std.num.max<f32>(1.0, pic.width)
     let ph = std.num.max<f32>(1.0, pic.height)

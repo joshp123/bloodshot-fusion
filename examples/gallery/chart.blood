@@ -43,7 +43,6 @@ priv fn build_chart_rig(mut seq: bloodshot.Seq, start_ns: u64) -> ChartRig
     let base = design.ChartCard {
         title: "Shots by scene"
         data_spec: SHOTS
-        ring_range: "1..2"
         box_width: 860.0
         max_height: 514.0
         pos_y: -53.0

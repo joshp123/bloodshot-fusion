@@ -31,16 +31,20 @@ test "resolve: SyncOptions validation enforces safe defaults and explicit fresh-
 
 test "resolve: templates generate cleanly from stock schema and custom Look" {
     let plugins = design.stock_plugins()
-    assert plugins.len() == 8
+    assert plugins.len() == 9
     let tweet_gen = generator_setting_from_schema(plugins[0], "")
     assert tweet_gen.contains("InputBackdropColor")
     assert tweet_gen.contains("InputPaperColor")
     assert tweet_gen.contains("InputFullQuote")
     assert tweet_gen.contains("InputDrift")
-    let page_gen = generator_setting_from_schema(plugins[6], "")
+    let page_gen = generator_setting_from_schema(plugins[5], "")
     assert page_gen.contains("InputPageImage") && page_gen.contains("InputScrollTarget")
-    let sev_gen = generator_setting_from_schema(plugins[7], "")
+    let sev_gen = generator_setting_from_schema(plugins[6], "")
     assert sev_gen.contains("InputItems") && sev_gen.contains("InputSwapItems") && sev_gen.contains("InputSpread")
+    let prompt_gen = generator_setting_from_schema(plugins[7], "")
+    assert prompt_gen.contains("InputPromptText") && prompt_gen.contains("InputSendProgress")
+    let cam_gen = generator_setting_from_schema(plugins[8], "")
+    assert cam_gen.contains("InputVideoPaths") && cam_gen.contains("InputSwapProgress")
     let tr = scroll_reveal_transition_setting(design.Look {
         card: design.CardMetrics { max_height: 760.0, pos_y: -60.0 }
     })
@@ -320,7 +324,7 @@ test "resolve: chained page clips stay trim-isolated and several compiles row, s
         }?
 
         let plan = (move ep).finish()
-        assert plan.generators.len() == 5
+        assert plan.generators.len() == 6
         assert plan.generators[0].generator == "BF Page"
         assert plan.generators[0].inputs_json.contains("section:Builders")
         assert !plan.generators[0].inputs_json.contains("Operators")
@@ -333,11 +337,13 @@ test "resolve: chained page clips stay trim-isolated and several compiles row, s
         assert plan.generators[3].inputs_json.contains("/tmp/a_graded.mov")
         assert plan.generators[3].inputs_json.contains("\"InputDrift\":1")
         assert plan.generators[3].splines_json.contains("InputSwap")
-        assert plan.generators[4].generator == "BF Several"
-        assert plan.generators[4].inputs_json.contains("\"InputLayoutMode\":1")
-        assert plan.generators[4].inputs_json.contains("\"InputAddMode\":1")
-        assert plan.generators[4].inputs_json.contains("\"InputThinOutline\":1")
-        assert plan.generators[4].splines_json.contains("InputReveal")
+        assert plan.generators[4].generator == "BF Camera Settings"
+        assert plan.generators[4].splines_json.contains("InputSwapProgress")
+        assert plan.generators[5].generator == "BF Several"
+        assert plan.generators[5].inputs_json.contains("\"InputLayoutMode\":1")
+        assert plan.generators[5].inputs_json.contains("\"InputAddMode\":1")
+        assert plan.generators[5].inputs_json.contains("\"InputThinOutline\":1")
+        assert plan.generators[5].splines_json.contains("InputReveal")
     }
 }
 
@@ -390,4 +396,24 @@ test "resolve: Episode wires picture_layout and fit_whole on tweet placements" {
         assert plan.generators[2].inputs_json.contains("\"InputPictureLayout\":0")
         assert plan.generators[2].inputs_json.contains("\"InputFitWhole\":0")
     }
+}
+
+test "resolve: compile_moves compiles chart grow, highlight, keep, arrow, and overlay notes" {
+    let cm = compile_moves([
+        .Grow { offset_s: 0.2, pinned: false },
+        .Highlight { place: tweet.PlaceSpec.bar("family_a_models"), offset_s: 3.0, pinned: true },
+        .Keep { bars: ["alpha", "beta", "gamma"], offset_s: 5.2, pinned: true },
+        .Arrow { label: "Check this bar", to: tweet.PlaceSpec.bar("beta"), offset_s: 6.5, pinned: true },
+        .Note { head: "Short note", rest: "More context", at: .Right, offset_s: 7.0, pinned: true },
+    ], MoveTiming {})
+    assert cm.grow.is_some()
+    assert cm.chart_highlight_bars == "family_a_models"
+    assert cm.chart_focus.is_some()
+    assert cm.keep_bars == "alpha,beta,gamma"
+    assert cm.keep.is_some()
+    assert cm.chart_arrow_label == "Check this bar"
+    assert cm.chart_arrow_target == "bar:beta"
+    assert cm.chart_arrow.is_some()
+    assert cm.overlay_notes.len() == 1
+    assert cm.overlay_notes[0].head == "Short note"
 }

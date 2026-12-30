@@ -1,0 +1,172 @@
+/// Reusable curved-arrow callout primitive (`label` pill + quadratic Bezier arrow with casing).
+/// Shared across `BF Note` (Role 6: Arrow Callout), `BF Chart` (`arrow(label, bar(...))`), and
+/// picture/OCR annotations so every explicit arrow has one identical visual language.
+namespace design
+
+pub struct ArrowCalloutSpec {
+    pub label: str
+    /// Center of the label box in 1920x1080 logical px.
+    pub box_cx: f32
+    pub box_cy: f32
+    /// Tip of the arrow in 1920x1080 logical px.
+    pub tip_x: f32
+    pub tip_y: f32
+    /// Optional explicit arrow start point; when `use_custom_start` is false, starts cleanly from
+    /// the edge of the label box facing the target.
+    pub start_x: f32 = 0.0
+    pub start_y: f32 = 0.0
+    pub use_custom_start: bool = false
+    /// Quadratic Bezier curvature perpendicular to the segment (positive curves right, negative left).
+    pub bend: f32 = -0.25
+    pub text_size: f32 = 50.0
+    pub max_box_width: f32 = 560.0
+    pub stroke_w: f32 = 9.0
+    pub progress: f32 = 1.0
+    pub paper_color: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub accent_color: ui.Color = ui.Color.srgb(27u8, 64u8, 217u8, 1.0)
+    pub case_color: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+}
+
+pub struct ReadyArrowCallout {
+    pub spec: ArrowCalloutSpec
+    pub lines: Vec<str>
+    pub line_ws: Vec<f32>
+    pub box_w: f32
+    pub box_h: f32
+}
+
+pub fn ArrowCalloutSpec.layout(spec: ArrowCalloutSpec) -> ReadyArrowCallout needs { bloodshot.TextHost } {
+    let pt = std.num.clamp<f32>(spec.text_size, 20.0, 96.0)
+    let pad_x: f32 = 28.0
+    let pad_y: f32 = 18.0
+    let max_inner = std.num.max<f32>(160.0, spec.max_box_width - 2.0 * pad_x)
+    let (lines, line_ws) = wrap_display_lines(spec.label, pt, max_inner, DISPLAY_FONT)
+    let max_w: f32 = 0.0
+    for w in line_ws { max_w = std.num.max<f32>(max_w, w) }
+    let lh = pt * 1.10
+    let box_w = max_w + 2.0 * pad_x
+    let box_h = std.num.max<u64>(1, lines.len()).to_f32() * lh + 2.0 * pad_y
+    ReadyArrowCallout { spec: spec.clone(), lines, line_ws, box_w, box_h }
+}
+
+/// Compute a balanced default callout box position and curve bend pointing to `(tip_x, tip_y)`
+/// when the caller hasn't manually positioned the label.
+pub fn auto_callout_placement(
+    tip_x: f32,
+    tip_y: f32,
+    box_w: f32,
+    box_h: f32,
+    prefer_left: bool = true,
+) -> (f32, f32, f32) {
+    let go_left = if prefer_left { tip_x - box_w * 0.5 - 150.0 >= 48.0 } else { tip_x + box_w * 0.5 + 150.0 > FRAME_W - 48.0 }
+    let cx = if go_left {
+        std.num.clamp<f32>(tip_x - box_w * 0.5 - 140.0, box_w * 0.5 + 48.0, FRAME_W - box_w * 0.5 - 48.0)
+    } else {
+        std.num.clamp<f32>(tip_x + box_w * 0.5 + 140.0, box_w * 0.5 + 48.0, FRAME_W - box_w * 0.5 - 48.0)
+    }
+    let cy = std.num.clamp<f32>(tip_y - 110.0, box_h * 0.5 + 48.0, 820.0 - box_h * 0.5)
+    let bend: f32 = if go_left { -0.22 } else { 0.22 }
+    (cx, cy, bend)
+}
+
+/// Paint the curved cased arrow and rounded bordered label box onto `stage` and `v`.
+pub fn ReadyArrowCallout.draw(
+    rc: ReadyArrowCallout,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    key_prefix: str = "arw",
+) {
+    let sp = rc.spec
+    let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(sp.progress, 0.0, 1.0))
+    if p <= 0.005 { return }
+
+    let bx = sp.box_cx - rc.box_w * 0.5
+    let by = sp.box_cy - rc.box_h * 0.5
+    let rect = ui.Rect.new(bx, by, rc.box_w, rc.box_h)
+
+    let sx = if sp.use_custom_start { sp.start_x } else { sp.box_cx }
+    let sy = if sp.use_custom_start { sp.start_y } else { sp.box_cy }
+    let p0 = ui.canvas.Pt.new(sx, sy)
+    let p1 = ui.canvas.Pt.new(sp.tip_x, sp.tip_y)
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let mx = (p0.x + p1.x) * 0.5
+    let my = (p0.y + p1.y) * 0.5
+    let ctrl = ui.canvas.Pt.new(mx - dy * sp.bend, my + dx * sp.bend)
+
+    // Tangent direction at the arrow tip (`p1 - ctrl`) for the open chevron arrowhead.
+    let dir_rad = std.f32.atan2(p1.y - ctrl.y, p1.x - ctrl.x)
+    let head_len: f32 = 34.0
+    let sw = std.num.clamp<f32>(sp.stroke_w, 3.0, 20.0)
+    let case_w = sw + 9.0
+
+    // Progressive draw: shaft draws 0..0.85, arrowhead pops in 0.65..1.0.
+    let shaft_p = std.num.clamp<f32>(p / 0.85, 0.0, 1.0)
+    let head_p = std.num.clamp<f32>((p - 0.55) / 0.45, 0.0, 1.0)
+
+    let sk = bloodshot.Sketch.new()
+    // Pass 1: White outer casing under both shaft and arrowhead.
+    let case_st = ui.canvas.StrokeStyle { width: case_w, ink: sp.case_color, caps: ui.CAP_ROUND }
+    if shaft_p > 0.01 {
+        sk.bezier_arc([p0, ctrl, p1], 0.0, shaft_p, case_st)
+    }
+    if head_p > 0.01 {
+        sk.arrow_head(p1, bloodshot.ArrowHeadSpec {
+            direction_rad: dir_rad
+            size: head_len
+            width: case_w
+            color: sp.case_color
+            progress: head_p
+        })
+    }
+    // Pass 2: Accent inner stroke over shaft and arrowhead.
+    let accent_st = ui.canvas.StrokeStyle { width: sw, ink: sp.accent_color, caps: ui.CAP_ROUND }
+    if shaft_p > 0.01 {
+        sk.bezier_arc([p0, ctrl, p1], 0.0, shaft_p, accent_st)
+    }
+    if head_p > 0.01 {
+        sk.arrow_head(p1, bloodshot.ArrowHeadSpec {
+            direction_rad: dir_rad
+            size: head_len
+            width: sw
+            color: sp.accent_color
+            progress: head_p
+        })
+    }
+
+    // Layer 1: Arrow canvas (sits beneath the label pill so the start point hides cleanly behind the box).
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: p })
+    stage.bleed_begin(v)
+    v.canvas("$key_prefix-cv", ui.Size { w: FRAME_W, h: FRAME_H }, { mut c, _ => let _ = bloodshot.paint_sketch(sk, mut c) })
+    stage.bleed_end(v)
+    stage.layer_end(v)
+
+    // Layer 2: Label pill with solid paper fill, bold accent border, and centered display text.
+    let pt = std.num.clamp<f32>(sp.text_size, 20.0, 96.0)
+    let lh = pt * 1.10
+    let text_h = rc.lines.len().to_f32() * lh
+    let start_ty = rect.y + (rect.h - text_h) * 0.5
+
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: p })
+    stage.bleed_begin(v)
+    let _ = bloodshot.draw_panel(mut v, "$key_prefix-box", rect, bloodshot.PanelSpec {
+        radius: 16.0
+        fill: sp.paper_color
+        border: sp.accent_color
+        border_w: 5.0
+    })
+    for i in 0..rc.lines.len() {
+        let ln = rc.lines[i]
+        if !ln.is_empty() {
+            bloodshot.draw_text(mut v, mut stage, "$key_prefix-tx-$i", ln, bloodshot.TextSpec {
+                x: sp.box_cx - rc.line_ws[i] * 0.5
+                y: start_ty + i.to_f32() * lh
+                size_pt: pt
+                face: DISPLAY_FONT
+                ink: sp.accent_color
+            })
+        }
+    }
+    stage.bleed_end(v)
+    stage.layer_end(v)
+}

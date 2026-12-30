@@ -70,9 +70,7 @@ priv enum ShotRig {
     Picture { rig: PictureRig }
     Spotlight { rig: SpotlightRig }
     Chart { rig: ChartRig }
-    Passage { rig: PassageRig }
     Overlays { rig: OverlaysRig }
-    Split { rig: SplitRig }
     Tweet { rig: TweetRig }
 }
 
@@ -89,9 +87,7 @@ priv fn draw_shot(
         .Picture { rig } => paint_picture(rig, sample, mut stage, mut v)
         .Spotlight { rig } => paint_spotlight(rig, sample, mut stage, mut v)
         .Chart { rig } => paint_chart(rig, sample, mut stage, mut v)
-        .Passage { rig } => paint_passage(rig, sample, mut stage, mut v)
         .Overlays { rig } => paint_overlays(rig, sample, mut stage, mut v)
-        .Split { rig } => paint_split(rig, sample, mut stage, mut v)
         .Tweet { rig } => paint_tweet(rig, sample, mut stage, mut v)
     }
     stage.layer_end(v)
@@ -133,14 +129,14 @@ priv fn build_gallery_scene(demo: str) -> bloodshot.Scene<GalleryRig>
     let shots: Vec<ShotRig> = []
 
     let names: Vec<str> = if demo.is_empty() || demo == "all" {
-        ["picture", "spotlight", "chart", "passage", "overlays", "split"]
+        ["picture", "spotlight", "chart", "overlays"]
     } else {
         [demo.clone()]
     }
 
     for i in 0..names.len() {
         let name = names[i]
-        let dur_ns = if name == "chart" || name == "passage" || name == "overlays" || name == "split" {
+        let dur_ns = if name == "chart" || name == "overlays" {
             bloodshot.sec(4.5)
         } else {
             bloodshot.sec(4.0)
@@ -158,17 +154,13 @@ priv fn build_gallery_scene(demo: str) -> bloodshot.Scene<GalleryRig>
             shots.push(.Spotlight { rig: build_spotlight_rig(mut seq, start_ns, earth) })
         } else if name == "chart" {
             shots.push(.Chart { rig: build_chart_rig(mut seq, start_ns) })
-        } else if name == "passage" {
-            shots.push(.Passage { rig: build_passage_rig(mut seq, start_ns) })
         } else if name == "overlays" {
             shots.push(.Overlays { rig: build_overlays_rig(mut seq, start_ns, earth) })
-        } else if name == "split" {
-            shots.push(.Split { rig: build_split_rig(mut seq, start_ns) })
         } else if name == "tweet" {
             let icons = tweet.Icons.load("")?
             shots.push(.Tweet { rig: build_tweet_rig(mut seq, start_ns, icons, mut shelf) })
         } else {
-            fail bloodshot.err(.Cli, "unknown gallery demo '$name' (expected all, picture, spotlight, chart, passage, overlays, split, tweet)")
+            fail bloodshot.err(.Cli, "unknown gallery demo '$name' (expected all, picture, spotlight, chart, overlays, tweet)")
         }
     }
 

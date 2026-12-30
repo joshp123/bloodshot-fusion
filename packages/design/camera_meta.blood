@@ -1,0 +1,564 @@
+/// Pure-Blood ISO BMFF / QuickTime (`.mov` / `.mp4`) camera metadata reader.
+/// Uses `std.sys.Fs.open` + `read_exact_at` to jump straight over multi-GB `mdat` boxes and read
+/// only `moov` (typically < 4 MB), extracting camera model, colour profile (N-Log, D-Log, Rec.709,
+/// etc.), lens/focal length, aperture, shutter speed, ISO, resolution, frame rate, and bit depth.
+namespace design
+
+pub struct CameraMetadata {
+    pub camera_name: str = ""
+    pub color_profile: str = ""
+    pub lens: str = ""
+    pub focal_mm: str = ""
+    pub aperture: str = ""
+    pub shutter: str = ""
+    pub iso: str = ""
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fps_num: u32 = 0u32
+    pub fps_den: u32 = 0u32
+    pub bit_depth: u8 = 0u8
+}
+
+/// Format resolution + fps + bit depth into a concise chip like `"4K 25 fps 10-bit"`.
+pub fn CameraMetadata.format_badge(m: CameraMetadata) -> str {
+    let parts: Vec<str> = []
+    if m.width >= 3800u32 && m.height >= 2000u32 {
+        parts.push("4K")
+    } else if m.width >= 7600u32 {
+        parts.push("8K")
+    } else if m.width >= 2500u32 {
+        parts.push("2.7K")
+    } else if m.height >= 1070u32 && m.height <= 1090u32 {
+        parts.push("1080p")
+    } else if m.width > 0u32 && m.height > 0u32 {
+        parts.push("${m.width}x${m.height}")
+    }
+
+    if m.fps_num > 0u32 && m.fps_den > 0u32 {
+        let fps = m.fps_num.to_f64() / m.fps_den.to_f64()
+        let rounded = (fps + 0.5).floor()
+        if (fps - rounded).abs() < 0.05 {
+            parts.push("${rounded.to_u64()} fps")
+        } else {
+            let hundredths = (fps * 100.0 + 0.5).floor().to_u64()
+            let whole = hundredths / 100
+            let frac = hundredths % 100
+            let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+            parts.push("${whole}.${frac_s} fps")
+        }
+    }
+
+    if m.bit_depth >= 10u8 {
+        parts.push("${m.bit_depth}-bit")
+    } else if m.bit_depth == 8u8 {
+        parts.push("8-bit")
+    }
+    std.text.join(parts, " ")
+}
+
+/// Format camera settings into display chips.
+/// When `graded` is true, returns `["Graded", "Rec.709"]` (matching graded comparison views).
+pub fn CameraMetadata.chips(m: CameraMetadata, graded: bool = false) -> Vec<str> {
+    if graded {
+        return ["Graded", "Rec.709"]
+    }
+    let out: Vec<str> = []
+    if !m.color_profile.is_empty() {
+        out.push(m.color_profile.clone())
+    }
+    // Combine focal length + aperture into `"40mm f/2"` when available.
+    if !m.focal_mm.is_empty() && !m.aperture.is_empty() {
+        out.push("${m.focal_mm} ${m.aperture}")
+    } else if !m.lens.is_empty() {
+        out.push(m.lens.clone())
+    } else if !m.focal_mm.is_empty() {
+        out.push(m.focal_mm.clone())
+    } else if !m.aperture.is_empty() {
+        out.push(m.aperture.clone())
+    }
+    if !m.shutter.is_empty() {
+        out.push(m.shutter.clone())
+    }
+    if !m.iso.is_empty() {
+        out.push(m.iso.clone())
+    }
+    let fmt = m.format_badge()
+    if !fmt.is_empty() {
+        out.push(fmt)
+    }
+    out
+}
+
+priv fn u16_be(b: [u8], o: u64) -> u16 {
+    if o + 2 > b.len { return 0u16 }
+    ((b[o].to_u16() << 8u16) | b[o + 1].to_u16())
+}
+
+priv fn u32_be(b: [u8], o: u64) -> u32 {
+    if o + 4 > b.len { return 0u32 }
+    (b[o].to_u32() << 24u32)
+        | (b[o + 1].to_u32() << 16u32)
+        | (b[o + 2].to_u32() << 8u32)
+        | b[o + 3].to_u32()
+}
+
+priv fn u64_be(b: [u8], o: u64) -> u64 {
+    if o + 8 > b.len { return 0 }
+    ((u32_be(b, o).to_u64()) << 32) | u32_be(b, o + 4).to_u64()
+}
+
+priv fn fourcc_eq(b: [u8], o: u64, tag: str) -> bool {
+    if o + 4 > b.len || tag.len() != 4 { return false }
+    b[o] == tag.byte(0)
+        && b[o + 1] == tag.byte(1)
+        && b[o + 2] == tag.byte(2)
+        && b[o + 3] == tag.byte(3)
+}
+
+priv fn ascii_trimmed(b: [u8], start: u64, end: u64) -> str {
+    let hi = std.num.min<u64>(end, b.len)
+    if start >= hi { return "" }
+    let out = std.bytes.Bytes.with_capacity(hi - start)
+    for i in start..hi {
+        let ch = b[i]
+        if ch == 0u8 { break }
+        if ch >= 32u8 && ch <= 126u8 {
+            out.push_byte(ch)
+        }
+    }
+    ((try out.to_str()).ok() ?? "").trim().clone()
+}
+
+priv fn prettify_camera_name(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() { return "" }
+    if s.starts_with("NIKON ") {
+        return "Nikon ${s[6..s.len()].trim()}"
+    }
+    if s.starts_with("CANON ") {
+        return "Canon ${s[6..s.len()].trim()}"
+    }
+    if s.starts_with("SONY ") {
+        return "Sony ${s[5..s.len()].trim()}"
+    }
+    if s == "DJI OsmoPocket4" { return "DJI Osmo Pocket 4" }
+    if s == "DJI OsmoPocket3" { return "DJI Osmo Pocket 3" }
+    // Split camelCase after known prefixes like `DJI OsmoAction5`.
+    if s.starts_with("DJI ") && !s[4..s.len()].contains(" ") {
+        let out = std.bytes.Bytes.with_capacity(s.len() + 6)
+        out.push_str("DJI ")
+        let rest = s[4..s.len()]
+        for i in 0..rest.len() {
+            let c = rest.byte(i)
+            if i > 0 {
+                let prev = rest.byte(i - 1)
+                let prev_lower = prev >= 97u8 && prev <= 122u8
+                let cur_upper = c >= 65u8 && c <= 90u8
+                let cur_digit = c >= 48u8 && c <= 57u8
+                let prev_alpha = prev_lower || (prev >= 65u8 && prev <= 90u8)
+                if (prev_lower && cur_upper) || (prev_alpha && cur_digit) {
+                    out.push_byte(32u8)
+                }
+            }
+            out.push_byte(c)
+        }
+        return (try out.to_str()).ok() ?? s.clone()
+    }
+    s.clone()
+}
+
+priv fn prettify_color_profile(raw: str) -> str {
+    let s = raw.trim()
+    if s == "N-LOG" || s == "N-Log" || s == "NLOG" { return "N-Log" }
+    if s == "D-LOG" || s == "D-Log" { return "D-Log" }
+    if s == "D-LOG M" || s == "D-Log M" { return "D-Log M" }
+    if s == "S-LOG3" || s == "S-Log3" { return "S-Log3" }
+    if s == "C-LOG2" || s == "C-Log2" { return "C-Log2" }
+    if s == "C-LOG3" || s == "C-Log3" { return "C-Log3" }
+    s.clone()
+}
+
+priv fn format_aperture(num: u32, den: u32) -> str {
+    if den == 0u32 || num == 0u32 { return "" }
+    let v = num.to_f64() / den.to_f64()
+    let whole = (v + 0.001).floor()
+    if (v - whole).abs() < 0.05 {
+        "f/${whole.to_u64()}"
+    } else {
+        let tenths = (v * 10.0 + 0.5).floor().to_u64()
+        "f/${tenths / 10}.${tenths % 10}"
+    }
+}
+
+priv fn format_focal_mm(num: u32, den: u32) -> str {
+    if den == 0u32 || num == 0u32 { return "" }
+    let v = num.to_f64() / den.to_f64()
+    let whole = (v + 0.5).floor().to_u64()
+    "${whole}mm"
+}
+
+priv fn format_shutter(num: u32, den: u32) -> str {
+    if den == 0u32 || num == 0u32 { return "" }
+    if num < den {
+        let inv = (den.to_f64() / num.to_f64() + 0.5).floor().to_u64()
+        if inv > 0 { return "1/$inv" }
+    }
+    let sec = num.to_f64() / den.to_f64()
+    let whole = (sec + 0.5).floor().to_u64()
+    "${whole}s"
+}
+
+/// Parse Nikon QuickTime `NCTG` tag block (big-endian `u32 tag`, `u16 tiff_type`, `u16 count`, payload).
+/// Prefers EXIF `RecommendedExposureIndex` (`0x01108832`) / `ISOSpeedRatings` (`0x01108827`), which
+/// carry the camera's standard 1/3-stop displayed ISO setting, and falls back to Nikon MakerNote
+/// `ISOInfo` (`0x02000025`, 1/12-EV continuous Auto-ISO sensor gain: `round(100 * 2^(b0/12 - 5))`)
+/// only when no EXIF ISO tag is present.
+priv fn parse_nikon_nctg(data: [u8], mut meta: CameraMetadata) {
+    let fallback_iso = ""
+    let pos: u64 = 0
+    while pos + 8 <= data.len {
+        let tag = u32_be(data, pos)
+        let typ = u16_be(data, pos + 4)
+        let cnt = u16_be(data, pos + 6).to_u64()
+        let elem_sz: u64 = if typ == 3u16 || typ == 8u16 {
+            2
+        } else if typ == 4u16 || typ == 9u16 {
+            4
+        } else if typ == 5u16 || typ == 10u16 {
+            8
+        } else {
+            1
+        }
+        let bsz = cnt * elem_sz
+        let v0 = pos + 8
+        if v0 + bsz > data.len { break }
+
+        if tag == 0x00000002u32 && typ == 2u16 {
+            let m = prettify_camera_name(ascii_trimmed(data, v0, v0 + bsz))
+            if !m.is_empty() { meta.camera_name = m }
+        } else if tag == 0x00000016u32 && typ == 5u16 && bsz >= 8 {
+            let num = u32_be(data, v0)
+            let den = u32_be(data, v0 + 4)
+            if num > 0u32 && den > 0u32 {
+                meta.fps_num = num
+                meta.fps_den = den
+            }
+        } else if tag == 0x00000022u32 && typ == 3u16 && bsz >= 2 {
+            meta.width = u16_be(data, v0).to_u32()
+        } else if tag == 0x00000023u32 && typ == 3u16 && bsz >= 2 {
+            meta.height = u16_be(data, v0).to_u32()
+        } else if tag == 0x00000025u32 && typ == 3u16 && bsz >= 2 {
+            let bd = u16_be(data, v0)
+            if bd > 0u16 && bd <= 16u16 { meta.bit_depth = bd.to_u8() }
+        } else if tag == 0x0110829Au32 && typ == 5u16 && bsz >= 8 {
+            meta.shutter = format_shutter(u32_be(data, v0), u32_be(data, v0 + 4))
+        } else if tag == 0x0110829Du32 && typ == 5u16 && bsz >= 8 {
+            meta.aperture = format_aperture(u32_be(data, v0), u32_be(data, v0 + 4))
+        } else if (tag == 0x01108832u32 || tag == 0x01108827u32) {
+            let iso_val: u32 = if typ == 4u16 && bsz >= 4 {
+                u32_be(data, v0)
+            } else if typ == 3u16 && bsz >= 2 {
+                u16_be(data, v0).to_u32()
+            } else {
+                0u32
+            }
+            if iso_val > 0u32 && meta.iso.is_empty() {
+                meta.iso = "ISO $iso_val"
+            }
+        } else if tag == 0x0110920Au32 && typ == 5u16 && bsz >= 8 {
+            meta.focal_mm = format_focal_mm(u32_be(data, v0), u32_be(data, v0 + 4))
+        } else if tag == 0x0110A434u32 && typ == 2u16 {
+            let l = ascii_trimmed(data, v0, v0 + bsz)
+            if !l.is_empty() { meta.lens = l }
+        } else if tag == 0x02000023u32 && bsz >= 16 {
+            // Nikon PictureControlData: version (4B) + base version (4B) + profile name (ASCII, e.g. "N-LOG").
+            let prof = prettify_color_profile(ascii_trimmed(data, v0 + 8, v0 + std.num.min<u64>(bsz, 40)))
+            if !prof.is_empty() { meta.color_profile = prof }
+        } else if tag == 0x02000025u32 && bsz >= 3 && fallback_iso.is_empty() {
+            // Nikon MakerNote ISOInfo: raw byte 0 in 1/12-EV units (`100 * 2^(b0/12 - 5)`).
+            let raw_iso = data[v0]
+            if raw_iso > 0u8 && raw_iso < 240u8 {
+                let ev = raw_iso.to_f64() / 12.0 - 5.0
+                let est = (100.0 * std.f64.pow(2.0, ev) + 0.5).floor().to_u32()
+                if est >= 25u32 { fallback_iso = "ISO $est" }
+            }
+        }
+
+        pos = v0 + bsz
+    }
+    if meta.iso.is_empty() && !fallback_iso.is_empty() {
+        meta.iso = fallback_iso
+    }
+}
+
+/// Parse QuickTime `meta` (`keys` + `ilst` reverse-DNS keys like `com.dji.camera.*`, `com.apple.quicktime.*`,
+/// and classic iTunes `©too` encoder atoms).
+priv fn parse_qt_meta(data: [u8], mut meta: CameraMetadata) {
+    // FullBox `meta` starts with 4 version/flags bytes; some QuickTime `meta` boxes omit them.
+    let start: u64 = if data.len >= 12 && (fourcc_eq(data, 4, "hdlr") || fourcc_eq(data, 4, "keys") || fourcc_eq(data, 4, "ilst")) {
+        0
+    } else if data.len >= 12 {
+        4
+    } else {
+        return
+    }
+
+    let keys: Vec<str> = []
+    let pos = start
+    while pos + 8 <= data.len {
+        let sz = u32_be(data, pos).to_u64()
+        if sz < 8 || pos + sz > data.len { break }
+        let box_end = pos + sz
+        if fourcc_eq(data, pos + 4, "keys") && pos + 16 <= box_end {
+            let count = u32_be(data, pos + 12).to_u64()
+            let kp = pos + 16
+            for _ in 0..count {
+                if kp + 8 > box_end { break }
+                let ksz = u32_be(data, kp).to_u64()
+                if ksz < 8 || kp + ksz > box_end { break }
+                keys.push(ascii_trimmed(data, kp + 8, kp + ksz))
+                kp += ksz
+            }
+        } else if fourcc_eq(data, pos + 4, "ilst") {
+            let ip = pos + 8
+            while ip + 8 <= box_end {
+                let isz = u32_be(data, ip).to_u64()
+                if isz < 8 || ip + isz > box_end { break }
+                let item_end = ip + isz
+                let key_idx = u32_be(data, ip + 4).to_u64()
+                // Find child `data` atom inside item.
+                let dp = ip + 8
+                let val = ""
+                while dp + 16 <= item_end {
+                    let dsz = u32_be(data, dp).to_u64()
+                    if dsz < 16 || dp + dsz > item_end { break }
+                    if fourcc_eq(data, dp + 4, "data") {
+                        val = ascii_trimmed(data, dp + 16, dp + dsz)
+                        break
+                    }
+                    dp += dsz
+                }
+                if !val.is_empty() {
+                    if key_idx >= 1 && key_idx <= keys.len() {
+                        let k = keys[key_idx - 1]
+                        if k == "com.dji.camera.ColorGammaSxS" {
+                            meta.color_profile = prettify_color_profile(val)
+                        } else if k == "com.dji.camera.ExposureIndexAsa" && !val.trim().is_empty() {
+                            if meta.iso.is_empty() { meta.iso = "ISO ${val.trim()}" }
+                        } else if k == "com.apple.quicktime.model" && meta.camera_name.is_empty() {
+                            meta.camera_name = prettify_camera_name(val)
+                        } else if k == "com.dji.camera.CameraModel" && meta.camera_name.is_empty() {
+                            meta.camera_name = prettify_camera_name(val)
+                        }
+                    } else if data[ip + 4] == 0xA9u8 && data[ip + 5] == 116u8 && data[ip + 6] == 111u8 && data[ip + 7] == 111u8 {
+                        // `©too` (encoder string, e.g. "DJI OsmoPocket4")
+                        if !val.starts_with("Lavf") && !val.starts_with("Lavc") && meta.camera_name.is_empty() {
+                            meta.camera_name = prettify_camera_name(val)
+                        }
+                    }
+                }
+                ip = item_end
+            }
+        }
+        pos = box_end
+    }
+}
+
+/// Inspect a `trak` box for video dimensions, frame rate, codec bit depth, and `colr` profile.
+priv fn parse_video_trak(data: [u8], mut meta: CameraMetadata) {
+    // Walk `trak` -> `mdia` -> (`mdhd`, `hdlr`, `minf` -> `stbl` -> (`stsd`, `stts`)).
+    let is_video = false
+    let timescale: u32 = 0u32
+    let sample_delta: u32 = 0u32
+    let found_w: u32 = 0u32
+    let found_h: u32 = 0u32
+    let found_bd: u8 = 0u8
+    let found_profile = ""
+
+    let pos: u64 = 0
+    while pos + 8 <= data.len {
+        let sz = u32_be(data, pos).to_u64()
+        if sz < 8 || pos + sz > data.len { break }
+        if fourcc_eq(data, pos + 4, "mdia") {
+            let mp = pos + 8
+            let mend = pos + sz
+            while mp + 8 <= mend {
+                let msz = u32_be(data, mp).to_u64()
+                if msz < 8 || mp + msz > mend { break }
+                if fourcc_eq(data, mp + 4, "mdhd") && mp + 24 <= mp + msz {
+                    let ver = data[mp + 8]
+                    timescale = if ver == 1u8 && mp + 32 <= mp + msz { u32_be(data, mp + 28) } else { u32_be(data, mp + 20) }
+                } else if fourcc_eq(data, mp + 4, "hdlr") && mp + 20 <= mp + msz {
+                    if fourcc_eq(data, mp + 16, "vide") { is_video = true }
+                } else if fourcc_eq(data, mp + 4, "minf") {
+                    let np = mp + 8
+                    let nend = mp + msz
+                    while np + 8 <= nend {
+                        let nsz = u32_be(data, np).to_u64()
+                        if nsz < 8 || np + nsz > nend { break }
+                        if fourcc_eq(data, np + 4, "stbl") {
+                            let sp = np + 8
+                            let send = np + nsz
+                            while sp + 8 <= send {
+                                let ssz = u32_be(data, sp).to_u64()
+                                if ssz < 8 || sp + ssz > send { break }
+                                if fourcc_eq(data, sp + 4, "stts") && sp + 24 <= sp + ssz {
+                                    let entries = u32_be(data, sp + 12)
+                                    if entries > 0u32 { sample_delta = u32_be(data, sp + 20) }
+                                } else if fourcc_eq(data, sp + 4, "stsd") && sp + 24 <= sp + ssz {
+                                    // First VisualSampleEntry starts at sp + 16.
+                                    let ep = sp + 16
+                                    let esz = u32_be(data, ep).to_u64()
+                                    if esz >= 86 && ep + esz <= sp + ssz {
+                                        found_w = u16_be(data, ep + 32).to_u32()
+                                        found_h = u16_be(data, ep + 34).to_u32()
+                                        if fourcc_eq(data, ep + 4, "apch") || fourcc_eq(data, ep + 4, "apcn") || fourcc_eq(data, ep + 4, "apcs") {
+                                            found_bd = 10u8
+                                        } else if fourcc_eq(data, ep + 4, "ap4h") || fourcc_eq(data, ep + 4, "ap4x") {
+                                            found_bd = 12u8
+                                        }
+                                        // Child boxes inside VisualSampleEntry start at ep + 86.
+                                        let cp = ep + 86
+                                        let cend = ep + esz
+                                        while cp + 8 <= cend {
+                                            let csz = u32_be(data, cp).to_u64()
+                                            if csz < 8 || cp + csz > cend { break }
+                                            if fourcc_eq(data, cp + 4, "hvcC") && cp + 26 <= cp + csz {
+                                                // HEVC DecoderConfigurationRecord: byte 17 = bitDepthLumaMinus8 (low 3 bits).
+                                                let bd_luma = (data[cp + 8 + 17] & 7u8) + 8u8
+                                                if bd_luma >= 8u8 && bd_luma <= 16u8 { found_bd = bd_luma }
+                                            } else if fourcc_eq(data, cp + 4, "avcC") && cp + 14 <= cp + csz {
+                                                let profile_idc = data[cp + 9]
+                                                found_bd = if profile_idc == 110u8 { 10u8 } else { 8u8 }
+                                            } else if fourcc_eq(data, cp + 4, "colr") && cp + 18 <= cp + csz {
+                                                if fourcc_eq(data, cp + 8, "nclc") || fourcc_eq(data, cp + 8, "nclx") {
+                                                    let transfer = u16_be(data, cp + 14)
+                                                    if transfer == 16u16 { found_profile = "PQ" }
+                                                    else if transfer == 18u16 { found_profile = "HLG" }
+                                                    else if transfer == 1u16 { found_profile = "Rec.709" }
+                                                }
+                                            }
+                                            cp += csz
+                                        }
+                                    }
+                                }
+                                sp += ssz
+                            }
+                        }
+                        np += nsz
+                    }
+                }
+                mp += msz
+            }
+        }
+        pos += sz
+    }
+
+    if is_video {
+        if meta.width == 0u32 && found_w > 0u32 { meta.width = found_w }
+        if meta.height == 0u32 && found_h > 0u32 { meta.height = found_h }
+        if meta.bit_depth == 0u8 && found_bd > 0u8 { meta.bit_depth = found_bd }
+        if meta.fps_num == 0u32 && timescale > 0u32 && sample_delta > 0u32 {
+            meta.fps_num = timescale
+            meta.fps_den = sample_delta
+        }
+        if meta.color_profile.is_empty() && !found_profile.is_empty() {
+            meta.color_profile = found_profile
+        }
+    }
+}
+
+/// Parse the in-memory `moov` box payload (excluding its 8-byte box header).
+pub fn parse_moov_bytes(moov: [u8]) -> CameraMetadata {
+    let meta = CameraMetadata {}
+    let pos: u64 = 0
+    while pos + 8 <= moov.len {
+        let raw_sz = u32_be(moov, pos).to_u64()
+        let hdr_len: u64 = if raw_sz == 1 && pos + 16 <= moov.len { 16 } else { 8 }
+        let sz = if raw_sz == 1 && pos + 16 <= moov.len { u64_be(moov, pos + 8) } else if raw_sz == 0 { moov.len - pos } else { raw_sz }
+        if sz < hdr_len || pos + sz > moov.len { break }
+        let body = moov[(pos + hdr_len)..(pos + sz)]
+        if fourcc_eq(moov, pos + 4, "trak") {
+            parse_video_trak(body, mut meta)
+        } else if fourcc_eq(moov, pos + 4, "meta") {
+            parse_qt_meta(body, mut meta)
+        } else if fourcc_eq(moov, pos + 4, "udta") {
+            let up: u64 = 0
+            while up + 8 <= body.len {
+                let usz = u32_be(body, up).to_u64()
+                if usz < 8 || up + usz > body.len { break }
+                let ubody = body[(up + 8)..(up + usz)]
+                if fourcc_eq(body, up + 4, "meta") {
+                    parse_qt_meta(ubody, mut meta)
+                } else if fourcc_eq(body, up + 4, "NCDT") {
+                    let np: u64 = 0
+                    while np + 8 <= ubody.len {
+                        let nsz = u32_be(ubody, np).to_u64()
+                        if nsz < 8 || np + nsz > ubody.len { break }
+                        if fourcc_eq(ubody, np + 4, "NCTG") {
+                            parse_nikon_nctg(ubody[(np + 8)..(np + nsz)], mut meta)
+                        }
+                        np += nsz
+                    }
+                }
+                up += usz
+            }
+        }
+        pos += sz
+    }
+    meta
+}
+
+/// Read camera metadata directly from a `.mov` / `.mp4` / `.m4v` video file without loading `mdat`.
+/// Fails cleanly if the file cannot be opened or contains no readable `moov` box.
+pub fn read_camera_metadata(path: str) -> CameraMetadata needs { std.sys.Fs } fails { bloodshot.Error } {
+    if path.trim().is_empty() {
+        fail bloodshot.err(.InvalidInput, "empty video path")
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        _ => fail bloodshot.err(.Io, "cannot stat video file: $path")
+    }
+    let file_len = st.len
+    if file_len < 16 {
+        fail bloodshot.err(.InvalidInput, "video file too small: $path")
+    }
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        _ => fail bloodshot.err(.Io, "cannot open video file: $path")
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    // Walk top-level ISO BMFF boxes seeking past `mdat` until `moov` is found.
+    let off: u64 = 0
+    let max_moov: u64 = 64 * 1024 * 1024
+    while off + 8 <= file_len {
+        let hdr = try { std.sys.Fs.read_exact_at(fd, off, 8)? } catch {
+            e => fail bloodshot.err(.Io, "failed reading box header in $path: $e")
+        }
+        let h = hdr.view_of()
+        let raw_sz = u32_be(h, 0).to_u64()
+        let hdr_len: u64 = if raw_sz == 1 && off + 16 <= file_len { 16 } else { 8 }
+        let box_sz = if raw_sz == 1 && off + 16 <= file_len {
+            let ext = try { std.sys.Fs.read_exact_at(fd, off + 8, 8)? } catch {
+                e => fail bloodshot.err(.Io, "failed reading 64-bit box size in $path: $e")
+            }
+            u64_be(ext.view_of(), 0)
+        } else if raw_sz == 0 {
+            file_len - off
+        } else {
+            raw_sz
+        }
+        if box_sz < hdr_len || off + box_sz > file_len { break }
+        if fourcc_eq(h, 4, "moov") {
+            let payload_len = box_sz - hdr_len
+            if payload_len > max_moov {
+                fail bloodshot.err(.InvalidInput, "moov atom exceeds 64 MB limit in $path")
+            }
+            let payload = try { std.sys.Fs.read_exact_at(fd, off + hdr_len, payload_len)? } catch {
+                _ => fail bloodshot.err(.Io, "failed reading moov atom in $path")
+            }
+            return parse_moov_bytes(payload.view_of())
+        }
+        off += box_sz
+    }
+    fail bloodshot.err(.InvalidInput, "no moov box found in $path")
+}

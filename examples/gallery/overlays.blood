@@ -11,7 +11,7 @@ priv struct OverlaysRig {
 }
 
 priv fn build_overlays_rig(mut seq: bloodshot.Seq, start_ns: u64, earth: tweet.MipSet) -> OverlaysRig
-    needs { bloodshot.TextHost }
+    needs { bloodshot.TextHost, tweet.MipHost }
 {
     let p_label = seq.prop("ov.label", 0.0)
     let p_credit = seq.prop("ov.credit", 0.0)
@@ -25,16 +25,16 @@ priv fn build_overlays_rig(mut seq: bloodshot.Seq, start_ns: u64, earth: tweet.M
     p_label.ease_at(mut seq, 0.0, bloodshot.EaseSpan { at_ns: start_ns + bloodshot.ms(3800u64), duration_ns: bloodshot.ms(450u64), ease: glide_ease() })
 
     let label = design.NoteOverlay {
-        text: "Apollo 8", subtext: "24 Dec 1968", role: 3i32
-        text_size: 35.0, pos_x: -460.0, pos_y: -255.0
+        text: "Apollo 8", subtext: "24 Dec 1968", role: 0i32, anchor: 0i32
+        text_size: 46.0, box_width: 560.0, pos_x: 0.0, pos_y: 0.0
     }
     let credit = design.SpeakerBadge {
         name: "Bill Anders", handle: "Photographer, NASA"
         text_size: 44.0, pos_x: -570.0, pos_y: 115.0
     }
     let oval = design.NoteOverlay {
-        text: "Earth", role: 4i32, text_size: 38.0
-        box_width: 284.0, box_height: 202.0, pos_x: 97.0, pos_y: -62.0
+        text: "Earth", role: 1i32, text_size: 42.0
+        pos_x: -420.0, pos_y: -260.0, target_x: 1040.0, target_y: 480.0
     }
     OverlaysRig {
         photo: earth.full

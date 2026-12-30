@@ -1,0 +1,310 @@
+/// Camera settings row overlay (`under=camera_settings`, `BF Camera Settings`).
+/// Renders each clip's camera name and settings chips centered directly underneath a row of clips,
+/// reading camera model, log profile, lens/aperture, shutter, ISO, resolution, fps, and bit depth
+/// straight from `.mov`/`.mp4` video files (with full Resolve Inspector overrides and `swap_progress`
+/// crossfade between raw and graded settings).
+namespace design
+
+pub struct CameraSettingsSlot {
+    pub camera_name: str
+    pub chips: Vec<str>
+    pub swap_chips: Vec<str> = []
+    pub center_x: f32
+    pub top_y: f32
+    pub max_width: f32
+}
+
+pub struct ReadyCameraSlot {
+    pub slot: CameraSettingsSlot
+    pub name_w: f32
+    pub chip_ws: Vec<f32>
+    pub swap_chip_ws: Vec<f32>
+}
+
+pub fn CameraSettingsSlot.layout(slot: CameraSettingsSlot, name_pt: f32, chip_pt: f32) -> ReadyCameraSlot
+    needs { bloodshot.TextHost }
+{
+    let name_w = if slot.camera_name.is_empty() { 0.0 } else { bloodshot.exact_advance(slot.camera_name, name_pt, DISPLAY_FONT) }
+    let chip_ws: Vec<f32> = []
+    for c in slot.chips {
+        chip_ws.push(bloodshot.exact_advance(c, chip_pt, DISPLAY_FONT))
+    }
+    let swap_chip_ws: Vec<f32> = []
+    for c in slot.swap_chips {
+        swap_chip_ws.push(bloodshot.exact_advance(c, chip_pt, DISPLAY_FONT))
+    }
+    ReadyCameraSlot { slot: slot.clone(), name_w, chip_ws, swap_chip_ws }
+}
+
+/// Draw a centered flex-wrapped row of settings pill chips.
+priv fn draw_chip_rows(
+    chips: Vec<str>,
+    chip_ws: Vec<f32>,
+    cx: f32,
+    start_y: f32,
+    max_w: f32,
+    chip_pt: f32,
+    chip_bg: ui.Color,
+    chip_ink: ui.Color,
+    alpha: f32,
+    key_prefix: str,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    if chips.is_empty() || alpha <= 0.005 { return }
+    let pad_x: f32 = 16.0
+    let pad_top: f32 = 9.0
+    let pad_bot: f32 = 7.0
+    let gap: f32 = 10.0
+    let pill_h = chip_pt + pad_top + pad_bot
+    let row_step = pill_h + gap
+
+    // Partition chips into centered lines that fit `max_w`.
+    let row_starts: Vec<u64> = [0]
+    let row_widths: Vec<f32> = []
+    let cur_w: f32 = 0.0
+    for i in 0..chips.len() {
+        let pw = chip_ws[i] + 2.0 * pad_x
+        let next_w = if cur_w <= 0.0 { pw } else { cur_w + gap + pw }
+        if cur_w > 0.0 && next_w > max_w {
+            row_widths.push(cur_w)
+            row_starts.push(i)
+            cur_w = pw
+        } else {
+            cur_w = next_w
+        }
+    }
+    row_widths.push(cur_w)
+
+    let bg = ui.Color { a: chip_bg.a * alpha, ..chip_bg }
+    let fg = ui.Color { a: chip_ink.a * alpha, ..chip_ink }
+
+    for r in 0..row_starts.len() {
+        let i0 = row_starts[r]
+        let i1 = if r + 1 < row_starts.len() { row_starts[r + 1] } else { chips.len() }
+        let x = cx - row_widths[r] * 0.5
+        let y = start_y + r.to_f32() * row_step
+        for i in i0..i1 {
+            let pw = chip_ws[i] + 2.0 * pad_x
+            let rect = ui.Rect.new(x, y, pw, pill_h)
+            let _ = bloodshot.draw_panel(mut v, "$key_prefix-p-$i", rect, bloodshot.PanelSpec {
+                radius: 10.0
+                fill: bg
+            })
+            bloodshot.draw_text(mut v, mut stage, "$key_prefix-t-$i", chips[i], bloodshot.TextSpec {
+                x: x + pad_x
+                y: y + pad_top - 2.0
+                size_pt: chip_pt
+                face: DISPLAY_FONT
+                ink: fg
+            })
+            x += pw + gap
+        }
+    }
+}
+
+/// Reusable single-slot renderer callable both by `BF Camera Settings` and by row layouts.
+pub fn ReadyCameraSlot.draw(
+    rcs: ReadyCameraSlot,
+    name_pt: f32,
+    chip_pt: f32,
+    name_ink: ui.Color,
+    chip_bg: ui.Color,
+    chip_ink: ui.Color,
+    swap_progress: f32,
+    opacity: f32,
+    key_prefix: str,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    let sl = rcs.slot
+    if opacity <= 0.005 { return }
+
+    let sp = std.num.clamp<f32>(swap_progress, 0.0, 1.0)
+    let has_swap = !sl.swap_chips.is_empty()
+    let chips_y = sl.top_y + if !sl.camera_name.is_empty() { name_pt * 1.15 + 12.0 } else { 0.0 }
+
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity })
+    if !sl.camera_name.is_empty() {
+        bloodshot.draw_text(mut v, mut stage, "$key_prefix-nm", sl.camera_name, bloodshot.TextSpec {
+            x: sl.center_x - rcs.name_w * 0.5
+            y: sl.top_y
+            size_pt: name_pt
+            face: DISPLAY_FONT
+            ink: name_ink
+        })
+    }
+    if has_swap && sp > 0.005 {
+        let a_out = std.num.clamp<f32>(1.0 - sp * 1.8, 0.0, 1.0)
+        let a_in = std.num.clamp<f32>((sp - 0.35) / 0.65, 0.0, 1.0)
+        draw_chip_rows(sl.chips, rcs.chip_ws, sl.center_x, chips_y, sl.max_width, chip_pt, chip_bg, chip_ink, a_out, "$key_prefix-a", mut stage, mut v)
+        draw_chip_rows(sl.swap_chips, rcs.swap_chip_ws, sl.center_x, chips_y, sl.max_width, chip_pt, chip_bg, chip_ink, a_in, "$key_prefix-b", mut stage, mut v)
+    } else {
+        draw_chip_rows(sl.chips, rcs.chip_ws, sl.center_x, chips_y, sl.max_width, chip_pt, chip_bg, chip_ink, 1.0, "$key_prefix-a", mut stage, mut v)
+    }
+    stage.layer_end(v)
+}
+
+/// Split a `|`-separated chip list (e.g. `"N-Log|40mm f/2|1/100|ISO 1600|4K 25 fps 10-bit"`).
+pub fn parse_chip_spec(spec: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if spec.trim().is_empty() { return out }
+    for part in spec.split("|") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn encode_chip_spec(chips: Vec<str>) -> str {
+    std.text.join(chips, "|")
+}
+
+/// Stock OpenFX `BF Camera Settings` primitive: displays 1..4 camera setting strips under a row
+/// of clips, auto-reading metadata from video file paths when given.
+pub struct CameraSettingsBar {
+    /// Semicolon-separated video paths (one per clip slot, e.g. `"/path/a.mov;/path/b.mp4"`).
+    pub video_paths: str = ""
+    /// Optional semicolon-separated camera name overrides (empty slot uses file metadata).
+    pub camera_names: str = ""
+    /// Optional semicolon-separated `|`-joined chip overrides (empty slot uses file metadata).
+    pub chips_spec: str = ""
+    /// Optional semicolon-separated graded flags (`"0;1"` — slot with `1` shows `Graded|Rec.709`).
+    pub graded_flags: str = ""
+    /// Optional semicolon-separated post-swap chip lists for `swap_to(...)` transitions.
+    pub swap_chips_spec: str = ""
+    /// 0..1 crossfade into `swap_chips_spec`.
+    pub swap_progress: f32 = 0.0
+    /// Number of slots (`0` auto-detects from non-empty paths/names/chips).
+    pub slot_count: i32 = 0i32
+    /// Top Y coordinate of the camera name baseline in 1920x1080 logical px (default `575`).
+    pub top_y: f32 = 575.0
+    pub row_width: f32 = 1800.0
+    pub slot_gap: f32 = 40.0
+    pub pos_x: f32 = 0.0
+    pub name_size: f32 = 54.0
+    pub chip_size: f32 = 32.0
+    pub progress: f32 = 1.0
+    pub theme: i32 = 0i32
+    pub paper_color: str = "#FFFFFF"
+    pub ink_color: str = "#FFFFFF"
+    pub chip_ink_color: str = "#0B0B1D"
+}
+
+pub fn parse_camera_settings_controls(mut p: bloodshot.FilmParams) -> CameraSettingsBar fails { bloodshot.Error } {
+    let pdef = stock_plugin_by_kind("camera_settings")?
+    CameraSettingsBar {
+        video_paths: param_str(pdef, mut p, "video_paths")?
+        camera_names: param_str(pdef, mut p, "camera_names")?
+        chips_spec: param_str(pdef, mut p, "chips_spec")?
+        graded_flags: param_str(pdef, mut p, "graded_flags")?
+        swap_chips_spec: param_str(pdef, mut p, "swap_chips_spec")?
+        swap_progress: param_f32(pdef, mut p, "swap_progress")?
+        slot_count: param_f32(pdef, mut p, "slot_count")?.to_i32()
+        top_y: param_f32(pdef, mut p, "top_y")?
+        row_width: param_f32(pdef, mut p, "row_width")?
+        slot_gap: param_f32(pdef, mut p, "slot_gap")?
+        pos_x: param_f32(pdef, mut p, "pos_x")?
+        name_size: param_f32(pdef, mut p, "name_size")?
+        chip_size: param_f32(pdef, mut p, "chip_size")?
+        progress: param_f32(pdef, mut p, "progress")?
+        theme: param_choice_i32(pdef, mut p, "theme")?
+        paper_color: param_str(pdef, mut p, "paper_color")?
+        ink_color: param_str(pdef, mut p, "ink_color")?
+        chip_ink_color: param_str(pdef, mut p, "chip_ink_color")?
+    }
+}
+
+pub struct ReadyCameraSettings {
+    pub bar: CameraSettingsBar
+    pub slots: Vec<ReadyCameraSlot>
+}
+
+priv fn split_slots(raw: str) -> Vec<str> {
+    if raw.trim().is_empty() { return [] }
+    let out: Vec<str> = []
+    for s in raw.split(";") { out.push(s.trim().clone()) }
+    out
+}
+
+priv fn slot_at(xs: Vec<str>, idx: u64) -> str {
+    if idx < xs.len() { xs[idx].clone() } else { "" }
+}
+
+pub fn CameraSettingsBar.layout(bar: CameraSettingsBar) -> ReadyCameraSettings
+    needs { std.sys.Fs, bloodshot.TextHost }
+{
+    let paths = split_slots(bar.video_paths)
+    let names = split_slots(bar.camera_names)
+    let chips_raw = split_slots(bar.chips_spec)
+    let graded = split_slots(bar.graded_flags)
+    let swaps = split_slots(bar.swap_chips_spec)
+
+    let auto_n = std.num.max<u64>(paths.len(), std.num.max<u64>(names.len(), chips_raw.len()))
+    let n: u64 = if bar.slot_count > 0i32 { bar.slot_count.to_u64() } else { auto_n }
+    if n == 0 { return ReadyCameraSettings { bar: bar.clone(), slots: [] } }
+
+    let total_gap = bar.slot_gap * (n - 1).to_f32()
+    let slot_w = std.num.max<f32>(200.0, (bar.row_width - total_gap) / n.to_f32())
+    let left_x = FRAME_W * 0.5 + bar.pos_x - bar.row_width * 0.5
+
+    let slots: Vec<ReadyCameraSlot> = []
+    for i in 0..n {
+        let p = slot_at(paths, i)
+        let meta = if !p.is_empty() {
+            (try read_camera_metadata(p)).ok() ?? CameraMetadata {}
+        } else {
+            CameraMetadata {}
+        }
+        let gflag = slot_at(graded, i)
+        let is_graded = gflag == "1" || gflag == "true" || gflag == "graded"
+        let ov_name = slot_at(names, i)
+        let cam_name = if !ov_name.is_empty() { ov_name } else { meta.camera_name.clone() }
+        let ov_chips = slot_at(chips_raw, i)
+        let chips = if !ov_chips.is_empty() { parse_chip_spec(ov_chips) } else { meta.chips(is_graded) }
+        let sw_raw = slot_at(swaps, i)
+        let swap_chips = if !sw_raw.is_empty() { parse_chip_spec(sw_raw) } else { [] }
+
+        let cx = left_x + i.to_f32() * (slot_w + bar.slot_gap) + slot_w * 0.5
+        let sl = CameraSettingsSlot {
+            camera_name: cam_name
+            chips
+            swap_chips
+            center_x: cx
+            top_y: bar.top_y
+            max_width: slot_w
+        }
+        slots.push(sl.layout(bar.name_size, bar.chip_size))
+    }
+
+    ReadyCameraSettings { bar: bar.clone(), slots }
+}
+
+pub fn ReadyCameraSettings.draw(
+    rcs: ReadyCameraSettings,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    let bar = rcs.bar
+    let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(bar.progress, 0.0, 1.0))
+    if p <= 0.005 { return }
+
+    let chip_bg = parse_hex_color(bar.paper_color) ?? ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let name_ink = parse_hex_color(bar.ink_color) ?? ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let chip_ink = parse_hex_color(bar.chip_ink_color) ?? ui.Color.srgb(11u8, 11u8, 29u8, 1.0)
+
+    for i in 0..rcs.slots.len() {
+        rcs.slots[i].draw(
+            bar.name_size,
+            bar.chip_size,
+            name_ink,
+            chip_bg,
+            chip_ink,
+            bar.swap_progress,
+            p,
+            "cs-$i",
+            mut stage,
+            mut v,
+        )
+    }
+}

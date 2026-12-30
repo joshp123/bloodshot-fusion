@@ -12,9 +12,9 @@ pub struct PictureCard {
     /// 0 = Fit Card, 1 = Fill Screen (edge-to-edge full-bleed)
     pub fit_mode: i32 = 0i32
     pub box_width: f32 = 1360.0
-    pub max_height: f32 = 846.0
+    pub max_height: f32 = 810.0
     pub pos_x: f32 = 0.0
-    pub pos_y: f32 = -90.0
+    pub pos_y: f32 = -99.0
     pub corners: f32 = 18.0
     pub shadow_radius: f32 = 18.0
     pub zoom: f32 = 1.0
@@ -27,8 +27,6 @@ pub struct PictureCard {
     /// Optional named place(s) to push into (e.g. `Launch Plan` or `@picture || Launch Plan`).
     pub push_in_target: str = ""
     pub push_in: f32 = 0.0
-    pub title: str = ""
-    pub credit: str = ""
     /// Optional OCR word/passage/section highlight(s), separated by ` || `, drawn in the unified highlighter style.
     pub highlight_phrase: str = ""
     pub highlight_color: str = ""
@@ -67,8 +65,6 @@ pub fn parse_picture_controls(mut p: bloodshot.FilmParams) -> PictureCard fails 
         drift: parse_drift_controls(pdef, mut p)?
         push_in_target: param_str(pdef, mut p, "push_in_target")?
         push_in: param_f32(pdef, mut p, "push_in")?
-        title: param_str(pdef, mut p, "title")?
-        credit: param_str(pdef, mut p, "credit")?
         highlight_phrase: param_str(pdef, mut p, "highlight_phrase")?
         highlight_color: param_str(pdef, mut p, "highlight_color")?
         theme: param_choice_i32(pdef, mut p, "theme")?
@@ -110,8 +106,6 @@ pub struct ReadyPicture {
     pub mips: tweet.MipSet
     pub video: Option<LiveVideo> = .None
     pub highlight_label_w: f32
-    pub title_w: f32
-    pub credit_w: f32
     pub ocr_highlights: Vec<PicOcrHighlight> = []
     pub ocr_group_count: u32 = 0u32
     pub push_stops: Vec<PicPushStop> = []
@@ -136,8 +130,6 @@ pub fn PictureCard.layout_media(
     video: Option<LiveVideo>,
 ) -> ReadyPicture needs { bloodshot.TextHost, tweet.MipHost } {
     let highlight_label_w = if pc.highlight_label.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.highlight_label, 24.0, DISPLAY_FONT) }
-    let title_w = if pc.title.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.title, 28.0, DISPLAY_FONT) }
-    let credit_w = if pc.credit.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.credit, 20.0, tweet.CHIRP) }
 
     let hl_places = tweet.parse_place_list(pc.highlight_phrase)
     let push_places = tweet.parse_place_list(pc.push_in_target)
@@ -201,8 +193,6 @@ pub fn PictureCard.layout_media(
         mips
         video
         highlight_label_w
-        title_w
-        credit_w
         ocr_highlights
         ocr_group_count: hl_places.len().to_u32()
         push_stops
@@ -244,17 +234,11 @@ pub fn ReadyPicture.draw_at(
     let pal = resolve_palette(pc.theme, pc.paper_color, pc.ink_color, pc.accent_color, pc.highlight_color)
     let (acc_col, acc_ink) = resolve_accent(pc.accent, pc.accent_color)
     let full_bleed = pc.fit_mode == 1i32
-    let has_header = !full_bleed && (!pc.title.is_empty() || !pc.credit.is_empty())
     let (nat_w, nat_h) = match rp.video {
         .Some(lv) => (std.num.max<f32>(1.0, lv.display_w), std.num.max<f32>(1.0, lv.display_h))
         .None => (std.num.max<f32>(1.0, mips.native_w), std.num.max<f32>(1.0, mips.native_h))
     }
-    let est_avail_h = std.num.max<f32>(120.0, pc.max_height - if has_header { 66.0 } else { 0.0 })
-    let est_w = std.num.max<f32>(nat_w * std.num.min<f32>(pc.box_width / nat_w, est_avail_h / nat_h), if has_header { std.num.min<f32>(pc.box_width, 520.0) } else { 1.0 })
-    let stack_header = !pc.title.is_empty() && !pc.credit.is_empty() && est_w < rp.title_w + rp.credit_w + 84.0
-    let header_h: f32 = if !has_header { 0.0 } else if stack_header { 94.0 } else { 66.0 }
-
-    let avail_h = if full_bleed { FRAME_H } else { std.num.max<f32>(120.0, pc.max_height - header_h) }
+    let avail_h = if full_bleed { FRAME_H } else { std.num.max<f32>(120.0, pc.max_height) }
     let fit_scale = if full_bleed {
         std.num.max<f32>(FRAME_W / nat_w, FRAME_H / nat_h)
     } else {
@@ -266,13 +250,11 @@ pub fn ReadyPicture.draw_at(
     let card = if full_bleed {
         ui.Rect.new(0.0, 0.0, FRAME_W, FRAME_H)
     } else {
-        let card_w = std.num.max<f32>(img_fit_w, if has_header { std.num.min<f32>(pc.box_width, 520.0) } else { img_fit_w })
-        let card_h = img_fit_h + header_h
         let cx = FRAME_W * 0.5 + pc.pos_x
         let cy = FRAME_H * 0.5 + pc.pos_y
-        ui.Rect.new(cx - card_w * 0.5, cy - card_h * 0.5, card_w, card_h)
+        ui.Rect.new(cx - img_fit_w * 0.5, cy - img_fit_h * 0.5, img_fit_w, img_fit_h)
     }
-    let view_rect = ui.Rect.new(card.x, card.y + header_h, card.w, card.h - header_h)
+    let view_rect = card
 
     let drift_s = pc.drift.scale(clock)
     let (base_zoom, eff_pan_x, eff_pan_y) = if pc.push_in > 0.001 && rp.push_stops.len() >= 2 {
@@ -308,7 +290,6 @@ pub fn ReadyPicture.draw_at(
     }
 
     // Single flat media layer: exact RoundedBox mask + DropShadow on the masked alpha.
-    // No white paper panel is drawn behind headerless pictures/clips, eliminating white corners completely.
     paint_rounded_media_box(
         mut stage,
         mut v,
@@ -319,12 +300,6 @@ pub fn ReadyPicture.draw_at(
         ui.Color.clear(),
         bloodshot.gpu.LayerTransform { opacity: 1.0 },
     ) { mut stage, mut v =>
-        if has_header {
-            let _ = bloodshot.draw_panel(mut v, "pic-paper", card, bloodshot.PanelSpec {
-                radius: 0.0
-                fill: pal.paper
-            })
-        }
         let px_scale = stage.output.scale.factor().to_f32()
         match rp.video {
             .Some(lv) => {
@@ -372,89 +347,62 @@ pub fn ReadyPicture.draw_at(
         stage.layer_end(v)
     }
 
-    // Legacy manual highlight/spotlight + optional header bar composited cleanly ON TOP of image layer.
+    // Optional manual highlight/spotlight composited cleanly ON TOP of image layer.
     let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(pc.highlight_progress, 0.0, 1.0))
-    if (pc.highlight_on && p > 0.01) || has_header {
+    if pc.highlight_on && p > 0.01 {
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
         stage.bleed_begin(v)
-        if pc.highlight_on && p > 0.01 {
-            let hx = img_rect.x + (pc.target_x - pc.target_w * 0.5) * img_rect.w
-            let hy = img_rect.y + (pc.target_y - pc.target_h * 0.5) * img_rect.h
-            let hw = pc.target_w * img_rect.w
-            let hh = pc.target_h * img_rect.h
-            let hr = ui.Rect.new(hx, hy, hw, hh)
+        let hx = img_rect.x + (pc.target_x - pc.target_w * 0.5) * img_rect.w
+        let hy = img_rect.y + (pc.target_y - pc.target_h * 0.5) * img_rect.h
+        let hw = pc.target_w * img_rect.w
+        let hh = pc.target_h * img_rect.h
+        let hr = ui.Rect.new(hx, hy, hw, hh)
 
-            if pc.highlight_style == 2i32 {
-                let scrim = ui.Color.srgb(8u8, 12u8, 22u8, 0.62 * p)
-                let vx0 = view_rect.x
-                let vy0 = view_rect.y
-                let vx1 = view_rect.x + view_rect.w
-                let vy1 = view_rect.y + view_rect.h
-                let cx0 = std.num.clamp<f32>(hx + 2.0, vx0, vx1)
-                let cy0 = std.num.clamp<f32>(hy + 2.0, vy0, vy1)
-                let cx1 = std.num.clamp<f32>(hx + hw - 2.0, vx0, vx1)
-                let cy1 = std.num.clamp<f32>(hy + hh - 2.0, vy0, vy1)
-                let _ = bloodshot.draw_panel(mut v, "hl-top", ui.Rect.new(vx0, vy0, view_rect.w, std.num.max<f32>(0.0, cy0 - vy0)), bloodshot.PanelSpec { fill: scrim })
-                let _ = bloodshot.draw_panel(mut v, "hl-bot", ui.Rect.new(vx0, cy1, view_rect.w, std.num.max<f32>(0.0, vy1 - cy1)), bloodshot.PanelSpec { fill: scrim })
-                let _ = bloodshot.draw_panel(mut v, "hl-left", ui.Rect.new(vx0, cy0, std.num.max<f32>(0.0, cx0 - vx0), std.num.max<f32>(0.0, cy1 - cy0)), bloodshot.PanelSpec { fill: scrim })
-                let _ = bloodshot.draw_panel(mut v, "hl-right", ui.Rect.new(cx1, cy0, std.num.max<f32>(0.0, vx1 - cx1), std.num.max<f32>(0.0, cy1 - cy0)), bloodshot.PanelSpec { fill: scrim })
-            }
-
-            let radius = if pc.highlight_style == 1i32 { std.num.min<f32>(hw, hh) * 0.5 } else if pc.highlight_style == 2i32 { 4.0 } else { 14.0 }
-            let border_col = ui.Color { a: p, ..acc_col }
-            let fill_col = ui.Color { a: 0.02 * p, ..acc_col }
-            let _ = bloodshot.draw_panel(mut v, "hl-box", hr, bloodshot.PanelSpec {
-                radius
-                fill: fill_col
-                border: border_col
-                border_w: 5.0
-            })
-
-            if !pc.highlight_label.is_empty() {
-                let lw = rp.highlight_label_w + 32.0
-                let lh: f32 = 42.0
-                let lx = std.num.clamp<f32>(hx + hw * 0.5 - lw * 0.5, view_rect.x + 12.0, view_rect.x + view_rect.w - lw - 12.0)
-                let ly = if pc.target_y < 0.25 {
-                    std.num.min<f32>(hy + hh + 12.0, view_rect.y + view_rect.h - lh - 10.0)
-                } else {
-                    std.num.max<f32>(hy - lh - 12.0, view_rect.y + 10.0)
-                }
-                let _ = bloodshot.draw_pill(mut v, "hl-pill", ui.Rect.new(lx, ly, lw, lh), bloodshot.PillSpec {
-                    fill: ui.Color { a: p, ..acc_col }
-                })
-                bloodshot.draw_text(mut v, mut stage, "hl-lbl", pc.highlight_label, bloodshot.TextSpec {
-                    x: lx + 16.0
-                    y: ly + 8.0
-                    size_pt: 24.0
-                    face: DISPLAY_FONT
-                    ink: ui.Color { a: p, ..acc_ink }
-                })
-            }
+        if pc.highlight_style == 2i32 {
+            let scrim = ui.Color.srgb(8u8, 12u8, 22u8, 0.62 * p)
+            let vx0 = view_rect.x
+            let vy0 = view_rect.y
+            let vx1 = view_rect.x + view_rect.w
+            let vy1 = view_rect.y + view_rect.h
+            let cx0 = std.num.clamp<f32>(hx + 2.0, vx0, vx1)
+            let cy0 = std.num.clamp<f32>(hy + 2.0, vy0, vy1)
+            let cx1 = std.num.clamp<f32>(hx + hw - 2.0, vx0, vx1)
+            let cy1 = std.num.clamp<f32>(hy + hh - 2.0, vy0, vy1)
+            let _ = bloodshot.draw_panel(mut v, "hl-top", ui.Rect.new(vx0, vy0, view_rect.w, std.num.max<f32>(0.0, cy0 - vy0)), bloodshot.PanelSpec { fill: scrim })
+            let _ = bloodshot.draw_panel(mut v, "hl-bot", ui.Rect.new(vx0, cy1, view_rect.w, std.num.max<f32>(0.0, vy1 - cy1)), bloodshot.PanelSpec { fill: scrim })
+            let _ = bloodshot.draw_panel(mut v, "hl-left", ui.Rect.new(vx0, cy0, std.num.max<f32>(0.0, cx0 - vx0), std.num.max<f32>(0.0, cy1 - cy0)), bloodshot.PanelSpec { fill: scrim })
+            let _ = bloodshot.draw_panel(mut v, "hl-right", ui.Rect.new(cx1, cy0, std.num.max<f32>(0.0, vx1 - cx1), std.num.max<f32>(0.0, cy1 - cy0)), bloodshot.PanelSpec { fill: scrim })
         }
 
-        if has_header {
-            let hdr_rect = ui.Rect.new(card.x, card.y, card.w, header_h)
-            let _ = bloodshot.draw_panel(mut v, "pic-hdr", hdr_rect, bloodshot.PanelSpec { fill: pal.paper })
-            let _ = bloodshot.draw_panel(mut v, "pic-rule", ui.Rect.new(card.x, card.y + header_h - 1.5, card.w, 1.5), bloodshot.PanelSpec { fill: pal.rule })
-            if !pc.title.is_empty() {
-                bloodshot.draw_text(mut v, mut stage, "pic-title", pc.title, bloodshot.TextSpec {
-                    x: card.x + 28.0
-                    y: card.y + if stack_header { 16.0 } else { 18.0 }
-                    size_pt: 28.0
-                    face: DISPLAY_FONT
-                    ink: pal.ink
-                })
+        let radius = if pc.highlight_style == 1i32 { std.num.min<f32>(hw, hh) * 0.5 } else if pc.highlight_style == 2i32 { 4.0 } else { 14.0 }
+        let border_col = ui.Color { a: p, ..acc_col }
+        let fill_col = ui.Color { a: 0.02 * p, ..acc_col }
+        let _ = bloodshot.draw_panel(mut v, "hl-box", hr, bloodshot.PanelSpec {
+            radius
+            fill: fill_col
+            border: border_col
+            border_w: 5.0
+        })
+
+        if !pc.highlight_label.is_empty() {
+            let lw = rp.highlight_label_w + 32.0
+            let lh: f32 = 42.0
+            let lx = std.num.clamp<f32>(hx + hw * 0.5 - lw * 0.5, view_rect.x + 12.0, view_rect.x + view_rect.w - lw - 12.0)
+            let ly = if pc.target_y < 0.25 {
+                std.num.min<f32>(hy + hh + 12.0, view_rect.y + view_rect.h - lh - 10.0)
+            } else {
+                std.num.max<f32>(hy - lh - 12.0, view_rect.y + 10.0)
             }
-            if !pc.credit.is_empty() {
-                let cw = rp.credit_w
-                bloodshot.draw_text(mut v, mut stage, "pic-credit", pc.credit, bloodshot.TextSpec {
-                    x: if stack_header { card.x + 28.0 } else { card.x + card.w - cw - 28.0 }
-                    y: card.y + if stack_header { 54.0 } else { 23.0 }
-                    size_pt: 20.0
-                    face: tweet.CHIRP
-                    ink: pal.quiet
-                })
-            }
+            let _ = bloodshot.draw_pill(mut v, "hl-pill", ui.Rect.new(lx, ly, lw, lh), bloodshot.PillSpec {
+                fill: ui.Color { a: p, ..acc_col }
+            })
+            bloodshot.draw_text(mut v, mut stage, "hl-lbl", pc.highlight_label, bloodshot.TextSpec {
+                x: lx + 16.0
+                y: ly + 8.0
+                size_pt: 24.0
+                face: DISPLAY_FONT
+                ink: ui.Color { a: p, ..acc_ink }
+            })
         }
 
         stage.bleed_end(v)
