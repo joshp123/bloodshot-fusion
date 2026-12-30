@@ -69,17 +69,38 @@ pub struct ReadyPrompt {
     pub line_h: f32
     pub typed_lines: Vec<str>
     pub typed_ws: Vec<f32>
+    pub typed_offsets: Vec<Vec<f32>>
     pub typed_char_count: u64
     pub total_char_count: u64
     pub bubble_lines: Vec<str>
     pub bubble_ws: Vec<f32>
+    pub bubble_offsets: Vec<Vec<f32>>
     pub bubble_max_w: f32
+    pub placeholder_offsets: Vec<f32>
+    pub status_str: str
+    pub status_offsets: Vec<f32>
     pub model_name_w: f32
+    pub model_name_offsets: Vec<f32>
     pub model_effort_w: f32
+    pub model_effort_offsets: Vec<f32>
     pub svg_clip: Option<bloodshot.SvgDocument>
     pub svg_mic: Option<bloodshot.SvgDocument>
     pub svg_arrow: Option<bloodshot.SvgDocument>
     pub svg_model: Option<bloodshot.SvgDocument>
+}
+
+/// Measure CoreText glyph offsets at T3's native 14pt optical size (SF Pro Text) and scale by `scale`
+/// so large renders preserve exact 14px SF Pro Text letterforms, kerning, and line breaks while
+/// rasterising every glyph natively at 4K resolution.
+priv fn scaled_14pt_offsets(s: str, face: u8, scale: f32) -> (Vec<f32>, f32) needs { bloodshot.TextHost } {
+    if s.is_empty() { return ([], 0.0) }
+    let raw = bloodshot.exact_char_offsets(s, 14.0, face)
+    let out: Vec<f32> = Vec.with_capacity<f32>(raw.len())
+    for x in raw {
+        out.push(x * scale)
+    }
+    let adv = if !out.is_empty() { out[out.len() - 1] } else { bloodshot.exact_advance(s, 14.0, face) * scale }
+    (out, adv)
 }
 
 /// Slice a UTF-8 string to the first `n_chars` Unicode scalar values cleanly.
@@ -100,19 +121,22 @@ priv fn prefix_chars(s: str, n_chars: u64) -> (str, u64) {
     }
 }
 
-/// Word wrap preserving trailing spaces on the active line so the typing cursor advances smoothly.
-priv fn wrap_ui_lines(text: str, size_pt: f32, max_w: f32, face: u8) -> (Vec<str>, Vec<f32>)
+/// Word wrap at T3's native 14pt optical size (`max_w_14` in native T3 px), preserving trailing spaces
+/// on the active line so the typing cursor advances smoothly and returning scaled offsets + widths.
+priv fn wrap_ui_lines_14pt(text: str, max_w_14: f32, face: u8, scale: f32) -> (Vec<str>, Vec<f32>, Vec<Vec<f32>>)
     needs { bloodshot.TextHost }
 {
     let lines: Vec<str> = []
     let ws: Vec<f32> = []
-    if text.is_empty() { return (lines, ws) }
-    let eff_max = std.num.max<f32>(80.0, max_w)
+    let offs: Vec<Vec<f32>> = []
+    if text.is_empty() { return (lines, ws, offs) }
+    let eff_max = std.num.max<f32>(40.0, max_w_14)
     let clean = text.replace("\\n", "\n")
     for para in clean.split("\n") {
         if para.is_empty() {
             lines.push("")
             ws.push(0.0)
+            offs.push([])
             continue
         }
         let tokens = para.split(" ")
@@ -124,19 +148,23 @@ priv fn wrap_ui_lines(text: str, size_pt: f32, max_w: f32, face: u8) -> (Vec<str
                 cur = piece
             } else {
                 let cand = "$cur$piece"
-                if bloodshot.exact_advance(cand, size_pt, face) <= eff_max {
+                if bloodshot.exact_advance(cand, 14.0, face) <= eff_max {
                     cur = cand
                 } else {
-                    ws.push(bloodshot.exact_advance(cur, size_pt, face))
+                    let (o, w) = scaled_14pt_offsets(cur, face, scale)
+                    ws.push(w)
+                    offs.push(o)
                     lines.push(cur)
                     cur = tok.clone()
                 }
             }
         }
-        ws.push(bloodshot.exact_advance(cur, size_pt, face))
+        let (o, w) = scaled_14pt_offsets(cur, face, scale)
+        ws.push(w)
+        offs.push(o)
         lines.push(cur)
     }
-    (lines, ws)
+    (lines, ws, offs)
 }
 
 pub fn PromptCard.layout(pc: PromptCard) -> ReadyPrompt needs { bloodshot.TextHost } {
@@ -150,17 +178,22 @@ pub fn PromptCard.layout(pc: PromptCard) -> ReadyPrompt needs { bloodshot.TextHo
     let typed_chars = (tp * total_chars.to_f32() + 0.0001).floor().to_u64()
     let (typed_str, _) = prefix_chars(pc.prompt_text, typed_chars)
 
-    let comp_w = pc.box_width - 64.0 * scale
-    let comp_inner_w = std.num.max<f32>(120.0, comp_w - 32.0 * scale)
-    let (typed_lines, typed_ws) = wrap_ui_lines(typed_str, font_pt, comp_inner_w, UI_FONT)
+    // Native 567px T3 window geometry: composer width = 567 - 64 = 503, inner = 503 - 32 = 471;
+    // sent bubble max-width = 420, inner = 420 - 28 = 392.
+    let comp_inner_14 = std.num.max<f32>(80.0, pc.box_width / scale - 96.0)
+    let (typed_lines, typed_ws, typed_offsets) = wrap_ui_lines_14pt(typed_str, comp_inner_14, UI_FONT, scale)
 
-    let bub_inner_max = std.num.max<f32>(120.0, (420.0 - 28.0) * scale)
-    let (bubble_lines, bubble_ws) = wrap_ui_lines(pc.prompt_text, font_pt, bub_inner_max, UI_FONT)
+    let bub_inner_14: f32 = 392.0
+    let (bubble_lines, bubble_ws, bubble_offsets) = wrap_ui_lines_14pt(pc.prompt_text, bub_inner_14, UI_FONT, scale)
     let bubble_max_w: f32 = 0.0
     for w in bubble_ws { bubble_max_w = std.num.max<f32>(bubble_max_w, w) }
 
-    let model_name_w = if pc.model_name.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.model_name, font_pt, UI_FONT_MEDIUM) }
-    let model_effort_w = if pc.model_effort.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.model_effort, font_pt, UI_FONT) }
+    let (placeholder_offsets, _) = scaled_14pt_offsets(pc.placeholder, UI_FONT, scale)
+    let secs = std.num.max<i32>(1i32, pc.elapsed_sec.floor().to_i32())
+    let status_str = if pc.status_prefix.is_empty() { "" } else { "${pc.status_prefix}${secs}s" }
+    let (status_offsets, _) = scaled_14pt_offsets(status_str, UI_FONT, scale)
+    let (model_name_offsets, model_name_w) = scaled_14pt_offsets(pc.model_name, UI_FONT_MEDIUM, scale)
+    let (model_effort_offsets, model_effort_w) = scaled_14pt_offsets(pc.model_effort, UI_FONT, scale)
 
     let svg_clip = (try bloodshot.parse_svg(SVG_PAPERCLIP)).ok()
     let svg_mic = (try bloodshot.parse_svg(SVG_MIC)).ok()
@@ -182,18 +215,45 @@ pub fn PromptCard.layout(pc: PromptCard) -> ReadyPrompt needs { bloodshot.TextHo
         line_h
         typed_lines
         typed_ws
+        typed_offsets
         typed_char_count: typed_chars
         total_char_count: total_chars
         bubble_lines
         bubble_ws
+        bubble_offsets
         bubble_max_w
+        placeholder_offsets
+        status_str
+        status_offsets
         model_name_w
+        model_name_offsets
         model_effort_w
+        model_effort_offsets
         svg_clip
         svg_mic
         svg_arrow
         svg_model
     }
+}
+
+priv fn draw_prompt_line(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    text: str,
+    offsets: [f32],
+    x: f32,
+    y: f32,
+    size_pt: f32,
+    face: u8,
+    ink: ui.Color,
+) {
+    if text.is_empty() { return }
+    bloodshot.draw_text_tracked_at(mut v, mut stage, key, text, offsets, bloodshot.StyledTextSpec {
+        x
+        y
+        style: bloodshot.TypeStyle.new(size_pt, face, ink)
+    })
 }
 
 priv fn smoothstep01(t: f32) -> f32 {
@@ -251,7 +311,11 @@ pub fn ReadyPrompt.draw(
 
     chrome.paint_card(mut stage, mut v, card, 1.0, false, 0.0) { mut stage, mut v =>
         // 1. Sent user message bubble (top-right inside window).
-        let bub_w = std.num.min<f32>(420.0 * s, rp.bubble_max_w + 28.0 * s)
+        let bub_w = if rp.bubble_lines.len() > 1 {
+            420.0 * s
+        } else {
+            std.num.min<f32>(420.0 * s, rp.bubble_max_w + 28.0 * s)
+        }
         let bub_text_h = std.num.max<u64>(1, rp.bubble_lines.len()).to_f32() * rp.line_h
         let bub_h = bub_text_h + 20.0 * s
         let bub_x = card.x + card.w - 32.0 * s - bub_w
@@ -267,29 +331,37 @@ pub fn ReadyPrompt.draw(
             for i in 0..rp.bubble_lines.len() {
                 let ln = rp.bubble_lines[i]
                 if !ln.is_empty() {
-                    bloodshot.draw_text(mut v, mut stage, "pr-bt-$i", ln, bloodshot.TextSpec {
-                        x: bub_x + 14.0 * s
-                        y: text_top + i.to_f32() * rp.line_h
-                        size_pt: rp.font_pt
-                        face: UI_FONT
-                        ink: ui.Color { a: bub_e, ..ink }
-                    })
+                    draw_prompt_line(
+                        mut v,
+                        mut stage,
+                        "pr-bt-$i",
+                        ln,
+                        rp.bubble_offsets[i].view_of(),
+                        bub_x + 14.0 * s,
+                        text_top + i.to_f32() * rp.line_h,
+                        rp.font_pt,
+                        UI_FONT,
+                        ui.Color { a: bub_e, ..ink },
+                    )
                 }
             }
         }
 
         // 2. Working status row below sent bubble.
-        if work_e > 0.005 && !pc.status_prefix.is_empty() {
-            let secs = std.num.max<i32>(1i32, pc.elapsed_sec.floor().to_i32())
-            let status_str = "${pc.status_prefix}${secs}s"
+        if work_e > 0.005 && !rp.status_str.is_empty() {
             let work_y = std.num.max<f32>(card.y + 122.0 * s, bub_y_rest + bub_h + 16.0 * s)
-            bloodshot.draw_text(mut v, mut stage, "pr-work", status_str, bloodshot.TextSpec {
-                x: card.x + 34.0 * s
-                y: work_y
-                size_pt: rp.font_pt
-                face: UI_FONT
-                ink: ui.Color { a: work_e, ..muted }
-            })
+            draw_prompt_line(
+                mut v,
+                mut stage,
+                "pr-work",
+                rp.status_str,
+                rp.status_offsets.view_of(),
+                card.x + 34.0 * s,
+                work_y,
+                rp.font_pt,
+                UI_FONT,
+                ui.Color { a: work_e, ..muted },
+            )
         }
 
         // 3. Composer card anchored at bottom of window.
@@ -315,13 +387,18 @@ pub fn ReadyPrompt.draw(
 
         if sent || rp.typed_char_count == 0 {
             if !pc.placeholder.is_empty() {
-                bloodshot.draw_text(mut v, mut stage, "pr-ph", pc.placeholder, bloodshot.TextSpec {
-                    x: in_x + if show_cursor { 4.0 } else { 0.0 }
-                    y: in_y
-                    size_pt: rp.font_pt
-                    face: UI_FONT
-                    ink: ph_col
-                })
+                draw_prompt_line(
+                    mut v,
+                    mut stage,
+                    "pr-ph",
+                    pc.placeholder,
+                    rp.placeholder_offsets.view_of(),
+                    in_x + if show_cursor { 4.0 } else { 0.0 },
+                    in_y,
+                    rp.font_pt,
+                    UI_FONT,
+                    ph_col,
+                )
             }
             if show_cursor {
                 let _ = bloodshot.draw_panel(mut v, "pr-cur0", ui.Rect.new(in_x, comp_y + 14.0 * s + 3.0 * s, std.num.max<f32>(2.0, 1.1 * s), 17.0 * s), bloodshot.PanelSpec {
@@ -337,13 +414,18 @@ pub fn ReadyPrompt.draw(
                 last_line_y = ly
                 last_line_w = rp.typed_ws[i]
                 if !ln.is_empty() {
-                    bloodshot.draw_text(mut v, mut stage, "pr-ty-$i", ln, bloodshot.TextSpec {
-                        x: in_x
-                        y: ly
-                        size_pt: rp.font_pt
-                        face: UI_FONT
-                        ink
-                    })
+                    draw_prompt_line(
+                        mut v,
+                        mut stage,
+                        "pr-ty-$i",
+                        ln,
+                        rp.typed_offsets[i].view_of(),
+                        in_x,
+                        ly,
+                        rp.font_pt,
+                        UI_FONT,
+                        ink,
+                    )
                 }
             }
             if show_cursor {
@@ -384,23 +466,33 @@ pub fn ReadyPrompt.draw(
         }
         let cur_x = gx + icon_w
         if !pc.model_name.is_empty() {
-            bloodshot.draw_text(mut v, mut stage, "pr-mname", pc.model_name, bloodshot.TextSpec {
-                x: cur_x
-                y: text_bar_y
-                size_pt: rp.font_pt
-                face: UI_FONT_MEDIUM
-                ink
-            })
+            draw_prompt_line(
+                mut v,
+                mut stage,
+                "pr-mname",
+                pc.model_name,
+                rp.model_name_offsets.view_of(),
+                cur_x,
+                text_bar_y,
+                rp.font_pt,
+                UI_FONT_MEDIUM,
+                ink,
+            )
             cur_x += name_w + name_gap
         }
         if !pc.model_effort.is_empty() {
-            bloodshot.draw_text(mut v, mut stage, "pr-meff", pc.model_effort, bloodshot.TextSpec {
-                x: cur_x
-                y: text_bar_y
-                size_pt: rp.font_pt
-                face: UI_FONT
-                ink: muted
-            })
+            draw_prompt_line(
+                mut v,
+                mut stage,
+                "pr-meff",
+                pc.model_effort,
+                rp.model_effort_offsets.view_of(),
+                cur_x,
+                text_bar_y,
+                rp.font_pt,
+                UI_FONT,
+                muted,
+            )
         }
 
         // Mic icon (`right = 57*s`).

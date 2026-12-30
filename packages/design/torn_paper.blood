@@ -99,7 +99,7 @@ pub fn wrap_display_lines(text: str, size_pt: f32, max_w: f32, face: u8) -> (Vec
 
 pub fn TornPaperSpec.layout(spec: TornPaperSpec) -> ReadyTornPaper needs { bloodshot.TextHost } {
     let head_pt = std.num.clamp<f32>(spec.text_size, 20.0, 120.0)
-    let rest_pt = head_pt * 0.80
+    let rest_pt = head_pt * 0.82
     let box_w: f32 = if spec.width > 80.0 {
         spec.width
     } else {
@@ -119,8 +119,12 @@ pub fn TornPaperSpec.layout(spec: TornPaperSpec) -> ReadyTornPaper needs { blood
     let rest_lh = rest_pt * 1.20
     let head_h = head_lines.len().to_f32() * head_lh
     let rest_h = rest_lines.len().to_f32() * rest_lh
-    let gap_h: f32 = if !head_lines.is_empty() && !rest_lines.is_empty() { 18.0 } else { 0.0 }
-    let pad_y: f32 = 52.0
+    let gap_h: f32 = if !head_lines.is_empty() && !rest_lines.is_empty() {
+        std.num.max<f32>(18.0, head_pt * 0.34)
+    } else {
+        0.0
+    }
+    let pad_y: f32 = std.num.max<f32>(52.0, head_pt * 0.82)
     let box_h = std.num.max<f32>(120.0, head_h + gap_h + rest_h + 2.0 * pad_y)
 
     ReadyTornPaper {
@@ -292,9 +296,13 @@ pub fn ReadyTornPaper.draw(
     fill_star_polygon(mut stage, cx, cy, inner_pts.view_of(), sp.paper_color, 1.0)
 
     if sp.show_star {
-        let star_cx = if sp.anchor == .Right { ox + 58.0 } else { ox + w - 58.0 }
-        let star_cy = oy + 46.0
-        draw_sparkle_star(mut stage, star_cx, star_cy, 17.0, 4.5, sp.head_ink, 1.0)
+        let r_out = std.num.clamp<f32>(h * 0.072, 16.0, 23.0)
+        let r_in = r_out * 0.27
+        let inset_x = std.num.clamp<f32>(r_out * 3.2, 58.0, 74.0)
+        let inset_y = std.num.clamp<f32>(r_out * 2.5, 46.0, 58.0)
+        let star_cx = if sp.anchor == .Right { ox + inset_x } else { ox + w - inset_x }
+        let star_cy = oy + inset_y
+        draw_sparkle_star(mut stage, star_cx, star_cy, r_out, r_in, sp.head_ink, 1.0)
     }
 
     // Center wrapped head & rest vertically inside the torn sheet.
@@ -302,7 +310,11 @@ pub fn ReadyTornPaper.draw(
     let rest_lh = rtp.rest_pt * 1.20
     let head_h = rtp.head_lines.len().to_f32() * head_lh
     let rest_h = rtp.rest_lines.len().to_f32() * rest_lh
-    let gap_h: f32 = if !rtp.head_lines.is_empty() && !rtp.rest_lines.is_empty() { 18.0 } else { 0.0 }
+    let gap_h: f32 = if !rtp.head_lines.is_empty() && !rtp.rest_lines.is_empty() {
+        std.num.max<f32>(18.0, rtp.head_pt * 0.34)
+    } else {
+        0.0
+    }
     let total_text_h = head_h + gap_h + rest_h
     let cur_y = oy + (h - total_text_h) * 0.5
 

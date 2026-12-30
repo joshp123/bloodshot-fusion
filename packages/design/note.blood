@@ -111,8 +111,23 @@ priv fn fuzzy_char_overlap_box(doc: tweet.OcrDoc, query: str) -> Option<tweet.Oc
     best_box
 }
 
+/// Read the real oriented pixel dimensions `(width, height)` of an image via ImageIO without
+/// decoding pixel data (`divisor = 1` returns immediately after reading header properties).
+pub fn probe_image_size(image_path: str) -> Option<(f32, f32)> needs { tweet.MipHost } {
+    if image_path.trim().is_empty() { return .None }
+    let out: Vec<u8> = std.Vec.filled<u8>(1024, 0u8)
+    let meta: [u64; 2] = [0u64, 0u64]
+    let _ = tweet.MipHost.ensure_mip(std.bytes.of_str(image_path), 1u32, mut out, mut meta)
+    if meta[0] > 0u64 && meta[1] > 0u64 {
+        .Some((meta[0].to_f32(), meta[1].to_f32()))
+    } else {
+        .None
+    }
+}
+
 /// Resolve an OCR word/passage box inside a PictureCard's standard fitted card geometry on 1920x1080.
-/// Returns the target point `(tip_x, tip_y)` at the left-center edge of the matched text.
+/// Reads the real pixel dimensions from `image_path` whenever `img_w`/`img_h` are omitted, returning
+/// `.None` rather than guessing an aspect ratio if the file cannot be probed.
 pub fn resolve_picture_ocr_point(
     image_path: str,
     place_raw: str,
@@ -125,6 +140,11 @@ pub fn resolve_picture_ocr_point(
 ) -> Option<(f32, f32)> needs { tweet.MipHost } {
     if image_path.is_empty() || place_raw.trim().is_empty() { return .None }
     let .Some(pl) = tweet.parse_place(place_raw) else { return .None }
+    let (nat_w, nat_h) = if img_w > 1.0 && img_h > 1.0 {
+        (img_w, img_h)
+    } else {
+        probe_image_size(image_path) ?? return .None
+    }
     let doc = (try tweet.ocr_image(image_path)).ok() ?? return .None
     let boxes = match pl {
         .Words { text } => doc.locate_words(text)
@@ -140,8 +160,6 @@ pub fn resolve_picture_ocr_point(
         }
     }
     let .Some(u) = matched_box else { return .None }
-    let nat_w = if img_w > 1.0 { img_w } else { 1080.0 }
-    let nat_h = if img_h > 1.0 { img_h } else { 810.0 }
     let sc = std.num.min<f32>(card_box_w / nat_w, card_max_h / nat_h)
     let fit_w = nat_w * sc
     let fit_h = nat_h * sc

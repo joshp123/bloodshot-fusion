@@ -573,19 +573,36 @@ priv fn Moment.place_thing(
         .Text { head, rest } => {
             let id = m.next_id("txt", "note")
             let is_torn = put.on == .TornPaper
+            let is_speaker_badge = is_torn && put.over == .Camera && put.at != .Top && rest.starts_with("@")
             let anchor: i32 = match put.at { .Left => 0i32, .Right => 1i32, .Top => 2i32, .Middle => 3i32 }
-            let box_w: f32 = if is_torn {
+            let box_w: f32 = if is_speaker_badge {
+                940.0
+            } else if is_torn {
                 if put.at == .Top { 1500.0 } else if rest.is_empty() { 560.0 } else { 780.0 }
             } else {
                 520.0
             }
             let pos_x: f32 = if is_torn { 0.0 } else { match put.at { .Left => -480.0, .Right => 480.0, _ => 0.0 } }
-            let pos_y: f32 = if is_torn {
+            let pos_y: f32 = if is_speaker_badge {
+                -44.0
+            } else if is_torn {
                 if put.over == .LastThing && put.at == .Right && rest.is_empty() { -410.0 }
                 else if put.over == .Camera && put.at != .Top { 30.0 }
                 else { 0.0 }
             } else {
                 match put.at { .Top => -340.0, _ => -220.0 }
+            }
+            let txt_size: f32 = if is_speaker_badge {
+                78.0
+            } else if is_torn {
+                if rest.is_empty() { 46.0 } else { 52.0 }
+            } else {
+                56.0
+            }
+            let tilt: f32 = if is_speaker_badge {
+                if put.at == .Right { 3.0 } else { -3.0 }
+            } else {
+                0.0
             }
             m.ep.show.note(NotePlacement {
                 id: id.clone()
@@ -600,8 +617,8 @@ priv fn Moment.place_thing(
                 pos_x
                 pos_y
                 box_width: box_w
-                text_size: if is_torn { if rest.is_empty() { 46.0 } else { 52.0 } } else { 56.0 }
-                tilt_deg: 0.0
+                text_size: txt_size
+                tilt_deg: tilt
                 reveal: .Some(Cue.glide(0.0, 0.35))
             })?
         }

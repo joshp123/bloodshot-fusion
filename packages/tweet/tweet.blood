@@ -378,15 +378,19 @@ priv fn Tweet.emit_place_highlights(
             let shown = std.num.min<u64>(lines.len(), max_lines)
             let total_w: f32 = 0.0
             let widths: Vec<f32> = []
+            let include_line: Vec<bool> = []
             for i in 0..shown {
-                let w = bloodshot.exact_advance(lines[i].text, size, CHIRP) + 4.0
+                let txt = lines[i].text.trim()
+                let is_prose = !txt.is_empty() && !is_link_only_line(txt)
+                include_line.push(is_prose)
+                let w = if is_prose { bloodshot.exact_advance(lines[i].text, size, CHIRP) + 4.0 } else { 0.0 }
                 widths.push(w)
-                total_w += std.num.max<f32>(1.0, w)
+                if is_prose { total_w += std.num.max<f32>(1.0, w) }
             }
             let acc: f32 = 0.0
             let denom = std.num.max<f32>(1.0, total_w)
             for i in 0..shown {
-                if lines[i].text.trim().is_empty() { continue }
+                if !include_line[i] { continue }
                 let w = widths[i]
                 let ly = y0 + i.to_f32() * line_step
                 t.marks.push(.Highlight {
@@ -412,8 +416,24 @@ priv fn is_x_link_token(tok: str) -> bool {
     if tok.starts_with("@") && tok.len() > 1 { return true }
     if tok.starts_with("#") && tok.len() > 1 { return true }
     if tok.starts_with("http://") || tok.starts_with("https://") { return true }
-    if tok.contains(".com/") || tok.contains(".org/") || tok.contains(".dev/") || tok.contains(".ai/") { return true }
+    if tok.contains(".com/") || tok.contains(".org/") || tok.contains(".gov/") || tok.contains(".edu/")
+        || tok.contains(".net/") || tok.contains(".io/") || tok.contains(".dev/") || tok.contains(".ai/")
+        || tok.contains(".co/")
+    {
+        return true
+    }
     false
+}
+
+priv fn is_link_only_line(line: str) -> bool {
+    let any_tok = false
+    for raw in line.split(" ") {
+        let tok = raw.trim()
+        if tok.is_empty() { continue }
+        any_tok = true
+        if !is_x_link_token(tok) { return false }
+    }
+    any_tok
 }
 
 /// Emit a body line with authentic X blue tinting for @mentions, #hashtags, and links.
