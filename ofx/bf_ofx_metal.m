@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -547,6 +548,18 @@ static OfxStatus bfDescribeInContext(int idx, OfxImageEffectHandle effect) {
     return kOfxStatOK;
 }
 
+static BOOL bfStringHasVideoPath(NSString *s) {
+    if (!s.length) return NO;
+    NSString *low = s.lowercaseString;
+    return [low containsString:@"clip:"]
+        || [low containsString:@".mov"]
+        || [low containsString:@".mp4"]
+        || [low containsString:@".m4v"]
+        || [low containsString:@".mkv"]
+        || [low containsString:@".avi"]
+        || [low containsString:@".webm"];
+}
+
 static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHandle inArgs) {
     @autoreleasepool {
         OfxPropertySetHandle instProps = NULL;
@@ -620,7 +633,9 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
         NSString *displayFontParamName = pdef[@"display_font_param"] ?: @"DisplayFont";
 
         NSString *postsDir = @"", *fontsDir = @"", *displayFont = @"", *assetOrUrl = @"", *backdropImg = @"";
-        int colorSpace = 0, compositeOver = 0;
+        NSString *itemsVal = @"", *swapItemsVal = @"";
+        int colorSpace = 0, compositeOver = 0, driftMode = 0;
+        double driftProgress = -1.0, swapVal = 0.0;
         NSMutableString *kv = [NSMutableString new];
 
         for (NSDictionary *pm in pdef[@"params"]) {
@@ -640,16 +655,23 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 if (postsParamName.length && [pname isEqualToString:postsParamName]) postsDir = clean;
                 if (assetParamName.length && [pname isEqualToString:assetParamName]) assetOrUrl = clean;
                 if (backdropParamName.length && [pname isEqualToString:backdropParamName]) backdropImg = clean;
+                if ([pname isEqualToString:@"Items"]) itemsVal = clean;
+                if ([pname isEqualToString:@"SwapItems"]) swapItemsVal = clean;
                 if (pkey.length) [kv appendFormat:@"%@=%@\n", pkey, clean];
             } else if ([pkind isEqualToString:@"double"]) {
                 double v = 0.0;
                 gParamSuite->paramGetValueAtTime(ph, time, &v);
+                if (fabs(v) < 1e-7) v = 0.0;
+                if ([pname isEqualToString:@"DriftProgress"]) driftProgress = v;
+                if ([pname isEqualToString:@"Swap"]) swapVal = v;
                 if (pkey.length) [kv appendFormat:@"%@=%.6f\n", pkey, v];
                 if ([pm[@"velocity"] boolValue] && pkey.length) {
                     double vPrev = 0.0, vNext = 0.0;
                     gParamSuite->paramGetValueAtTime(ph, time - 0.5, &vPrev);
                     gParamSuite->paramGetValueAtTime(ph, time + 0.5, &vNext);
-                    [kv appendFormat:@"%@_vel=%.6f\n", pkey, (vNext - vPrev)];
+                    double vel = vNext - vPrev;
+                    if (fabs(vel) < 1e-7) vel = 0.0;
+                    [kv appendFormat:@"%@_vel=%.6f\n", pkey, vel];
                 }
             } else if ([pkind isEqualToString:@"bool"]) {
                 int b = 0;
@@ -660,22 +682,40 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 int c = 0;
                 gParamSuite->paramGetValueAtTime(ph, time, &c);
                 if ([pname isEqualToString:@"ColorSpace"]) colorSpace = c;
+                if ([pname isEqualToString:@"Drift"]) driftMode = c;
                 if (pkey.length) [kv appendFormat:@"%@=%d\n", pkey, c];
             }
         }
 
         if ([pdef[@"pass_time"] boolValue]) {
-            double fps = 25.0;
-            double frameRange[2] = {0.0, 0.0};
-            OfxPropertySetHandle clipProps = NULL;
-            if (inst->srcClip && gEffectSuite->clipGetPropertySet(inst->srcClip, &clipProps) == kOfxStatOK && clipProps) {
-                gPropSuite->propGetDouble(clipProps, kOfxImageEffectPropFrameRate, 0, &fps);
-                gPropSuite->propGetDoubleN(clipProps, kOfxImageEffectPropFrameRange, 2, frameRange);
-            } else if (gEffectSuite->clipGetPropertySet(inst->dstClip, &clipProps) == kOfxStatOK && clipProps) {
-                gPropSuite->propGetDouble(clipProps, kOfxImageEffectPropFrameRate, 0, &fps);
-                gPropSuite->propGetDoubleN(clipProps, kOfxImageEffectPropFrameRange, 2, frameRange);
+            NSString *kind = pdef[@"kind"] ?: @"";
+            BOOL frameNeedsTime = NO;
+            if (driftMode != 0 && driftProgress < 0.0) {
+                frameNeedsTime = YES;
+            } else if ([kind isEqualToString:@"picture"]) {
+                frameNeedsTime = bfStringHasVideoPath(assetOrUrl);
+            } else if ([kind isEqualToString:@"several"]) {
+                frameNeedsTime = bfStringHasVideoPath(itemsVal)
+                    || (swapVal > 0.001 && bfStringHasVideoPath(swapItemsVal));
+            } else if (![kind isEqualToString:@"tweet"] && ![kind isEqualToString:@"chart"] &&
+                       ![kind isEqualToString:@"passage"] && ![kind isEqualToString:@"speaker"] &&
+                       ![kind isEqualToString:@"note"] && ![kind isEqualToString:@"page"] &&
+                       ![kind isEqualToString:@"prompt"] && ![kind isEqualToString:@"camera_settings"]) {
+                frameNeedsTime = YES;
             }
-            [kv appendFormat:@"host_time_f=%.6f\nhost_fps=%.6f\nhost_clip_start_f=%.6f\nhost_clip_end_f=%.6f\n", time, fps, frameRange[0], frameRange[1]];
+            if (frameNeedsTime) {
+                double fps = 25.0;
+                double frameRange[2] = {0.0, 0.0};
+                OfxPropertySetHandle clipProps = NULL;
+                if (inst->srcClip && gEffectSuite->clipGetPropertySet(inst->srcClip, &clipProps) == kOfxStatOK && clipProps) {
+                    gPropSuite->propGetDouble(clipProps, kOfxImageEffectPropFrameRate, 0, &fps);
+                    gPropSuite->propGetDoubleN(clipProps, kOfxImageEffectPropFrameRange, 2, frameRange);
+                } else if (gEffectSuite->clipGetPropertySet(inst->dstClip, &clipProps) == kOfxStatOK && clipProps) {
+                    gPropSuite->propGetDouble(clipProps, kOfxImageEffectPropFrameRate, 0, &fps);
+                    gPropSuite->propGetDoubleN(clipProps, kOfxImageEffectPropFrameRange, 2, frameRange);
+                }
+                [kv appendFormat:@"host_time_f=%.6f\nhost_fps=%.6f\nhost_clip_start_f=%.6f\nhost_clip_end_f=%.6f\n", time, fps, frameRange[0], frameRange[1]];
+            }
         }
 
         CFAbsoluteTime tStart = bfPerfLogPath() ? CFAbsoluteTimeGetCurrent() : 0.0;

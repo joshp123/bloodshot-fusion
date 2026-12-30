@@ -15,7 +15,7 @@ test "design: single schema parses cleanly with exact defaults for all stock pri
 
     let p1 = parse_kv_params("")?
     let pic = parse_picture_controls(mut p1)?
-    assert pic.zoom == 1.0 && !pic.highlight_on && pic.max_height == 810.0 && pic.pos_y == -99.0
+    assert pic.zoom == 1.0 && pic.reveal == 1.0 && !pic.highlight_on && pic.max_height == 810.0 && pic.pos_y == -99.0
 
     let p2 = parse_kv_params("")?
     let ch = parse_chart_controls(mut p2)?
@@ -35,7 +35,11 @@ test "design: single schema parses cleanly with exact defaults for all stock pri
 
     let p6 = parse_kv_params("")?
     let pr = parse_prompt_controls(mut p6)?
-    assert pr.box_width == 1560.0 && pr.max_height == 810.0 && pr.pos_y == -99.0
+    assert pr.box_width == 1560.0 && pr.max_height == 810.0 && pr.pos_y == -99.0 && pr.status_prefix == "Working for"
+
+    let p_sev = parse_kv_params("layout_mode=2\nlabels=Cam A|Raw;Cam B|Raw\nswap_labels=Cam A|Graded;Cam B|Graded\nreveal_vel=0.05")?
+    let sv = parse_several_controls(mut p_sev)?
+    assert sv.layout_mode == 2i32 && sv.labels == "Cam A|Raw;Cam B|Raw" && sv.swap_labels == "Cam A|Graded;Cam B|Graded" && (sv.reveal_vel - 0.05).abs() < 0.001
 
     let p7 = parse_kv_params("")?
     let cs = parse_camera_settings_controls(mut p7)?

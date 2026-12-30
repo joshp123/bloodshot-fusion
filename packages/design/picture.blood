@@ -17,6 +17,8 @@ pub struct PictureCard {
     pub pos_y: f32 = -99.0
     pub corners: f32 = 18.0
     pub shadow_radius: f32 = 18.0
+    /// 0..1 gentle entrance progress (1.0 = fully settled at rest).
+    pub reveal: f32 = 1.0
     pub zoom: f32 = 1.0
     pub pan_x: f32 = 0.5
     pub pan_y: f32 = 0.5
@@ -59,6 +61,7 @@ pub fn parse_picture_controls(mut p: bloodshot.FilmParams) -> PictureCard fails 
         pos_y: param_f32(pdef, mut p, "pos_y")?
         corners: param_f32(pdef, mut p, "corners")?
         shadow_radius: param_f32(pdef, mut p, "shadow_radius")?
+        reveal: param_f32(pdef, mut p, "reveal")?
         zoom: param_f32(pdef, mut p, "zoom")?
         pan_x: param_f32(pdef, mut p, "pan_x")?
         pan_y: param_f32(pdef, mut p, "pan_y")?
@@ -240,6 +243,8 @@ pub fn ReadyPicture.draw_at(
     mut v: ui.View<bloodshot.PreviewMsg>,
 ) {
     let pc = rp.card
+    let rev_raw = std.num.clamp<f32>(pc.reveal, 0.0, 1.0)
+    if rev_raw <= 0.001 { return }
     let mips = rp.mips
     let pal = resolve_palette(pc.theme, pc.paper_color, pc.ink_color, pc.accent_color, pc.highlight_color)
     let (acc_col, acc_ink) = resolve_accent(pc.accent, pc.accent_color)
@@ -307,6 +312,20 @@ pub fn ReadyPicture.draw_at(
         allow_bleed: false
     }
 
+    let rev_inv = 1.0 - rev_raw
+    let rev_e = 1.0 - std.f32.pow(rev_inv, 2.2)
+    let rev_op = if rev_raw >= 0.999 { 1.0 } else { std.num.clamp<f32>(rev_raw / 0.55, 0.0, 1.0) }
+    let rev_ty = if rev_raw >= 0.999 { 0.0 } else { (1.0 - rev_e) * 26.0 }
+    let rev_s = if rev_raw >= 0.999 { 1.0 } else { 0.95 + 0.05 * rev_e }
+    let base_xform = bloodshot.gpu.LayerTransform {
+        ty: rev_ty
+        sx: rev_s
+        sy: rev_s
+        anchor_x: card.x + card.w * 0.5
+        anchor_y: card.y + card.h * 0.5
+        opacity: rev_op
+    }
+
     // Single flat media layer: exact RoundedBox mask + DropShadow on the masked alpha.
     // No white paper panel is drawn behind headerless pictures/clips, eliminating white corners completely.
     paint_rounded_media_box(
@@ -317,7 +336,7 @@ pub fn ReadyPicture.draw_at(
         eff_shadow,
         false,
         ui.Color.clear(),
-        bloodshot.gpu.LayerTransform { opacity: 1.0 },
+        base_xform,
     ) { mut stage, mut v =>
         if has_header {
             let _ = bloodshot.draw_panel(mut v, "pic-paper", card, bloodshot.PanelSpec {
@@ -345,7 +364,7 @@ pub fn ReadyPicture.draw_at(
         let hl_col = resolve_tweet_highlight(pc.highlight_color, pal)
         let mul_col = multiply_highlight_color(hl_col)
         let n_groups = std.num.max<u32>(1u32, rp.ocr_group_count).to_f32()
-        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0, blend: .Multiply })
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { blend: .Multiply, ..base_xform })
         stage.bleed_begin(v)
         for i in 0..rp.ocr_highlights.len() {
             let oh = rp.ocr_highlights[i]
@@ -375,7 +394,7 @@ pub fn ReadyPicture.draw_at(
     // Legacy manual highlight/spotlight + optional header bar composited cleanly ON TOP of image layer.
     let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(pc.highlight_progress, 0.0, 1.0))
     if (pc.highlight_on && p > 0.01) || has_header {
-        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+        stage.layer_begin(v, base_xform)
         stage.bleed_begin(v)
         if pc.highlight_on && p > 0.01 {
             let hx = img_rect.x + (pc.target_x - pc.target_w * 0.5) * img_rect.w

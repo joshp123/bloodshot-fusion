@@ -48,6 +48,9 @@ priv linear struct GraphicSession {
     posts_cache: Map<str, tweet.Post>
     icons_dir: str
     icons: Option<tweet.Icons>
+    sev_cache_key: str
+    sev_items: Vec<ResolvedItem>
+    sev_swap_items: Vec<ResolvedItem>
 }
 
 priv fn ensure_image_mip(
@@ -268,6 +271,9 @@ priv fn open_graphic_session(
         posts_cache
         icons_dir: ""
         icons: .None
+        sev_cache_key: ""
+        sev_items: []
+        sev_swap_items: []
     }
 }
 
@@ -317,7 +323,7 @@ priv fn render_graphic_inner(
         }
     }
     let GraphicSession {
-        reader, kind, spec, tl, fonts, images, mips, mips_by_path, videos, live_videos, posts_cache, icons_dir, icons,
+        reader, kind, spec, tl, fonts, images, mips, mips_by_path, videos, live_videos, posts_cache, icons_dir, icons, sev_cache_key, sev_items, sev_swap_items,
     } = move taken
 
     let mut_reader = move reader
@@ -329,6 +335,9 @@ priv fn render_graphic_inner(
     let mut_posts = move posts_cache
     let mut_icons_dir = move icons_dir
     let mut_icons = move icons
+    let mut_sev_key = move sev_cache_key
+    let mut_sev_items = move sev_items
+    let mut_sev_swap = move sev_swap_items
 
     let status: i32 = try {
         let txt = std.text.from_utf8_slice(controls) catch { _ => fail bloodshot.err(.InvalidInput, "bad controls UTF-8") }
@@ -393,29 +402,30 @@ priv fn render_graphic_inner(
             .Page { ready: pc.layout(use_mips), clock }
         } else if kind == "several" {
             let sc = parse_several_controls(mut p)?
-            let item_specs = parse_several_items(sc.items)
-            let swap_specs = if sc.swap > 0.001 && !sc.swap_items.is_empty() {
-                parse_several_items(sc.swap_items)
-            } else {
-                []
-            }
             let ic = ensure_icons_loaded(sc.posts_dir, mut mut_icons_dir, mut mut_icons)?
-            let resolved = resolve_several_list(
-                item_specs, sc.posts_dir, mut shelf, mut mut_mips_map, mut mut_videos, mut mut_live, mut mut_posts,
-            )?
-            let resolved_swap = if !swap_specs.is_empty() {
-                resolve_several_list(
-                    swap_specs, sc.posts_dir, mut shelf, mut mut_mips_map, mut mut_videos, mut mut_live, mut mut_posts,
+            let want_swap = sc.swap > 0.001 && !sc.swap_items.is_empty()
+            let sev_key = "${sc.items}||${if want_swap { sc.swap_items } else { "" }}||${sc.posts_dir}"
+            if mut_sev_key != sev_key {
+                let item_specs = parse_several_items(sc.items)
+                let swap_specs = if want_swap { parse_several_items(sc.swap_items) } else { [] }
+                mut_sev_items = resolve_several_list(
+                    item_specs, sc.posts_dir, mut shelf, mut mut_mips_map, mut mut_videos, mut mut_live, mut mut_posts,
                 )?
-            } else {
-                []
+                mut_sev_swap = if !swap_specs.is_empty() {
+                    resolve_several_list(
+                        swap_specs, sc.posts_dir, mut shelf, mut mut_mips_map, mut mut_videos, mut mut_live, mut mut_posts,
+                    )?
+                } else {
+                    []
+                }
+                mut_sev_key = sev_key
             }
             if sc.layout_mode == 1i32 {
                 cam_drift_s = sc.drift.scale(clock)
                 cam_ax = FRAME_W * 0.5 + sc.pos_x
                 cam_ay = FRAME_H * 0.5 + sc.pos_y
             }
-            .Several { ready: sc.build_ready(resolved, resolved_swap, ic), clock }
+            .Several { ready: sc.build_ready(mut_sev_items, mut_sev_swap, ic), clock }
         } else if kind == "prompt" {
             .Prompt { ready: parse_prompt_controls(mut p)?.layout() }
         } else if kind == "camera_settings" {
@@ -479,6 +489,9 @@ priv fn render_graphic_inner(
         posts_cache: move mut_posts
         icons_dir: move mut_icons_dir
         icons: move mut_icons
+        sev_cache_key: move mut_sev_key
+        sev_items: move mut_sev_items
+        sev_swap_items: move mut_sev_swap
     }
     match std.hot.try_box_put(handle, move put_back) {
         .None => status

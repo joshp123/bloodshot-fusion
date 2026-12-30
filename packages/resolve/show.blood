@@ -10,14 +10,23 @@ pub struct Cue {
     pub end_s: f64
     pub from: f32 = 0.0
     pub to: f32 = 1.0
+    pub linear: bool = false
 }
 
 pub fn Cue.glide(from_s: f64, to_s: f64) -> Cue {
-    Cue { start_s: from_s, end_s: to_s, from: 0.0, to: 1.0 }
+    Cue { start_s: from_s, end_s: to_s, from: 0.0, to: 1.0, linear: false }
 }
 
 pub fn Cue.range(from_s: f64, to_s: f64, from: f32, to: f32) -> Cue {
-    Cue { start_s: from_s, end_s: to_s, from, to }
+    Cue { start_s: from_s, end_s: to_s, from, to, linear: false }
+}
+
+pub fn Cue.linear(from_s: f64, to_s: f64) -> Cue {
+    Cue { start_s: from_s, end_s: to_s, from: 0.0, to: 1.0, linear: true }
+}
+
+pub fn Cue.linear_range(from_s: f64, to_s: f64, from: f32, to: f32) -> Cue {
+    Cue { start_s: from_s, end_s: to_s, from, to, linear: true }
 }
 
 /// Where a clip begins on the Resolve timeline.
@@ -246,6 +255,7 @@ pub struct PicturePlacement {
     pub highlight: Option<ImageHighlight> = .None
     pub clip_start_s: f64 = 0.0
     pub loop_video: bool = true
+    pub reveal: Option<Cue> = .None
     pub drift: i32 = 0i32
     pub drift_amount: f32 = 0.07
 }
@@ -277,10 +287,12 @@ pub struct SeveralPlacement {
     pub name: str = ""
     pub items: Vec<design.SeveralItemSpec>
     pub swap_items: Vec<design.SeveralItemSpec> = []
+    pub labels: str = ""
+    pub swap_labels: str = ""
     pub at: At
     pub seconds: f64 = 6.0
     pub track: u32 = 2u32
-    /// 0 = Row, 1 = Pile
+    /// 0 = Row, 1 = Pile, 2 = Split
     pub layout_mode: i32 = 0i32
     pub spread: f32 = 0.5
     /// 0 = Together, 1 = Slow Then Faster
@@ -414,7 +426,7 @@ pub struct PromptPlacement {
     pub model_icon: i32 = 0i32
     pub model_color: str = "#D97757"
     pub placeholder: str = "Ask anything. @ files, $ skills, / commands"
-    pub status_prefix: str = "Working for "
+    pub status_prefix: str = "Working for"
     pub type_cue: Option<Cue> = .None
     pub send_cue: Option<Cue> = .None
     pub elapsed_cue: Option<Cue> = .None
@@ -560,8 +572,13 @@ priv fn cue_to_keys(cue: Cue, fps: u32, duration_frames: i64) -> Vec<SplineKey> 
     if f0 > 0 {
         keys.push(SplineKey { frame: 0, value: cue.from.to_f64() })
     }
-    keys.push(SplineKey { frame: f0, value: cue.from.to_f64(), rh: .Some(handle) })
-    keys.push(SplineKey { frame: f1, value: cue.to.to_f64(), lh: .Some(-handle) })
+    if cue.linear {
+        keys.push(SplineKey { frame: f0, value: cue.from.to_f64() })
+        keys.push(SplineKey { frame: f1, value: cue.to.to_f64() })
+    } else {
+        keys.push(SplineKey { frame: f0, value: cue.from.to_f64(), rh: .Some(handle) })
+        keys.push(SplineKey { frame: f1, value: cue.to.to_f64(), lh: .Some(-handle) })
+    }
     if last_f > f1 {
         keys.push(SplineKey { frame: last_f, value: cue.to.to_f64() })
     }
@@ -582,9 +599,14 @@ pub fn cues_to_keys(cues: Vec<Cue>, fps: u32, duration_frames: i64) -> Vec<Splin
         let c = cues[i]
         let f0 = std.num.max<i64>(prev_end_f + 1, (c.start_s * fps.to_f64() + 0.5).to_i64())
         let f1 = std.num.max<i64>(f0 + 1, (c.end_s * fps.to_f64() + 0.5).to_i64())
-        let handle = (f1 - f0).to_f64() * 0.42
-        keys.push(SplineKey { frame: f0, value: c.from.to_f64(), rh: .Some(handle) })
-        keys.push(SplineKey { frame: f1, value: c.to.to_f64(), lh: .Some(-handle) })
+        if c.linear {
+            keys.push(SplineKey { frame: f0, value: c.from.to_f64() })
+            keys.push(SplineKey { frame: f1, value: c.to.to_f64() })
+        } else {
+            let handle = (f1 - f0).to_f64() * 0.42
+            keys.push(SplineKey { frame: f0, value: c.from.to_f64(), rh: .Some(handle) })
+            keys.push(SplineKey { frame: f1, value: c.to.to_f64(), lh: .Some(-handle) })
+        }
         prev_end_f = f1
     }
     let last_c = cues[cues.len() - 1]
@@ -971,6 +993,7 @@ pub fn Show.picture(mut show: Show, pp: PicturePlacement) fails { bloodshot.Erro
     ])
 
     let splines: Vec<PlannedSpline> = []
+    if pp.reveal is .Some(c) { splines.push(PlannedSpline { input_name: "InputReveal", keys: cue_to_keys(c, show.fps, dur_f) }) }
     if pp.zoom is .Some(c) { splines.push(PlannedSpline { input_name: "InputZoom", keys: cue_to_keys(c, show.fps, dur_f) }) }
     if pp.pan_x is .Some(c) { splines.push(PlannedSpline { input_name: "InputPanX", keys: cue_to_keys(c, show.fps, dur_f) }) }
     if pp.pan_y is .Some(c) { splines.push(PlannedSpline { input_name: "InputPanY", keys: cue_to_keys(c, show.fps, dur_f) }) }
@@ -1319,6 +1342,8 @@ pub fn Show.several(mut show: Show, sp: SeveralPlacement)
     let inputs = json_obj([
         j_str("InputItems", design.encode_several_items(sp.items)),
         j_str("InputSwapItems", design.encode_several_items(sp.swap_items)),
+        j_str("InputLabels", sp.labels),
+        j_str("InputSwapLabels", sp.swap_labels),
         j_str("InputPostsDir", posts_dir),
         j_str("InputFontsDir", show.look.fonts_dir),
         j_str("InputDisplayFont", show.look.display_font),
@@ -1347,12 +1372,14 @@ pub fn Show.several(mut show: Show, sp: SeveralPlacement)
     if !sp.swap_stops.is_empty() {
         splines.push(PlannedSpline { input_name: "InputSwap", keys: cues_to_keys(sp.swap_stops, show.fps, dur_f) })
     }
-    let has_video_item = for it in sp.items {
+    let has_video_item = (for it in sp.items {
         if it is .Clip { .. } { break true }
-    } else { false }
+    } else { false }) || (for it in sp.swap_items {
+        if it is .Clip { .. } { break true }
+    } else { false })
     if has_video_item {
         // Keep Fusion evaluating every frame when playing live video clips inside BF Several.
-        splines.push(PlannedSpline { input_name: "InputDriftProgress", keys: cue_to_keys(Cue.range(0.0, sp.seconds, 0.0, 1.0), show.fps, dur_f) })
+        splines.push(PlannedSpline { input_name: "InputDriftProgress", keys: cue_to_keys(Cue.linear_range(0.0, sp.seconds, 0.0, 1.0), show.fps, dur_f) })
     }
 
     show.generators.push(PlannedGenerator {

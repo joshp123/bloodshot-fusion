@@ -34,7 +34,7 @@ pub struct ChartLook {
 }
 
 @derive(Copy, Eq)
-pub enum ArrangeAs { Row, Pile }
+pub enum ArrangeAs { Row, Pile, Split }
 
 @derive(Copy, Eq)
 pub enum AddMode { Together, SlowThenFaster }
@@ -117,11 +117,19 @@ pub struct PromptDefaults {
     pub placeholder: str = "Ask anything. @ files, $ skills, / commands"
 }
 
+/// Camera name and short colour/processing state label shown inside `several(..., as: .Split)`.
+pub struct ClipLabel {
+    pub name: str = ""
+    pub state: str = ""
+}
+
 /// Asset lookup table mapping short names (e.g. `"hero_post"`) to URLs/IDs or file paths.
 pub struct EpisodeAssets {
     pub tweets: Map<str, str> = Map.new()
     pub pictures: Map<str, str> = Map.new()
     pub clips: Map<str, str> = Map.new()
+    /// Optional clip-name -> inside-picture camera name and state label for `several(..., as: .Split)`.
+    pub clip_labels: Map<str, ClipLabel> = Map.new()
     /// Optional clip-name -> original camera file (or moov metadata stub) for `under: .CameraSettings`.
     pub clip_meta_sources: Map<str, str> = Map.new()
     /// Optional clip-name -> graded flag map (`true` shows `Graded | Rec.709` under `under=camera_settings`).
@@ -651,7 +659,7 @@ priv fn thing_identity(thing: Thing) -> str {
         .Several { things, arrange } => {
             let parts: Vec<str> = []
             for th in things { parts.push(thing_identity(th)) }
-            let mode = match arrange.as { .Row => "row", .Pile => "pile" }
+            let mode = match arrange.as { .Row => "row", .Pile => "pile", .Split => "split" }
             "sev:$mode:${std.text.join(parts, "+")}"
         }
     }
@@ -731,9 +739,12 @@ priv fn validate_thing_assets(assets: EpisodeAssets, block_label: str, thing: Th
                 fail bloodshot.err(.InvalidInput, "[$block_label]: text() requires non-empty heading")
             }
         }
-        .Several { things, .. } => {
+        .Several { things, arrange } => {
             if things.is_empty() {
                 fail bloodshot.err(.InvalidInput, "[$block_label]: several() requires at least one item")
+            }
+            if arrange.as == .Split && things.len() != 2 {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: several(..., as: .Split) requires exactly 2 items (got ${things.len()})")
             }
             for child in things {
                 match child {
@@ -1060,6 +1071,14 @@ priv fn Moment.place_thing(
                 .Some(cm) => (cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.push_in_target.clone(), cm.push_in_stops.clone())
                 .None => ("", [], "", [])
             }
+            let pic_bw = if put.box_width > 0.0 { put.box_width } else { 1500.0 }
+            let pic_px: Option<f32> = if put.offset_x != 0.0 { .Some(put.offset_x) } else { .None }
+            let pic_py: Option<f32> = .Some(-99.0 + put.offset_y)
+            let pic_rev: Option<Cue> = if put.over == .Camera {
+                .Some(Cue.linear(0.0, 0.40))
+            } else {
+                .None
+            }
             m.ep.show.picture(PicturePlacement {
                 id: id.clone()
                 name: name.clone()
@@ -1067,13 +1086,15 @@ priv fn Moment.place_thing(
                 at
                 seconds: dur_s
                 track: target_track
-                box_width: 1500.0
+                box_width: pic_bw
                 max_height: 790.0
-                pos_y: .Some(-99.0)
+                pos_x: pic_px
+                pos_y: pic_py
                 highlight_phrase: hl_phrase
                 highlight_stops: hl_stops
                 push_in_target: pi_target
                 push_in_stops: pi_stops
+                reveal: pic_rev
                 drift: drift_i
             })?
         }
@@ -1180,10 +1201,20 @@ priv fn Moment.place_thing(
                 swap_stops = cm.swap_stops.clone()
             }
             let is_pile = arrange.as == .Pile
-            let is_cam_under = arrange.under == .CameraSettings
-            let layout_mode = if is_pile { 1i32 } else { 0i32 }
+            let is_split = arrange.as == .Split
+            let is_cam_under = arrange.under == .CameraSettings && !is_split
+            let layout_mode = if is_split { 2i32 } else if is_pile { 1i32 } else { 0i32 }
             let add_mode = if arrange.add == .SlowThenFaster { 1i32 } else { 0i32 }
-            let (max_h, pos_y, gap, corners): (f32, f32, f32, f32) = if is_cam_under {
+            let sev_bw = if put.box_width > 0.0 {
+                put.box_width
+            } else if is_split {
+                1760.0
+            } else {
+                1800.0
+            }
+            let (max_h, base_pos_y, gap, corners): (f32, f32, f32, f32) = if is_split {
+                (810.0, -99.0, 0.0, 18.0)
+            } else if is_cam_under {
                 (495.0, -252.5, 40.0, 18.0)
             } else if is_pile {
                 (760.0, -99.0, 36.0, 14.0)
@@ -1202,9 +1233,41 @@ priv fn Moment.place_thing(
             }
             placed_dur_s = eff_dur
             let reveal_cue: Option<Cue> = if is_pile && add_mode == 1i32 {
-                .Some(Cue.glide(0.0, pile_dur))
+                let first_frac = std.num.clamp<f32>((0.04 / pile_dur).to_f32(), 0.0, 0.25)
+                .Some(Cue.linear_range(0.0, std.num.max<f64>(0.04, pile_dur - 0.04), first_frac, 1.0))
             } else {
                 .None
+            }
+
+            let split_lbl_str = ""
+            let split_swap_lbl_str = ""
+            if is_split {
+                let lp: Vec<str> = []
+                for th in things {
+                    let s = match th {
+                        .Clip { name } => match m.ep.assets.clip_labels.lookup(name) {
+                            .Some(cl) => if cl.state.is_empty() { cl.name.clone() } else { "${cl.name}|${cl.state}" }
+                            .None => ""
+                        }
+                        _ => ""
+                    }
+                    lp.push(s)
+                }
+                split_lbl_str = std.text.join(lp, ";")
+                if compiled is .Some(cm) && !cm.swap_things.is_empty() {
+                    let sp: Vec<str> = []
+                    for th in cm.swap_things {
+                        let s = match th {
+                            .Clip { name } => match m.ep.assets.clip_labels.lookup(name) {
+                                .Some(cl) => if cl.state.is_empty() { cl.name.clone() } else { "${cl.name}|${cl.state}" }
+                                .None => ""
+                            }
+                            _ => ""
+                        }
+                        sp.push(s)
+                    }
+                    split_swap_lbl_str = std.text.join(sp, ";")
+                }
             }
 
             let any_loop_clip = for th in things {
@@ -1217,6 +1280,8 @@ priv fn Moment.place_thing(
                 name: id.clone()
                 items
                 swap_items
+                labels: split_lbl_str
+                swap_labels: split_swap_lbl_str
                 at: at.clone()
                 seconds: eff_dur
                 track: target_track
@@ -1224,8 +1289,10 @@ priv fn Moment.place_thing(
                 spread: arrange.spread.to_f32()
                 add_mode
                 thin_outline: arrange.thin_outline
+                box_width: sev_bw
                 max_height: max_h
-                pos_y: .Some(pos_y)
+                pos_x: if put.offset_x != 0.0 { .Some(put.offset_x) } else { .None }
+                pos_y: .Some(base_pos_y + put.offset_y)
                 gap
                 corners
                 reveal: reveal_cue

@@ -62,10 +62,35 @@ test "design: row and pile slot geometry stay centered and spread monotonically"
     let span1 = p1[4].rect.x - p1[0].rect.x
     assert span5 > 200.0 && span1 > span5
 
-    // slow_then_faster intervals strictly decrease.
+    // slow_then_faster starts card 0 immediately at 0.0s and intervals strictly decrease.
     let ts = pile_drop_times(7)
     assert ts.len() == 7
+    assert ts[0] == 0.0
     assert (ts[1] - ts[0]) > (ts[6] - ts[5]) * 4.0
+    assert (pile_total_duration_s(7) - (ts[6].to_f64() + PILE_LAND_S.to_f64())).abs() < 0.001
+}
+
+test "design: split screen label parsing and crop-to-cover rect math" {
+    let (nm1, ch1) = parse_split_side_label("Camera A|Colour corrected, ungraded")
+    assert nm1 == "Camera A" && ch1.len() == 1 && ch1[0] == "Colour corrected, ungraded"
+    let (nm2, ch2) = parse_split_side_label("Camera B|Graded|Rec.709")
+    assert nm2 == "Camera B" && ch2.len() == 2 && ch2[0] == "Graded" && ch2[1] == "Rec.709"
+    let (nm3, ch3) = parse_split_side_label("  ")
+    assert nm3.is_empty() && ch3.is_empty()
+
+    // 16:9 clip cropping to cover 1760x810 fills width=1760 and crops top/bottom symmetrically.
+    let box_r = ui.Rect.new(80.0, 36.0, 1760.0, 810.0)
+    let cov = compute_cover_rect(1920.0, 1080.0, box_r, 1.0)
+    assert (cov.w - 1760.0).abs() < 0.5
+    assert cov.h > 810.0
+    assert ((cov.y + cov.h * 0.5) - (box_r.y + box_r.h * 0.5)).abs() < 0.5
+}
+
+test "design: prompt status always keeps a space even when prefix has no trailing whitespace" {
+    assert format_prompt_status("Working for", 2.0) == "Working for 2s"
+    assert format_prompt_status("Working for ", 2.9) == "Working for 2s"
+    assert format_prompt_status("  Thinking for  ", 0.2) == "Thinking for 1s"
+    assert format_prompt_status("", 5.0).is_empty()
 }
 
 test "design: OCR locate_section prefers line-start headings over subtitle mentions and stops at next item" {

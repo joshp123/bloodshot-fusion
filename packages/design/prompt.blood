@@ -19,7 +19,7 @@ pub struct PromptCard {
     pub model_icon: i32 = 0i32
     pub model_color: str = "#D97757"
     pub placeholder: str = "Ask anything. @ files, $ skills, / commands"
-    pub status_prefix: str = "Working for "
+    pub status_prefix: str = "Working for"
     /// 0..1 fraction of `prompt_text` typed into the composer.
     pub type_progress: f32 = 1.0
     /// 0..1 send transition (0 = still in composer, >0 = presses send button, clears composer, rises bubble).
@@ -167,6 +167,15 @@ priv fn wrap_ui_lines_14pt(text: str, max_w_14: f32, face: u8, scale: f32) -> (V
     (lines, ws, offs)
 }
 
+/// Format the prompt status line (`"Working for 2s"`), guaranteeing a space even if the host or KV
+/// parser strips trailing whitespace from `status_prefix`.
+pub fn format_prompt_status(prefix: str, elapsed_sec: f32) -> str {
+    let clean = prefix.trim()
+    if clean.is_empty() { return "" }
+    let secs = std.num.max<i32>(1i32, elapsed_sec.floor().to_i32())
+    "$clean ${secs}s"
+}
+
 pub fn PromptCard.layout(pc: PromptCard) -> ReadyPrompt needs { bloodshot.TextHost } {
     let scale = std.num.clamp<f32>(pc.box_width / 567.0, 0.8, 3.4)
     let font_pt = 14.0 * scale
@@ -189,8 +198,7 @@ pub fn PromptCard.layout(pc: PromptCard) -> ReadyPrompt needs { bloodshot.TextHo
     for w in bubble_ws { bubble_max_w = std.num.max<f32>(bubble_max_w, w) }
 
     let (placeholder_offsets, _) = scaled_14pt_offsets(pc.placeholder, UI_FONT, scale)
-    let secs = std.num.max<i32>(1i32, pc.elapsed_sec.floor().to_i32())
-    let status_str = if pc.status_prefix.is_empty() { "" } else { "${pc.status_prefix}${secs}s" }
+    let status_str = format_prompt_status(pc.status_prefix, pc.elapsed_sec)
     let (status_offsets, _) = scaled_14pt_offsets(status_str, UI_FONT, scale)
     let (model_name_offsets, model_name_w) = scaled_14pt_offsets(pc.model_name, UI_FONT_MEDIUM, scale)
     let (model_effort_offsets, model_effort_w) = scaled_14pt_offsets(pc.model_effort, UI_FONT, scale)

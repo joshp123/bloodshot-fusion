@@ -261,6 +261,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -99.0, -540.0, 540.0, "Controls"),
                 p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
                 p_dbl("ShadowRadius", "shadow_radius", "Shadow Radius (px)", "InputShadowRadius", 18.0, 0.0, 48.0, "Style"),
+                p_dbl("Reveal", "reveal", "Reveal (0-1)", "InputReveal", 1.0, 0.0, 1.0, "Controls"),
                 p_dbl("Zoom", "zoom", "Zoom", "InputZoom", 1.0, 1.0, 5.0, "Controls"),
                 p_dbl("PanX", "pan_x", "Pan X (0-1)", "InputPanX", 0.5, 0.0, 1.0, "Controls"),
                 p_dbl("PanY", "pan_y", "Pan Y (0-1)", "InputPanY", 0.5, 0.0, 1.0, "Controls"),
@@ -497,7 +498,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
         OfxPluginDef {
             id: "com.bloodshotfusion.BFSeveral"
             name: "BF Bloodshot Several"
-            description: "Native Bloodshot row or pile layout for pictures, moving clips, tweets, and pages with swap_to and drift"
+            description: "Native Bloodshot row, pile, or split-screen layout for pictures, moving clips, tweets, and pages with swap_to and drift"
             kind: "several"
             group_name: "BFSeveral"
             template_name: "BF Several"
@@ -507,10 +508,12 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
             params: [
                 p_str("Items", "items", "Items (; separated)", "InputItems", "", "Controls", 4096),
                 p_str("SwapItems", "swap_items", "Swap-To Items (; separated)", "InputSwapItems", "", "Controls", 4096),
+                p_str("Labels", "labels", "Side Labels (Name|State;...)", "InputLabels", "", "Controls", 1024),
+                p_str("SwapLabels", "swap_labels", "Swap-To Labels (Name|State;...)", "InputSwapLabels", "", "Controls", 1024),
                 p_str("PostsDir", "posts_dir", "Posts Folder", "InputPostsDir", "", "Controls", 512),
                 p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
                 p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
-                p_choice("LayoutMode", "layout_mode", "Layout", "InputLayoutMode", 0i32, ["Row", "Pile"], "Controls"),
+                p_choice("LayoutMode", "layout_mode", "Layout", "InputLayoutMode", 0i32, ["Row", "Pile", "Split"], "Controls"),
                 p_dbl("Spread", "spread", "Pile Spread (0-1)", "InputSpread", 0.5, 0.0, 1.0, "Controls"),
                 p_choice("AddMode", "add_mode", "Add Mode", "InputAddMode", 0i32, ["Together", "Slow Then Faster"], "Controls"),
                 p_bool("ThinOutline", "thin_outline", "Thin Outline", "InputThinOutline", false, "Style"),
@@ -522,7 +525,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 p_dbl("Gap", "gap", "Row Gap (px)", "InputGap", 36.0, 0.0, 200.0, "Controls"),
                 p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Style"),
                 p_dbl("ShadowRadius", "shadow_radius", "Shadow Radius (px)", "InputShadowRadius", 18.0, 0.0, 48.0, "Style"),
-                p_dbl("Reveal", "reveal", "Reveal (0-1)", "InputReveal", 1.0, 0.0, 1.0, "Controls"),
+                p_dbl_vel("Reveal", "reveal", "Reveal (0-1)", "InputReveal", 1.0, 0.0, 1.0, "Controls"),
                 p_dbl("Swap", "swap", "Swap Progress (0-1)", "InputSwap", 0.0, 0.0, 1.0, "Controls"),
                 p_bool("LoopVideos", "loop_videos", "Loop Videos", "InputLoopVideos", true, "Controls"),
                 drift_param(),
@@ -552,7 +555,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                     ["Spark", "Star", "Orbit", "None"], "Controls"),
                 p_str("ModelColor", "model_color", "Model Icon Colour (#RRGGBB)", "InputModelColor", "#D97757", "Style", 16),
                 p_str("Placeholder", "placeholder", "Placeholder", "InputPlaceholder", "Ask anything. @ files, $ skills, / commands", "Controls", 256),
-                p_str("StatusPrefix", "status_prefix", "Working Prefix", "InputStatusPrefix", "Working for ", "Controls", 128),
+                p_str("StatusPrefix", "status_prefix", "Working Prefix", "InputStatusPrefix", "Working for", "Controls", 128),
                 p_dbl("TypeProgress", "type_progress", "Type Progress (0-1)", "InputTypeProgress", 1.0, 0.0, 1.0, "Controls"),
                 p_dbl("SendProgress", "send_progress", "Send Progress (0-1)", "InputSendProgress", 0.0, 0.0, 1.0, "Controls"),
                 p_dbl("ElapsedSec", "elapsed_sec", "Elapsed Seconds", "InputElapsedSec", 1.0, 0.0, 120.0, "Controls"),

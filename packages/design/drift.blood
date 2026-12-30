@@ -177,6 +177,7 @@ pub fn paint_rounded_media_box(
     thin_outline: bool,
     outline_color: ui.Color,
     transform: bloodshot.gpu.LayerTransform,
+    motion_blur: Option<bloodshot.gpu.DirectionalBlur> = .None,
     content: (mut bloodshot.Stage, mut ui.View<bloodshot.PreviewMsg>) -> (),
 ) {
     let px = stage.output.scale.factor().to_f32()
@@ -211,6 +212,9 @@ pub fn paint_rounded_media_box(
             dy_px: 8.0 * px
             tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.34)
         }))
+    }
+    if motion_blur is .Some(mb) && mb.length_px >= 0.5 {
+        stage.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(mb))
     }
     stage.layer_end(v)
 }
