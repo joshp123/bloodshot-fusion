@@ -245,7 +245,8 @@ priv fn preflight_plan(guard: str, plan: EditPlan, srt_sig: str, force: bool) ->
     for mc in plan.media {
         let ao = if mc.audio_only { "true" } else { "false" }
         let ia = if mc.include_audio { "true" } else { "false" }
-        media_specs.push("{\"id\":${std.json.encode(mc.id)},\"name\":${std.json.encode(mc.name)},\"track\":${mc.track},\"at_frame\":${mc.at_frame},\"duration_frames\":${mc.duration_frames},\"audio_only\":$ao,\"include_audio\":$ia}")
+        let safe_nm = safe_resolve_clip_name(mc.name)
+        media_specs.push("{\"id\":${std.json.encode(mc.id)},\"name\":${std.json.encode(safe_nm)},\"path\":${std.json.encode(mc.path)},\"track\":${mc.track},\"at_frame\":${mc.at_frame},\"duration_frames\":${mc.duration_frames},\"audio_only\":$ao,\"include_audio\":$ia}")
     }
     let gen_specs: Vec<str> = []
     for g in plan.generators {
@@ -279,7 +280,9 @@ for tr = 1, ntracks do
   for _, it in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
     local s0, s1 = it:GetStart(), it:GetEnd()
     local nm = it:GetName() or ""
-    occupied[tr][#occupied[tr] + 1] = { start = s0, end_f = s1, name = nm, uid = tostring(it:GetUniqueId() or "") }
+    local mpi = it:GetMediaPoolItem()
+    local fp = (mpi and mpi:GetClipProperty("File Path")) or ""
+    occupied[tr][#occupied[tr] + 1] = { start = s0, end_f = s1, name = nm, path = fp, uid = tostring(it:GetUniqueId() or "") }
     for ci = 1, (it:GetFusionCompCount() or 0) do
       local comp = it:GetFusionCompByIndex(ci)
       if comp then
@@ -310,7 +313,9 @@ local natracks = tl:GetTrackCount("audio") or 0
 for tr = 1, natracks do
   occupied_audio[tr] = {}
   for _, it in ipairs(tl:GetItemListInTrack("audio", tr) or {}) do
-    occupied_audio[tr][#occupied_audio[tr] + 1] = { start = it:GetStart(), end_f = it:GetEnd(), name = it:GetName() or "", uid = tostring(it:GetUniqueId() or "") }
+    local mpi = it:GetMediaPoolItem()
+    local fp = (mpi and mpi:GetClipProperty("File Path")) or ""
+    occupied_audio[tr][#occupied_audio[tr] + 1] = { start = it:GetStart(), end_f = it:GetEnd(), name = it:GetName() or "", path = fp, uid = tostring(it:GetUniqueId() or "") }
   end
 end
 
@@ -353,17 +358,19 @@ if want_srt ~= "" and not force_sync then
   end
 end
 
--- 2. Check new video & audio media clips against occupied track ranges (existing named clips are kept).
+-- 2. Check new video & audio media clips against occupied track ranges (existing named or same-file overlapping clips are kept).
 for _, mc in ipairs(planned_media) do
   local occ_map = mc.audio_only and occupied_audio or occupied
   local kind_str = mc.audio_only and "audio" or "video"
+  local s0 = start0 + mc.at_frame
+  local s1 = s0 + mc.duration_frames
   local found = false
   for _, o in ipairs(occ_map[mc.track] or {}) do
-    if o.name == mc.name then found = true; virtual_ends[mc.id] = o.end_f; break end
+    if o.name == mc.name or (mc.path ~= "" and o.path == mc.path and s0 < o.end_f and s1 > o.start) then
+      found = true; virtual_ends[mc.id] = o.end_f; break
+    end
   end
   if not found then
-    local s0 = start0 + mc.at_frame
-    local s1 = s0 + mc.duration_frames
     virtual_ends[mc.id] = s1
     if not force_sync then
       local hit = check_overlap_map(occ_map, kind_str, mc.track, s0, s1, mc.id)
@@ -374,10 +381,10 @@ for _, mc in ipairs(planned_media) do
       end
     end
     occ_map[mc.track] = occ_map[mc.track] or {}
-    occ_map[mc.track][#occ_map[mc.track] + 1] = { start = s0, end_f = s1, name = mc.name, uid = mc.id }
+    occ_map[mc.track][#occ_map[mc.track] + 1] = { start = s0, end_f = s1, name = mc.name, path = mc.path or "", uid = mc.id }
     if (not mc.audio_only) and mc.include_audio then
       occupied_audio[mc.track] = occupied_audio[mc.track] or {}
-      occupied_audio[mc.track][#occupied_audio[mc.track] + 1] = { start = s0, end_f = s1, name = mc.name, uid = mc.id }
+      occupied_audio[mc.track][#occupied_audio[mc.track] + 1] = { start = s0, end_f = s1, name = mc.name, path = mc.path or "", uid = mc.id }
     end
   end
 end
@@ -482,28 +489,40 @@ priv fn sync_media_clip(guard: str, mc: PlannedMedia) -> str
     let end_field = if has_end { "endFrame = ${mc.source_end}," } else { "endFrame = ${mc.source_start + mc.duration_frames - 1}," }
     let track_kind = if mc.audio_only { "audio" } else { "video" }
     let media_type_field = if mc.audio_only { "mediaType = 2," } else if mc.include_audio { "" } else { "mediaType = 1," }
+    let safe_name = safe_resolve_clip_name(mc.name)
     let lua = """
 $guard
 local mp = proj:GetMediaPool()
 local start0 = tl:GetStartFrame()
 local target_track = ${mc.track}
 while (tl:GetTrackCount("$track_kind") or 0) < target_track do tl:AddTrack("$track_kind") end
-local stable_name = ${lua_quote(mc.name)}
+local stable_name = ${lua_quote(safe_name)}
+local want_path = ${lua_quote(mc.path)}
+local want_s0 = start0 + ${mc.at_frame}
+local want_s1 = want_s0 + ${mc.duration_frames}
 
--- Idempotent check: reuse existing timeline clip with matching stable name on target track.
+-- Idempotent check: reuse existing timeline clip with matching stable name or overlapping same-file clip on target track.
 local existing_media = nil
 for _, it in ipairs(tl:GetItemListInTrack("$track_kind", target_track) or {}) do
   if it:GetName() == stable_name then
     existing_media = it
     break
   end
+  local mpi = it:GetMediaPoolItem()
+  local fp = (mpi and mpi:GetClipProperty("File Path")) or ""
+  if want_path ~= "" and fp == want_path and want_s0 < it:GetEnd() and want_s1 > it:GetStart() then
+    existing_media = it
+    break
+  end
 end
 
 if existing_media then
-  result = { action = "kept_media", id = ${lua_quote(mc.id)}, name = stable_name, start = existing_media:GetStart(), end_frame = existing_media:GetEnd() }
+  if stable_name ~= "" and (existing_media:GetName() or "") ~= stable_name then
+    existing_media:SetName(stable_name)
+  end
+  result = { action = "kept_media", id = ${lua_quote(mc.id)}, name = existing_media:GetName() or stable_name, start = existing_media:GetStart(), end_frame = existing_media:GetEnd() }
 else
   -- Reuse existing Media Pool item matching file path before importing.
-  local want_path = ${lua_quote(mc.path)}
   local mpi = nil
   local function find_mpi(folder)
     for _, c in ipairs(folder:GetClipList() or {}) do
@@ -614,11 +633,41 @@ priv struct SyncGeneratorReply {
     pub conflict_count: u64 = 0
 }
 
+/// Sanitize a display name so DaVinci Resolve's `TimelineItem:SetName` accepts it
+/// (Resolve silently rejects filename-unsafe characters like `:`, `*`, `/`, `\`, `?`, `"`, `<`, `>`, `|`).
+pub fn safe_resolve_clip_name(raw: str) -> str {
+    let s = raw.replace(": ", " - ")
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let mapped: u8 = if b == 58u8 || b == 42u8 || b == 47u8 || b == 92u8 || b == 63u8 || b == 34u8 || b == 60u8 || b == 62u8 || b == 124u8 {
+            45u8 // '-'
+        } else if b == 9u8 || b == 10u8 || b == 13u8 {
+            32u8 // ' '
+        } else {
+            b
+        }
+        if mapped == 32u8 {
+            if !prev_space {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(mapped)
+            prev_space = false
+        }
+    }
+    let clean = (try out.to_str()).ok() ?? raw.clone()
+    clean.trim().clone()
+}
+
 priv fn sync_generator_clip(guard: str, g: PlannedGenerator, srt_sig: str, force: bool) -> (str, u64)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
 {
     let force_lua = if force { "true" } else { "false" }
     let srt_sig_lua = lua_quote(srt_sig)
+    let want_name = safe_resolve_clip_name(g.name)
     let (tr_name, tr_frames, tr_h, tr_y, tr_r, tr_g, tr_b): (str, i64, f64, f64, f64, f64, f64) = match g.transition {
         .Some(tr) => (tr.name.clone(), tr.frames, tr.card_height.to_f64(), tr.card_pos_y.to_f64(), tr.paper.r.to_f64(), tr.paper.g.to_f64(), tr.paper.b.to_f64())
         .None => ("", 20, 846.0, -90.0, 1.0, 1.0, 1.0)
@@ -629,6 +678,7 @@ $LUA_FIND_HELPER
 local start0 = tl:GetStartFrame()
 local fps = tonumber(tl:GetSetting("timelineFrameRate")) or 25
 local stable_id = ${lua_quote(g.id)}
+local want_name = ${lua_quote(want_name)}
 local gen_name = ${lua_quote(g.generator)}
 local grp_name = ${lua_quote(g.group_name)}
 local desired = from_json(${lua_quote(g.inputs_json)}) or {}
@@ -667,6 +717,30 @@ if existing then
   local has_specs = (type(emeta.spline_specs) == "table")
   local last_specs = has_specs and emeta.spline_specs or last_splines
   local updated, preserved, conflicts = {}, {}, {}
+  local new_name = emeta.name
+  -- 0. Clip display name sync: never treated as a conflict.
+  if want_name ~= "" then
+    local cur_name = existing:GetName() or ""
+    local old_name = emeta.name
+    if force_sync or old_name == nil or cur_name == old_name then
+      if cur_name ~= want_name then
+        if existing:SetName(want_name) then
+          updated[#updated + 1] = "name"
+        end
+      end
+      new_name = existing:GetName() or want_name
+    elseif old_name == want_name then
+      preserved[#preserved + 1] = "name"
+      new_name = old_name
+    elseif cur_name == want_name then
+      new_name = want_name
+    else
+      if existing:SetName(want_name) then
+        updated[#updated + 1] = "name"
+      end
+      new_name = existing:GetName() or want_name
+    end
+  end
   local new_last = {}
   for k, v in pairs(last_synced) do new_last[k] = v end
   local new_splines = {}
@@ -755,6 +829,7 @@ if existing then
       end
     end
 
+    emeta.name = new_name
     emeta.last = new_last
     emeta.splines = new_splines
     emeta.spline_specs = new_specs
@@ -830,7 +905,7 @@ else
   -- 1) prevents a default 5s clip from briefly colliding with adjacent clips in a shorter slot, and
   -- 2) keeps `comp.CurrentTime = 0` inside `apply_one_spline` at `safe_f` rather than mid-timeline.
   assert(item:SetEnd(item:GetStart() + ${g.duration_frames}), "SetEnd failed")
-  item:SetName(${lua_quote(g.name)})
+  if want_name ~= "" then item:SetName(want_name) end
   local comp = item:GetFusionCompByIndex(1)
   assert(comp, "No Fusion comp on " .. gen_name)
 
@@ -851,7 +926,7 @@ else
       saved_splines[sp_k] = read_live_spline_sig(node, sp_k)
       saved_specs[sp_k] = desired_spline_sig(kf_list)
     end
-    node:SetData("BF_SYNC", { id = stable_id, origin_frame = rec_frame, last = desired, splines = saved_splines, spline_specs = saved_specs, transition = "", srt_sig = $srt_sig_lua })
+    node:SetData("BF_SYNC", { id = stable_id, name = item:GetName() or want_name, origin_frame = rec_frame, last = desired, splines = saved_splines, spline_specs = saved_specs, transition = "", srt_sig = $srt_sig_lua })
   end)
   comp:Unlock()
   if not ok then error(err) end

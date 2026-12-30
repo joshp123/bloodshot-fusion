@@ -657,3 +657,11 @@ test "resolve: sync IDs survive changed spoken cues, reordering, and repeated pa
         assert pb.generators[2].inputs_json.contains("\"InputLoopVideo\":1")
     }
 }
+
+test "resolve: safe_resolve_clip_name sanitizes characters rejected by Resolve SetName" {
+    assert safe_resolve_clip_name("Episode 1 update note") == "Episode 1 update note"
+    assert safe_resolve_clip_name("Intro: first tweet") == "Intro - first tweet"
+    assert safe_resolve_clip_name("Four jobs: 1. Product eng") == "Four jobs - 1. Product eng"
+    assert safe_resolve_clip_name("*oops guess she does know") == "-oops guess she does know"
+    assert safe_resolve_clip_name("a/b\\c?d\"e<f>g|h") == "a-b-c-d-e-f-g-h"
+}
