@@ -1082,6 +1082,9 @@ pub fn EditPlan.sync_to_resolve(plan: EditPlan, opts: SyncOptions) -> Vec<str>
     // Read-only preflight before mutating ANY clip on the timeline.
     log.push(preflight_plan(guard, plan, srt_sig, opts.force)?)
 
+    // Placing a clip parks the playhead at the end of the timeline, so put it back where the editor left it.
+    let playhead = run_resolve_lua("$guard\nresult = tl:GetCurrentTimecode()")?.trim().clone()
+
     // Place native Resolve subtitles first so AppendToTimeline anchors at timeline start0 (90000).
     if !plan.subtitles_srt.is_empty() {
         log.push(sync_subtitles_srt(guard, plan.subtitles_srt, opts.force)?)
@@ -1099,6 +1102,8 @@ pub fn EditPlan.sync_to_resolve(plan: EditPlan, opts: SyncOptions) -> Vec<str>
     if !plan.markers.is_empty() {
         log.push(sync_markers(guard, plan.markers)?)
     }
+
+    let _ = run_resolve_lua("$guard\nresult = tl:SetCurrentTimecode($playhead)")?
 
     if total_conflicts > 0 && !opts.force {
         fail bloodshot.err(.InvalidInput, "sync reported $total_conflicts conflict(s) against manual Resolve edits (re-run with force: true to override); details: ${join_lines(log)}")
