@@ -79,6 +79,9 @@ pub fn resolve_tweet_highlight(hex: str, pal: Palette) -> ui.Color {
     }
 }
 
+/// How far inside a quote or picture its zoomed frame sits, so the hairline border around it stays out of shot.
+priv const EDGE_CSS: f32 = 1.5
+
 /// Resolved camera stop along `scroll_target` in vertical tweet layout, letting nested places
 /// (`.QuotedTweet`, `.PictureInside`) fill the card width and ease smoothly to `text_size` at `.Top`.
 @derive(Copy)
@@ -87,6 +90,7 @@ pub struct ScrollStopView {
     pub css_cx: f32
     pub scale: f32
     pub paper_w: f32
+    pub paper_h: f32
 }
 
 /// Resolved push-in camera target in tweet CSS coordinates (for vertical `Below` layout).
@@ -650,26 +654,40 @@ pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.Pict
         let view = match pl {
             .QuotedTweet => {
                 if laid.quote_rect.h > 0.0 {
-                    let inset: f32 = 18.0
-                    let q_scale = std.num.max<f32>(scale, (target_full_w - 2.0 * inset) / std.num.max<f32>(120.0, laid.quote_rect.w))
-                    let pw = std.num.min<f32>(target_full_w, std.num.max<f32>(card_w, laid.quote_rect.w * q_scale + 2.0 * inset))
+                    // Frame just inside the quote's own border, so it reads as a tweet of its own rather than a box in a box.
+                    let q_w = std.num.max<f32>(120.0, laid.quote_rect.w - 2.0 * EDGE_CSS)
+                    let q_scale = std.num.max<f32>(scale, target_full_w / q_w)
+                    let pw = std.num.min<f32>(target_full_w, q_w * q_scale)
                     let win_css = card_h / q_scale
                     let max_y = std.num.max<f32>(0.0, laid.height - win_css)
-                    let y_css = std.num.clamp<f32>(laid.quote_rect.y - inset / q_scale, 0.0, max_y)
+                    let y_css = std.num.clamp<f32>(laid.quote_rect.y + EDGE_CSS, 0.0, max_y)
                     ScrollStopView {
                         y_css
                         css_cx: laid.quote_rect.x + laid.quote_rect.w * 0.5
                         scale: q_scale
                         paper_w: pw
+                        paper_h: card_h
                     }
                 } else {
-                    ScrollStopView { y_css: scroll_range_css * frac, css_cx: base_cx, scale, paper_w: card_w }
+                    ScrollStopView { y_css: scroll_range_css * frac, css_cx: base_cx, scale, paper_w: card_w, paper_h: card_h }
                 }
             }
             .PictureInside => {
                 let is_nested_pic = laid.picture_rect.h <= 0.0 && laid.quoted_picture_rect.h > 0.0
                 let pr = if laid.picture_rect.h > 0.0 { laid.picture_rect } else { laid.quoted_picture_rect }
-                if pr.h > 0.0 {
+                if is_nested_pic {
+                    // The card becomes the picture, edge to edge, so no quote borders or outer footer show around it.
+                    let w = std.num.max<f32>(60.0, pr.w - 2.0 * EDGE_CSS)
+                    let h = std.num.max<f32>(40.0, pr.h - 2.0 * EDGE_CSS)
+                    let p_scale = std.num.min<f32>(target_full_w / w, card_h / h)
+                    ScrollStopView {
+                        y_css: pr.y + EDGE_CSS
+                        css_cx: pr.x + pr.w * 0.5
+                        scale: p_scale
+                        paper_w: w * p_scale
+                        paper_h: h * p_scale
+                    }
+                } else if pr.h > 0.0 {
                     let pic_margin: f32 = 24.0
                     let is_nested_or_narrow = pr.w < laid.width - 2.0 * tweet.PAD - 1.0 || card_w < target_full_w - 1.0
                     let fit_w = (target_full_w - 2.0 * pic_margin) / std.num.max<f32>(60.0, pr.w)
@@ -687,31 +705,19 @@ pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.Pict
                     } else {
                         pr.y - pic_margin / p_scale
                     }
-                    // For a picture inside a nested quote card, stop the viewport bottom right
-                    // below the quote card so the wider outer post's timestamp/footer never peeks in clipped.
-                    let clamped_raw = if is_nested_pic && laid.quote_rect.h > 0.0 {
-                        let q_bot = laid.quote_rect.y + laid.quote_rect.h
-                        let nested_cap = std.num.max<f32>(0.0, q_bot + 8.0 - win_css)
-                        if pr.y + pr.h <= q_bot + 1.0 && pr.h + 12.0 <= win_css {
-                            std.num.min<f32>(raw_y, nested_cap)
-                        } else {
-                            raw_y
-                        }
-                    } else {
-                        raw_y
-                    }
-                    let y_css = std.num.clamp<f32>(clamped_raw, 0.0, max_y)
+                    let y_css = std.num.clamp<f32>(raw_y, 0.0, max_y)
                     ScrollStopView {
                         y_css
                         css_cx: pr.x + pr.w * 0.5
                         scale: p_scale
                         paper_w: pw
+                        paper_h: card_h
                     }
                 } else {
-                    ScrollStopView { y_css: scroll_range_css * frac, css_cx: base_cx, scale, paper_w: card_w }
+                    ScrollStopView { y_css: scroll_range_css * frac, css_cx: base_cx, scale, paper_w: card_w, paper_h: card_h }
                 }
             }
-            _ => ScrollStopView { y_css: scroll_range_css * frac, css_cx: base_cx, scale, paper_w: card_w }
+            _ => ScrollStopView { y_css: scroll_range_css * frac, css_cx: base_cx, scale, paper_w: card_w, paper_h: card_h }
         }
         scroll_views.push(view)
     }
@@ -788,13 +794,14 @@ priv fn eval_scroll_views(
     base_cx: f32,
     base_scale: f32,
     base_w: f32,
+    base_h: f32,
     scroll_frac: f32,
     scroll_vel: f32,
 ) -> (ScrollStopView, f32) {
     if views.is_empty() {
         let u = std.num.clamp<f32>(scroll_frac, 0.0, 1.0)
         return (
-            ScrollStopView { y_css: base_range_css * u, css_cx: base_cx, scale: base_scale, paper_w: base_w },
+            ScrollStopView { y_css: base_range_css * u, css_cx: base_cx, scale: base_scale, paper_w: base_w, paper_h: base_h },
             scroll_vel * base_range_css,
         )
     }
@@ -814,6 +821,7 @@ priv fn eval_scroll_views(
             css_cx: lerp_f32(a.css_cx, b.css_cx, t)
             scale: lerp_f32(a.scale, b.scale, t)
             paper_w: lerp_f32(a.paper_w, b.paper_w, t)
+            paper_h: lerp_f32(a.paper_h, b.paper_h, t)
         },
         scroll_vel * (b.y_css - a.y_css) * segs,
     )
@@ -1042,14 +1050,15 @@ pub fn ReadyCard.draw(
         rc.laid.width * 0.5,
         rc.scale,
         rc.paper.w,
+        rc.paper.h,
         scroll_frac,
         scroll_vel,
     )
     let cur_paper = ui.Rect.new(
         rc.paper.x + rc.paper.w * 0.5 - sv.paper_w * 0.5,
-        rc.paper.y,
+        rc.paper.y + rc.paper.h * 0.5 - sv.paper_h * 0.5,
         sv.paper_w,
-        rc.paper.h,
+        sv.paper_h,
     )
     let eff_scale = sv.scale
     let eff_scroll_css = sv.y_css
