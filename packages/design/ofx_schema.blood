@@ -109,6 +109,19 @@ pub fn color_space_param() -> OfxParamDef {
         ["DaVinci Wide Gamut (Linear)", "Rec.709 (Linear)"], "Style")
 }
 
+pub fn drift_param() -> OfxParamDef {
+    p_choice("Drift", "drift", "Drift", "InputDrift", 0i32,
+        ["Still", "Slow Push", "Slow Pull"], "Style")
+}
+
+pub fn drift_amount_param() -> OfxParamDef {
+    p_dbl("DriftAmount", "drift_amount", "Drift Amount", "InputDriftAmount", 0.07, 0.0, 0.35, "Style")
+}
+
+pub fn drift_progress_param() -> OfxParamDef {
+    p_dbl("DriftProgress", "drift_progress", "Drift Progress (-1=Auto)", "InputDriftProgress", -1.0, -1.0, 1.0, "Style")
+}
+
 pub fn composite_over_param(hide_in_gen: bool) -> OfxParamDef {
     OfxParamDef {
         name: "CompositeOverInput", key: "", label: "Composite Over Input Clip",
@@ -185,6 +198,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
             posts_param: "PostsDir"
             backdrop_param: "BackdropImage"
             display_font_param: ""
+            pass_time: true
             params: [
                 p_str("TweetURL", "url", "Tweet URL / ID", "InputTweetURL", "", "Controls", 256),
                 p_str("PostsDir", "", "Posts Folder", "InputPostsDir", "", "Controls", 512),
@@ -216,6 +230,9 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                     ["Clear (Transparent)", "Solid Colour", "Image"], "Style"),
                 p_str("BackdropColor", "backdrop_color", "Backdrop Colour (#RRGGBB)", "InputBackdropColor", "#141928", "Style", 16),
                 p_str("BackdropImage", "backdrop_image", "Backdrop Image", "InputBackdropImage", "", "Style", 512),
+                drift_param(),
+                drift_amount_param(),
+                drift_progress_param(),
                 color_space_param(),
                 composite_over_param(false),
             ]
@@ -229,8 +246,9 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
             group_name: "BFPicture"
             template_name: "BF Picture"
             asset_param: "ImagePath"
+            pass_time: true
             params: [
-                p_str("ImagePath", "image_path", "Image Path", "InputImagePath", "", "Controls", 512),
+                p_str("ImagePath", "image_path", "Image / Video Path", "InputImagePath", "", "Controls", 512),
                 p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
                 p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
                 p_choice("FitMode", "fit_mode", "Fit Mode", "InputFitMode", 0i32, ["Fit Card", "Fill Screen"], "Controls"),
@@ -239,9 +257,15 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
                 p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -90.0, -540.0, 540.0, "Controls"),
                 p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
+                p_dbl("ShadowRadius", "shadow_radius", "Shadow Radius (px)", "InputShadowRadius", 18.0, 0.0, 48.0, "Style"),
                 p_dbl("Zoom", "zoom", "Zoom", "InputZoom", 1.0, 1.0, 5.0, "Controls"),
                 p_dbl("PanX", "pan_x", "Pan X (0-1)", "InputPanX", 0.5, 0.0, 1.0, "Controls"),
                 p_dbl("PanY", "pan_y", "Pan Y (0-1)", "InputPanY", 0.5, 0.0, 1.0, "Controls"),
+                p_dbl("ClipStartSec", "clip_start_s", "Video Start Offset (s)", "InputClipStartSec", 0.0, 0.0, 7200.0, "Controls"),
+                p_bool("LoopVideo", "loop_video", "Loop Video", "InputLoopVideo", true, "Controls"),
+                drift_param(),
+                drift_amount_param(),
+                drift_progress_param(),
                 p_str("PushInTarget", "push_in_target", "Push-In Target (Place)", "InputPushInTarget", "", "Controls", 512),
                 p_dbl("PushIn", "push_in", "Push-In (0-1)", "InputPushIn", 0.0, 0.0, 1.0, "Controls"),
                 p_str("Title", "title", "Title", "InputTitle", "", "Controls", 256),
@@ -274,6 +298,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
             kind: "chart"
             group_name: "BFChart"
             template_name: "BF Chart"
+            pass_time: true
             params: [
                 p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
                 p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
@@ -299,6 +324,9 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 p_str("InkColor", "ink_color", "Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
                 p_str("AccentColor", "accent_color", "Accent (#RRGGBB)", "InputAccentColor", "", "Style", 16),
                 p_str("HighlightColor", "highlight_color", "Highlight (#RRGGBB)", "InputHighlightColor", "", "Style", 16),
+                drift_param(),
+                drift_amount_param(),
+                drift_progress_param(),
                 color_space_param(),
                 composite_over_param(true),
             ]
@@ -311,6 +339,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
             kind: "passage"
             group_name: "BFPassage"
             template_name: "BF Passage"
+            pass_time: true
             params: [
                 p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
                 p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
@@ -332,6 +361,9 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 p_str("InkColor", "ink_color", "Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
                 p_str("AccentColor", "accent_color", "Accent (#RRGGBB)", "InputAccentColor", "", "Style", 16),
                 p_str("HighlightColor", "highlight_color", "Highlight (#RRGGBB)", "InputHighlightColor", "", "Style", 16),
+                drift_param(),
+                drift_amount_param(),
+                drift_progress_param(),
                 color_space_param(),
                 composite_over_param(true),
             ]
@@ -345,6 +377,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
             group_name: "BFSpeaker"
             template_name: "BF Speaker"
             asset_param: "BadgeImage"
+            pass_time: true
             params: [
                 p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
                 p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
@@ -365,6 +398,9 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 p_str("PaperColor", "paper_color", "Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
                 p_str("InkColor", "ink_color", "Name Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
                 p_str("AccentColor", "accent_color", "Accent / Handle (#RRGGBB)", "InputAccentColor", "", "Style", 16),
+                drift_param(),
+                drift_amount_param(),
+                drift_progress_param(),
                 color_space_param(),
                 composite_over_param(true),
             ]
@@ -377,6 +413,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
             kind: "note"
             group_name: "BFNote"
             template_name: "BF Note"
+            pass_time: true
             params: [
                 p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
                 p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
@@ -395,6 +432,85 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 theme_param(0i32),
                 p_str("PaperColor", "paper_color", "Fill / Text Colour (#RRGGBB)", "InputPaperColor", "", "Style", 16),
                 p_str("InkColor", "ink_color", "Outline / Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
+                drift_param(),
+                drift_amount_param(),
+                drift_progress_param(),
+                color_space_param(),
+                composite_over_param(true),
+            ]
+        },
+        // 6: BF Page
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFPage"
+            name: "BF Bloodshot Page"
+            description: "Native Bloodshot web page card with section scroll, directional blur, and whole-section Multiply highlight"
+            kind: "page"
+            group_name: "BFPage"
+            template_name: "BF Page"
+            asset_param: "PageImage"
+            pass_time: true
+            params: [
+                p_str("PageImage", "page_image", "Page Image Path", "InputPageImage", "", "Controls", 512),
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
+                p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 420.0, 1900.0, "Controls"),
+                p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 810.0, 180.0, 1060.0, "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -99.0, -540.0, 540.0, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
+                p_dbl("ShadowRadius", "shadow_radius", "Shadow Radius (px)", "InputShadowRadius", 18.0, 0.0, 48.0, "Style"),
+                p_dbl("CropX", "crop_x", "Horizontal Margin Crop (px)", "InputCropX", 0.0, 0.0, 400.0, "Controls"),
+                p_dbl_vel("Scroll", "scroll", "Scroll (0-1)", "InputScroll", 0.0, 0.0, 1.0, "Controls"),
+                p_str("ScrollTarget", "scroll_target", "Scroll Target (Section / Words)", "InputScrollTarget", "", "Controls", 1024),
+                p_str("HighlightPhrase", "highlight_phrase", "Highlight Section / Words", "InputHighlightPhrase", "", "Highlight", 1024),
+                p_dbl("HighlightProgress", "highlight_progress", "Highlight Wipe (0-1)", "InputHighlightProgress", 1.0, 0.0, 1.0, "Highlight"),
+                p_str("HighlightColor", "highlight_color", "Highlight Colour (#RRGGBB)", "InputHighlightColor", "", "Highlight", 16),
+                drift_param(),
+                drift_amount_param(),
+                drift_progress_param(),
+                theme_param(0i32),
+                p_str("PaperColor", "paper_color", "Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
+                color_space_param(),
+                composite_over_param(true),
+            ]
+        },
+        // 7: BF Several
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFSeveral"
+            name: "BF Bloodshot Several"
+            description: "Native Bloodshot row or pile layout for pictures, moving clips, tweets, and pages with swap_to and drift"
+            kind: "several"
+            group_name: "BFSeveral"
+            template_name: "BF Several"
+            asset_param: "Items"
+            posts_param: "PostsDir"
+            pass_time: true
+            params: [
+                p_str("Items", "items", "Items (; separated)", "InputItems", "", "Controls", 4096),
+                p_str("SwapItems", "swap_items", "Swap-To Items (; separated)", "InputSwapItems", "", "Controls", 4096),
+                p_str("PostsDir", "posts_dir", "Posts Folder", "InputPostsDir", "", "Controls", 512),
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
+                p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
+                p_choice("LayoutMode", "layout_mode", "Layout", "InputLayoutMode", 0i32, ["Row", "Pile"], "Controls"),
+                p_dbl("Spread", "spread", "Pile Spread (0-1)", "InputSpread", 0.5, 0.0, 1.0, "Controls"),
+                p_choice("AddMode", "add_mode", "Add Mode", "InputAddMode", 0i32, ["Together", "Slow Then Faster"], "Controls"),
+                p_bool("ThinOutline", "thin_outline", "Thin Outline", "InputThinOutline", false, "Style"),
+                p_str("OutlineColor", "outline_color", "Outline Colour (#RRGGBB)", "InputOutlineColor", "#0B0B1D", "Style", 16),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1800.0, 360.0, 1920.0, "Controls"),
+                p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 760.0, 180.0, 1060.0, "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -99.0, -540.0, 540.0, "Controls"),
+                p_dbl("Gap", "gap", "Row Gap (px)", "InputGap", 36.0, 0.0, 200.0, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Style"),
+                p_dbl("ShadowRadius", "shadow_radius", "Shadow Radius (px)", "InputShadowRadius", 18.0, 0.0, 48.0, "Style"),
+                p_dbl("Reveal", "reveal", "Reveal (0-1)", "InputReveal", 1.0, 0.0, 1.0, "Controls"),
+                p_dbl("Swap", "swap", "Swap Progress (0-1)", "InputSwap", 0.0, 0.0, 1.0, "Controls"),
+                p_bool("LoopVideos", "loop_videos", "Loop Videos", "InputLoopVideos", true, "Controls"),
+                drift_param(),
+                drift_amount_param(),
+                drift_progress_param(),
+                theme_param(0i32),
+                p_str("PaperColor", "paper_color", "Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
                 color_space_param(),
                 composite_over_param(true),
             ]

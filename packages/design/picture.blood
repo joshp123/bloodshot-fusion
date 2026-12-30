@@ -1,7 +1,8 @@
-/// Layer 2 Picture / Screenshot Card primitive (`BF Picture`).
-/// Displays any photo or UI screenshot inside the shared rounded card chrome with:
-/// - Linear-light Lanczos5 mipmaps (never aliases at any width/zoom)
-/// - Keyframeable Pan & Zoom (`zoom`, `pan_x`, `pan_y`) AND named `push_in_target` + `push_in` (via Vision OCR)
+/// Layer 2 Picture / Screenshot / Standalone Clip Card primitive (`BF Picture`).
+/// Displays any photo, UI screenshot, or standalone video clip with:
+/// - Zero white corners (analytic `MaskShape.RoundedBox` + direct `DropShadow`, no squircle paper peeking behind dark corners)
+/// - Linear-light Lanczos5 mipmaps for images and hardware `VideoSource` playback for `.mov`/`.mp4`/`.m4v` clips
+/// - Keyframeable Pan & Zoom (`zoom`, `pan_x`, `pan_y`), gentle `drift`, AND named `push_in_target` + `push_in` (via Vision OCR)
 /// - Unified OCR word/passage/section highlighter (`highlight_phrase`) matching the TweetCard highlighter
 ///   via Multiply blending, plus legacy manual image-locked highlight rects (`highlight_on`, `target_*`).
 namespace design
@@ -15,9 +16,14 @@ pub struct PictureCard {
     pub pos_x: f32 = 0.0
     pub pos_y: f32 = -90.0
     pub corners: f32 = 18.0
+    pub shadow_radius: f32 = 18.0
     pub zoom: f32 = 1.0
     pub pan_x: f32 = 0.5
     pub pan_y: f32 = 0.5
+    /// Start offset in seconds when `image_path` is a video clip.
+    pub clip_start_s: f64 = 0.0
+    pub loop_video: bool = true
+    pub drift: DriftControls = DriftControls {}
     /// Optional named place(s) to push into (e.g. `Launch Plan` or `@picture || Launch Plan`).
     pub push_in_target: str = ""
     pub push_in: f32 = 0.0
@@ -52,9 +58,13 @@ pub fn parse_picture_controls(mut p: bloodshot.FilmParams) -> PictureCard fails 
         pos_x: param_f32(pdef, mut p, "pos_x")?
         pos_y: param_f32(pdef, mut p, "pos_y")?
         corners: param_f32(pdef, mut p, "corners")?
+        shadow_radius: param_f32(pdef, mut p, "shadow_radius")?
         zoom: param_f32(pdef, mut p, "zoom")?
         pan_x: param_f32(pdef, mut p, "pan_x")?
         pan_y: param_f32(pdef, mut p, "pan_y")?
+        clip_start_s: param_f32(pdef, mut p, "clip_start_s")?.to_f64()
+        loop_video: param_bool(pdef, mut p, "loop_video")?
+        drift: parse_drift_controls(pdef, mut p)?
         push_in_target: param_str(pdef, mut p, "push_in_target")?
         push_in: param_f32(pdef, mut p, "push_in")?
         title: param_str(pdef, mut p, "title")?
@@ -98,6 +108,7 @@ pub struct PicPushStop {
 pub struct ReadyPicture {
     pub card: PictureCard
     pub mips: tweet.MipSet
+    pub video: Option<LiveVideo> = .None
     pub highlight_label_w: f32
     pub title_w: f32
     pub credit_w: f32
@@ -116,6 +127,14 @@ priv fn locate_pic_place(doc: tweet.OcrDoc, pl: tweet.PlaceSpec) -> Vec<tweet.Oc
 }
 
 pub fn PictureCard.layout(pc: PictureCard, mips: tweet.MipSet) -> ReadyPicture needs { bloodshot.TextHost, tweet.MipHost } {
+    pc.layout_media(mips, .None)
+}
+
+pub fn PictureCard.layout_media(
+    pc: PictureCard,
+    mips: tweet.MipSet,
+    video: Option<LiveVideo>,
+) -> ReadyPicture needs { bloodshot.TextHost, tweet.MipHost } {
     let highlight_label_w = if pc.highlight_label.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.highlight_label, 24.0, DISPLAY_FONT) }
     let title_w = if pc.title.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.title, 28.0, DISPLAY_FONT) }
     let credit_w = if pc.credit.is_empty() { 0.0 } else { bloodshot.exact_advance(pc.credit, 20.0, tweet.CHIRP) }
@@ -125,7 +144,7 @@ pub fn PictureCard.layout(pc: PictureCard, mips: tweet.MipSet) -> ReadyPicture n
     let ocr_highlights: Vec<PicOcrHighlight> = []
     let push_stops: Vec<PicPushStop> = []
 
-    if (!hl_places.is_empty() || !push_places.is_empty()) && !pc.image_path.is_empty() {
+    if (!hl_places.is_empty() || !push_places.is_empty()) && !pc.image_path.is_empty() && video.is_none() {
         let doc = (try tweet.ocr_image(pc.image_path)).ok() ?? tweet.OcrDoc { lines: [] }
         for g in 0..hl_places.len() {
             let boxes = locate_pic_place(doc, hl_places[g])
@@ -180,6 +199,7 @@ pub fn PictureCard.layout(pc: PictureCard, mips: tweet.MipSet) -> ReadyPicture n
     ReadyPicture {
         card: pc.clone()
         mips
+        video
         highlight_label_w
         title_w
         credit_w
@@ -210,14 +230,25 @@ pub fn ReadyPicture.draw(
     mut stage: bloodshot.Stage,
     mut v: ui.View<bloodshot.PreviewMsg>,
 ) {
+    rp.draw_at(HostClock {}, mut stage, mut v)
+}
+
+pub fn ReadyPicture.draw_at(
+    rp: ReadyPicture,
+    clock: HostClock,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
     let pc = rp.card
     let mips = rp.mips
     let pal = resolve_palette(pc.theme, pc.paper_color, pc.ink_color, pc.accent_color, pc.highlight_color)
     let (acc_col, acc_ink) = resolve_accent(pc.accent, pc.accent_color)
     let full_bleed = pc.fit_mode == 1i32
     let has_header = !full_bleed && (!pc.title.is_empty() || !pc.credit.is_empty())
-    let nat_w = std.num.max<f32>(1.0, mips.native_w)
-    let nat_h = std.num.max<f32>(1.0, mips.native_h)
+    let (nat_w, nat_h) = match rp.video {
+        .Some(lv) => (std.num.max<f32>(1.0, lv.display_w), std.num.max<f32>(1.0, lv.display_h))
+        .None => (std.num.max<f32>(1.0, mips.native_w), std.num.max<f32>(1.0, mips.native_h))
+    }
     let est_avail_h = std.num.max<f32>(120.0, pc.max_height - if has_header { 66.0 } else { 0.0 })
     let est_w = std.num.max<f32>(nat_w * std.num.min<f32>(pc.box_width / nat_w, est_avail_h / nat_h), if has_header { std.num.min<f32>(pc.box_width, 520.0) } else { 1.0 })
     let stack_header = !pc.title.is_empty() && !pc.credit.is_empty() && est_w < rp.title_w + rp.credit_w + 84.0
@@ -243,12 +274,14 @@ pub fn ReadyPicture.draw(
     }
     let view_rect = ui.Rect.new(card.x, card.y + header_h, card.w, card.h - header_h)
 
-    let (eff_zoom, eff_pan_x, eff_pan_y) = if pc.push_in > 0.001 && rp.push_stops.len() >= 2 {
+    let drift_s = pc.drift.scale(clock)
+    let (base_zoom, eff_pan_x, eff_pan_y) = if pc.push_in > 0.001 && rp.push_stops.len() >= 2 {
         let (pz, px, py) = eval_pic_push_stops(rp.push_stops, pc.push_in)
         (std.num.max<f32>(1.0, pc.zoom * pz), px, py)
     } else {
         (std.num.max<f32>(1.0, pc.zoom), pc.pan_x, pc.pan_y)
     }
+    let eff_zoom = base_zoom * drift_s
     let draw_w = img_fit_w * eff_zoom
     let draw_h = img_fit_h * eff_zoom
     let raw_x = view_rect.x + view_rect.w * 0.5 - eff_pan_x * draw_w
@@ -265,47 +298,47 @@ pub fn ReadyPicture.draw(
     }
     let img_rect = ui.Rect.new(img_x, img_y, draw_w, draw_h)
 
+    let eff_corners = if full_bleed { 0.0 } else { pc.corners }
+    let eff_shadow = if full_bleed { 0.0 } else { pc.shadow_radius }
     let chrome = CardChrome {
         card_paper: pal.paper
-        corners: if full_bleed { 0.0 } else { pc.corners }
-        shadow_radius: if full_bleed { 0.0 } else { 18.0 }
+        corners: eff_corners
+        shadow_radius: eff_shadow
         allow_bleed: false
     }
 
-    if chrome.shadow_radius > 0.0 {
-        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
-        let _ = bloodshot.draw_panel(mut v, "pic-shadow", card, bloodshot.PanelSpec {
-            radius: chrome.corners
-            fill: chrome.card_paper
-        })
-        stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
-            radius_px: chrome.shadow_radius
-            spread_px: 0.0
-            dx_px: 0.0
-            dy_px: 8.0
-            tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.24)
-        }))
-        stage.layer_end(v)
+    // Single flat media layer: exact RoundedBox mask + DropShadow on the masked alpha.
+    // No white paper panel is drawn behind headerless pictures/clips, eliminating white corners completely.
+    paint_rounded_media_box(
+        mut stage,
+        mut v,
+        card,
+        eff_corners,
+        eff_shadow,
+        false,
+        ui.Color.clear(),
+        bloodshot.gpu.LayerTransform { opacity: 1.0 },
+    ) { mut stage, mut v =>
+        if has_header {
+            let _ = bloodshot.draw_panel(mut v, "pic-paper", card, bloodshot.PanelSpec {
+                radius: 0.0
+                fill: pal.paper
+            })
+        }
+        let px_scale = stage.output.scale.factor().to_f32()
+        match rp.video {
+            .Some(lv) => {
+                let t_ns = lv.sample_time_ns(clock.elapsed_s(), pc.clip_start_s, pc.loop_video)
+                stage.video(lv.plate, t_ns, img_rect, 1.0)
+            }
+            .None => {
+                if mips.full > 0u32 {
+                    let slot = select_mip(mips, img_rect.w, px_scale)
+                    stage.image(slot, img_rect, 1.0)
+                }
+            }
+        }
     }
-
-    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
-    let _ = bloodshot.draw_panel(mut v, "pic-paper", card, bloodshot.PanelSpec {
-        radius: chrome.corners
-        fill: chrome.card_paper
-    })
-    stage.layer_end(v)
-
-    // Zoomed/panned Lanczos5 mipmapped image (needs bleed when zoomed > 1.0 so edges clip cleanly).
-    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
-    stage.bleed_begin(v)
-    let px_scale = stage.output.scale.factor().to_f32()
-    if mips.full > 0u32 {
-        let slot = select_mip(mips, img_rect.w, px_scale)
-        stage.image(slot, img_rect, 1.0)
-    }
-    stage.bleed_end(v)
-    stage.layer_effect(chrome.rounded_mask(stage, card))
-    stage.layer_end(v)
 
     // Unified OCR word/passage/section highlights using the exact same Multiply highlighter as TweetCard.
     if !rp.ocr_highlights.is_empty() && pc.highlight_progress > 0.005 {
@@ -333,95 +366,101 @@ pub fn ReadyPicture.draw(
             })
         }
         stage.bleed_end(v)
-        stage.layer_effect(chrome.rounded_mask(stage, card))
+        if eff_corners > 0.01 {
+            stage.layer_effect(chrome.rounded_mask(stage, card))
+        }
         stage.layer_end(v)
     }
 
     // Legacy manual highlight/spotlight + optional header bar composited cleanly ON TOP of image layer.
-    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
-    stage.bleed_begin(v)
     let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(pc.highlight_progress, 0.0, 1.0))
-    if pc.highlight_on && p > 0.01 {
-        let hx = img_rect.x + (pc.target_x - pc.target_w * 0.5) * img_rect.w
-        let hy = img_rect.y + (pc.target_y - pc.target_h * 0.5) * img_rect.h
-        let hw = pc.target_w * img_rect.w
-        let hh = pc.target_h * img_rect.h
-        let hr = ui.Rect.new(hx, hy, hw, hh)
+    if (pc.highlight_on && p > 0.01) || has_header {
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+        stage.bleed_begin(v)
+        if pc.highlight_on && p > 0.01 {
+            let hx = img_rect.x + (pc.target_x - pc.target_w * 0.5) * img_rect.w
+            let hy = img_rect.y + (pc.target_y - pc.target_h * 0.5) * img_rect.h
+            let hw = pc.target_w * img_rect.w
+            let hh = pc.target_h * img_rect.h
+            let hr = ui.Rect.new(hx, hy, hw, hh)
 
-        if pc.highlight_style == 2i32 {
-            let scrim = ui.Color.srgb(8u8, 12u8, 22u8, 0.62 * p)
-            let vx0 = view_rect.x
-            let vy0 = view_rect.y
-            let vx1 = view_rect.x + view_rect.w
-            let vy1 = view_rect.y + view_rect.h
-            let cx0 = std.num.clamp<f32>(hx + 2.0, vx0, vx1)
-            let cy0 = std.num.clamp<f32>(hy + 2.0, vy0, vy1)
-            let cx1 = std.num.clamp<f32>(hx + hw - 2.0, vx0, vx1)
-            let cy1 = std.num.clamp<f32>(hy + hh - 2.0, vy0, vy1)
-            let _ = bloodshot.draw_panel(mut v, "hl-top", ui.Rect.new(vx0, vy0, view_rect.w, std.num.max<f32>(0.0, cy0 - vy0)), bloodshot.PanelSpec { fill: scrim })
-            let _ = bloodshot.draw_panel(mut v, "hl-bot", ui.Rect.new(vx0, cy1, view_rect.w, std.num.max<f32>(0.0, vy1 - cy1)), bloodshot.PanelSpec { fill: scrim })
-            let _ = bloodshot.draw_panel(mut v, "hl-left", ui.Rect.new(vx0, cy0, std.num.max<f32>(0.0, cx0 - vx0), std.num.max<f32>(0.0, cy1 - cy0)), bloodshot.PanelSpec { fill: scrim })
-            let _ = bloodshot.draw_panel(mut v, "hl-right", ui.Rect.new(cx1, cy0, std.num.max<f32>(0.0, vx1 - cx1), std.num.max<f32>(0.0, cy1 - cy0)), bloodshot.PanelSpec { fill: scrim })
-        }
-
-        let radius = if pc.highlight_style == 1i32 { std.num.min<f32>(hw, hh) * 0.5 } else if pc.highlight_style == 2i32 { 4.0 } else { 14.0 }
-        let border_col = ui.Color { a: p, ..acc_col }
-        let fill_col = ui.Color { a: 0.02 * p, ..acc_col }
-        let _ = bloodshot.draw_panel(mut v, "hl-box", hr, bloodshot.PanelSpec {
-            radius
-            fill: fill_col
-            border: border_col
-            border_w: 5.0
-        })
-
-        if !pc.highlight_label.is_empty() {
-            let lw = rp.highlight_label_w + 32.0
-            let lh: f32 = 42.0
-            let lx = std.num.clamp<f32>(hx + hw * 0.5 - lw * 0.5, view_rect.x + 12.0, view_rect.x + view_rect.w - lw - 12.0)
-            let ly = if pc.target_y < 0.25 {
-                std.num.min<f32>(hy + hh + 12.0, view_rect.y + view_rect.h - lh - 10.0)
-            } else {
-                std.num.max<f32>(hy - lh - 12.0, view_rect.y + 10.0)
+            if pc.highlight_style == 2i32 {
+                let scrim = ui.Color.srgb(8u8, 12u8, 22u8, 0.62 * p)
+                let vx0 = view_rect.x
+                let vy0 = view_rect.y
+                let vx1 = view_rect.x + view_rect.w
+                let vy1 = view_rect.y + view_rect.h
+                let cx0 = std.num.clamp<f32>(hx + 2.0, vx0, vx1)
+                let cy0 = std.num.clamp<f32>(hy + 2.0, vy0, vy1)
+                let cx1 = std.num.clamp<f32>(hx + hw - 2.0, vx0, vx1)
+                let cy1 = std.num.clamp<f32>(hy + hh - 2.0, vy0, vy1)
+                let _ = bloodshot.draw_panel(mut v, "hl-top", ui.Rect.new(vx0, vy0, view_rect.w, std.num.max<f32>(0.0, cy0 - vy0)), bloodshot.PanelSpec { fill: scrim })
+                let _ = bloodshot.draw_panel(mut v, "hl-bot", ui.Rect.new(vx0, cy1, view_rect.w, std.num.max<f32>(0.0, vy1 - cy1)), bloodshot.PanelSpec { fill: scrim })
+                let _ = bloodshot.draw_panel(mut v, "hl-left", ui.Rect.new(vx0, cy0, std.num.max<f32>(0.0, cx0 - vx0), std.num.max<f32>(0.0, cy1 - cy0)), bloodshot.PanelSpec { fill: scrim })
+                let _ = bloodshot.draw_panel(mut v, "hl-right", ui.Rect.new(cx1, cy0, std.num.max<f32>(0.0, vx1 - cx1), std.num.max<f32>(0.0, cy1 - cy0)), bloodshot.PanelSpec { fill: scrim })
             }
-            let _ = bloodshot.draw_pill(mut v, "hl-pill", ui.Rect.new(lx, ly, lw, lh), bloodshot.PillSpec {
-                fill: ui.Color { a: p, ..acc_col }
-            })
-            bloodshot.draw_text(mut v, mut stage, "hl-lbl", pc.highlight_label, bloodshot.TextSpec {
-                x: lx + 16.0
-                y: ly + 8.0
-                size_pt: 24.0
-                face: DISPLAY_FONT
-                ink: ui.Color { a: p, ..acc_ink }
-            })
-        }
-    }
 
-    if has_header {
-        let hdr_rect = ui.Rect.new(card.x, card.y, card.w, header_h)
-        let _ = bloodshot.draw_panel(mut v, "pic-hdr", hdr_rect, bloodshot.PanelSpec { fill: pal.paper })
-        let _ = bloodshot.draw_panel(mut v, "pic-rule", ui.Rect.new(card.x, card.y + header_h - 1.5, card.w, 1.5), bloodshot.PanelSpec { fill: pal.rule })
-        if !pc.title.is_empty() {
-            bloodshot.draw_text(mut v, mut stage, "pic-title", pc.title, bloodshot.TextSpec {
-                x: card.x + 28.0
-                y: card.y + if stack_header { 16.0 } else { 18.0 }
-                size_pt: 28.0
-                face: DISPLAY_FONT
-                ink: pal.ink
+            let radius = if pc.highlight_style == 1i32 { std.num.min<f32>(hw, hh) * 0.5 } else if pc.highlight_style == 2i32 { 4.0 } else { 14.0 }
+            let border_col = ui.Color { a: p, ..acc_col }
+            let fill_col = ui.Color { a: 0.02 * p, ..acc_col }
+            let _ = bloodshot.draw_panel(mut v, "hl-box", hr, bloodshot.PanelSpec {
+                radius
+                fill: fill_col
+                border: border_col
+                border_w: 5.0
             })
-        }
-        if !pc.credit.is_empty() {
-            let cw = rp.credit_w
-            bloodshot.draw_text(mut v, mut stage, "pic-credit", pc.credit, bloodshot.TextSpec {
-                x: if stack_header { card.x + 28.0 } else { card.x + card.w - cw - 28.0 }
-                y: card.y + if stack_header { 54.0 } else { 23.0 }
-                size_pt: 20.0
-                face: tweet.CHIRP
-                ink: pal.quiet
-            })
-        }
-    }
 
-    stage.bleed_end(v)
-    stage.layer_effect(chrome.rounded_mask(stage, card))
-    stage.layer_end(v)
+            if !pc.highlight_label.is_empty() {
+                let lw = rp.highlight_label_w + 32.0
+                let lh: f32 = 42.0
+                let lx = std.num.clamp<f32>(hx + hw * 0.5 - lw * 0.5, view_rect.x + 12.0, view_rect.x + view_rect.w - lw - 12.0)
+                let ly = if pc.target_y < 0.25 {
+                    std.num.min<f32>(hy + hh + 12.0, view_rect.y + view_rect.h - lh - 10.0)
+                } else {
+                    std.num.max<f32>(hy - lh - 12.0, view_rect.y + 10.0)
+                }
+                let _ = bloodshot.draw_pill(mut v, "hl-pill", ui.Rect.new(lx, ly, lw, lh), bloodshot.PillSpec {
+                    fill: ui.Color { a: p, ..acc_col }
+                })
+                bloodshot.draw_text(mut v, mut stage, "hl-lbl", pc.highlight_label, bloodshot.TextSpec {
+                    x: lx + 16.0
+                    y: ly + 8.0
+                    size_pt: 24.0
+                    face: DISPLAY_FONT
+                    ink: ui.Color { a: p, ..acc_ink }
+                })
+            }
+        }
+
+        if has_header {
+            let hdr_rect = ui.Rect.new(card.x, card.y, card.w, header_h)
+            let _ = bloodshot.draw_panel(mut v, "pic-hdr", hdr_rect, bloodshot.PanelSpec { fill: pal.paper })
+            let _ = bloodshot.draw_panel(mut v, "pic-rule", ui.Rect.new(card.x, card.y + header_h - 1.5, card.w, 1.5), bloodshot.PanelSpec { fill: pal.rule })
+            if !pc.title.is_empty() {
+                bloodshot.draw_text(mut v, mut stage, "pic-title", pc.title, bloodshot.TextSpec {
+                    x: card.x + 28.0
+                    y: card.y + if stack_header { 16.0 } else { 18.0 }
+                    size_pt: 28.0
+                    face: DISPLAY_FONT
+                    ink: pal.ink
+                })
+            }
+            if !pc.credit.is_empty() {
+                let cw = rp.credit_w
+                bloodshot.draw_text(mut v, mut stage, "pic-credit", pc.credit, bloodshot.TextSpec {
+                    x: if stack_header { card.x + 28.0 } else { card.x + card.w - cw - 28.0 }
+                    y: card.y + if stack_header { 54.0 } else { 23.0 }
+                    size_pt: 20.0
+                    face: tweet.CHIRP
+                    ink: pal.quiet
+                })
+            }
+        }
+
+        stage.bleed_end(v)
+        if eff_corners > 0.01 {
+            stage.layer_effect(chrome.rounded_mask(stage, card))
+        }
+        stage.layer_end(v)
+    }
 }

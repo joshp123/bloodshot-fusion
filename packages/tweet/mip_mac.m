@@ -98,10 +98,12 @@ uint64_t bf_tweet_ensure_mip(
             memcpy(out_ptr, path_ptr, (size_t)n);
             return n;
         }
+        NSString *utype = (__bridge NSString *)CGImageSourceGetType(src);
         NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
         size_t w = [props[(NSString *)kCGImagePropertyPixelWidth] unsignedLongValue];
         size_t h = [props[(NSString *)kCGImagePropertyPixelHeight] unsignedLongValue];
         uint32_t orient = [props[(NSString *)kCGImagePropertyOrientation] unsignedIntValue];
+        if (orient < 1 || orient > 8) orient = 1;
         if (orient >= 5 && orient <= 8) { size_t tmp = w; w = h; h = tmp; }
         if (meta_ptr && meta_len >= 1) meta_ptr[0] = (uint64_t)w;
         if (meta_ptr && meta_len >= 2) meta_ptr[1] = (uint64_t)h;
@@ -111,25 +113,27 @@ uint64_t bf_tweet_ensure_mip(
         divisor = divisor & 0xFFu;
         if (divisor == 0) divisor = 1;
 
-        if (!circle && (divisor <= 1 || w < (size_t)divisor * 64 || h < (size_t)divisor * 64)) {
+        const bool native_ok = utype && ([utype isEqualToString:@"public.png"] || [utype isEqualToString:@"public.jpeg"]) && orient == 1;
+        const bool too_small = (divisor > 1) && (w < (size_t)divisor * 64 || h < (size_t)divisor * 64);
+        if (!circle && native_ok && (divisor <= 1 || too_small)) {
             CFRelease(src);
             uint64_t n = path_len < out_cap ? path_len : out_cap;
             memcpy(out_ptr, path_ptr, (size_t)n);
             return n;
         }
-        if (circle && (divisor > 1 && (w < (size_t)divisor * 64 || h < (size_t)divisor * 64))) {
+        if (too_small) {
             divisor = 1;
         }
 
-        // Deterministic cache filename in /tmp/bf-mips keyed by path + mtime + size + divisor + circle.
+        // Deterministic cache filename in /tmp/bf-mips keyed by path + mtime + size + divisor + circle + orient.
         uint64_t key = fnv1a64(path_ptr, (size_t)path_len, 14695981039346656037uLL);
         int64_t mt = (int64_t)st.st_mtimespec.tv_sec;
         int64_t sz = (int64_t)st.st_size;
         key = fnv1a64(&mt, sizeof(mt), key);
         key = fnv1a64(&sz, sizeof(sz), key);
         mkdir("/tmp/bf-mips", 0755);
-        NSString *dstPath = [NSString stringWithFormat:@"/tmp/bf-mips/%016llx_d%u%s.png",
-                             (unsigned long long)key, divisor, circle ? "_c" : ""];
+        NSString *dstPath = [NSString stringWithFormat:@"/tmp/bf-mips/%016llx_d%u_o%u%s.png",
+                             (unsigned long long)key, divisor, orient, circle ? "_c" : ""];
 
         struct stat dstSt;
         if (stat(dstPath.fileSystemRepresentation, &dstSt) == 0 && dstSt.st_size > 0) {
@@ -151,8 +155,8 @@ uint64_t bf_tweet_ensure_mip(
 
         const size_t rawW = CGImageGetWidth(cg);
         const size_t rawH = CGImageGetHeight(cg);
-        w = rawW;
-        h = rawH;
+        w = (orient >= 5 && orient <= 8) ? rawH : rawW;
+        h = (orient >= 5 && orient <= 8) ? rawW : rawH;
         const size_t dw2 = w / divisor;
         const size_t dh2 = h / divisor;
         uint8_t *srcRgba = (uint8_t *)calloc(w * h, 4);
@@ -177,8 +181,19 @@ uint64_t bf_tweet_ensure_mip(
         if (circle) {
             CGContextSetAllowsAntialiasing(ctx, true);
             CGContextSetShouldAntialias(ctx, true);
-            CGContextAddEllipseInRect(ctx, CGRectMake(0.0, 0.0, (CGFloat)rawW, (CGFloat)rawH));
+            CGContextAddEllipseInRect(ctx, CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h));
             CGContextClip(ctx);
+        }
+        // Apply EXIF orientation into the upright (w x h) CoreGraphics bitmap context.
+        switch (orient) {
+            case 2: CGContextTranslateCTM(ctx, (CGFloat)w, 0.0); CGContextScaleCTM(ctx, -1.0, 1.0); break;
+            case 3: CGContextTranslateCTM(ctx, (CGFloat)w, (CGFloat)h); CGContextRotateCTM(ctx, M_PI); break;
+            case 4: CGContextTranslateCTM(ctx, 0.0, (CGFloat)h); CGContextScaleCTM(ctx, 1.0, -1.0); break;
+            case 5: CGContextTranslateCTM(ctx, (CGFloat)w, (CGFloat)h); CGContextRotateCTM(ctx, M_PI_2); CGContextScaleCTM(ctx, -1.0, 1.0); break;
+            case 6: CGContextTranslateCTM(ctx, 0.0, (CGFloat)h); CGContextRotateCTM(ctx, -M_PI_2); break;
+            case 7: CGContextTranslateCTM(ctx, (CGFloat)w, 0.0); CGContextRotateCTM(ctx, M_PI_2); CGContextScaleCTM(ctx, 1.0, -1.0); break;
+            case 8: CGContextTranslateCTM(ctx, (CGFloat)w, 0.0); CGContextRotateCTM(ctx, M_PI_2); break;
+            default: break;
         }
         CGContextSetBlendMode(ctx, kCGBlendModeCopy);
         CGContextDrawImage(ctx, CGRectMake(0, 0, rawW, rawH), cg);

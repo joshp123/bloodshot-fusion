@@ -31,11 +31,16 @@ test "resolve: SyncOptions validation enforces safe defaults and explicit fresh-
 
 test "resolve: templates generate cleanly from stock schema and custom Look" {
     let plugins = design.stock_plugins()
-    assert plugins.len() == 6
+    assert plugins.len() == 8
     let tweet_gen = generator_setting_from_schema(plugins[0], "")
     assert tweet_gen.contains("InputBackdropColor")
     assert tweet_gen.contains("InputPaperColor")
     assert tweet_gen.contains("InputFullQuote")
+    assert tweet_gen.contains("InputDrift")
+    let page_gen = generator_setting_from_schema(plugins[6], "")
+    assert page_gen.contains("InputPageImage") && page_gen.contains("InputScrollTarget")
+    let sev_gen = generator_setting_from_schema(plugins[7], "")
+    assert sev_gen.contains("InputItems") && sev_gen.contains("InputSwapItems") && sev_gen.contains("InputSpread")
     let tr = scroll_reveal_transition_setting(design.Look {
         card: design.CardMetrics { max_height: 760.0, pos_y: -60.0 }
     })
@@ -164,4 +169,92 @@ test "resolve: compile_moves builds multi-stop scroll, highlight, and push_in sp
     assert cm.highlight_phrase == "first || a … b"
     assert cm.highlight_stops.len() == 2
     assert cm.highlight_stops[0].to == 0.5 && cm.highlight_stops[1].to == 1.0
+}
+
+test "resolve: chained page clips stay trim-isolated and several compiles row, swap_to, and pile" {
+    provide { std.sys.Host } {
+        let tr = Transcript.from_words([
+            SpokenWord { start: 1.0, end: 1.5, speaker: "HostA", word: "first", turn: 0 },
+            SpokenWord { start: 1.6, end: 2.0, speaker: "HostA", word: "role", turn: 0 },
+            SpokenWord { start: 8.0, end: 8.5, speaker: "HostA", word: "second", turn: 1 },
+            SpokenWord { start: 8.6, end: 9.0, speaker: "HostA", word: "role", turn: 1 },
+            SpokenWord { start: 16.0, end: 16.5, speaker: "HostA", word: "third", turn: 2 },
+            SpokenWord { start: 16.6, end: 17.0, speaker: "HostA", word: "role", turn: 2 },
+            SpokenWord { start: 25.0, end: 25.5, speaker: "HostA", word: "compare", turn: 3 },
+            SpokenWord { start: 25.6, end: 26.0, speaker: "HostA", word: "clips", turn: 3 },
+            SpokenWord { start: 28.0, end: 28.5, speaker: "HostA", word: "now", turn: 3 },
+            SpokenWord { start: 28.6, end: 29.0, speaker: "HostA", word: "grade", turn: 3 },
+            SpokenWord { start: 35.0, end: 35.5, speaker: "HostA", word: "pile", turn: 4 },
+            SpokenWord { start: 35.6, end: 36.0, speaker: "HostA", word: "cards", turn: 4 },
+        ])
+        let assets = EpisodeAssets {}
+        assets.pages.insert("article", "/tmp/article.png")
+        assets.clips.insert("cam_a_raw", "/tmp/a_raw.mov")
+        assets.clips.insert("cam_b_raw", "/tmp/b_raw.mov")
+        assets.clips.insert("cam_a_graded", "/tmp/a_graded.mov")
+        assets.clips.insert("cam_b_graded", "/tmp/b_graded.mov")
+        assets.pictures.insert("p1", "/tmp/p1.png")
+        assets.pictures.insert("p2", "/tmp/p2.png")
+        assets.pictures.insert("p3", "/tmp/p3.png")
+
+        let ep = Episode.new(Show.new(design.Look {}, 25u32), move tr, move assets)
+        ep.when("HostA", "first role") { m =>
+            m.animate(thing_page("article"), Put { then: false }) { mv =>
+                mv.scroll_to(tweet.PlaceSpec.section("Builders"))
+                mv.highlight(tweet.PlaceSpec.section("Builders"))
+            }
+        }?
+        ep.when("HostA", "second role") { m =>
+            m.animate(thing_page("article"), Put { then: true }) { mv =>
+                mv.scroll_to(tweet.PlaceSpec.section("Operators"))
+                mv.highlight(tweet.PlaceSpec.section("Operators"))
+            }
+        }?
+        ep.when("HostA", "third role") { m =>
+            m.animate(thing_page("article"), Put { then: true }) { mv =>
+                mv.scroll_to(tweet.PlaceSpec.section("Stewards"))
+                mv.highlight(tweet.PlaceSpec.section("Stewards"))
+            }
+        }?
+        ep.when("HostA", "compare clips") { m =>
+            m.animate(
+                thing_several([thing_clip("cam_a_raw"), thing_clip("cam_b_raw")], Arrange { as_layout: .Row, under: .CameraSettings }),
+                Put { drift: .SlowPush },
+            ) { mv =>
+                mv.when("HostA", "now grade") { mv =>
+                    mv.swap_to([thing_clip("cam_a_graded"), thing_clip("cam_b_graded")])
+                }
+            }
+        }?
+        ep.when("HostA", "pile cards") { m =>
+            m.show(thing_several(
+                [thing_picture("p1"), thing_picture("p2"), thing_picture("p3")],
+                Arrange { as_layout: .Pile, spread: 0.5, add: .SlowThenFaster, thin_outline: true },
+            ))
+        }?
+
+        let plan = ep.finish()
+        assert plan.generators.len() == 5
+        // Clip 1 holds Builders and never mentions Operators.
+        assert plan.generators[0].generator == "BF Page"
+        assert plan.generators[0].inputs_json.contains("section:Builders")
+        assert !plan.generators[0].inputs_json.contains("Operators")
+        // Clip 2 glides Builders -> Operators and never mentions Stewards.
+        assert plan.generators[1].generator == "BF Page"
+        assert plan.generators[1].inputs_json.contains("section:Builders || section:Operators")
+        assert !plan.generators[1].inputs_json.contains("Stewards")
+        assert plan.generators[1].splines_json.contains("InputScroll")
+        // Clip 4 is BF Several row with camera settings framing, slow push drift, and swap_to spline.
+        assert plan.generators[3].generator == "BF Several"
+        assert plan.generators[3].inputs_json.contains("InputSwapItems")
+        assert plan.generators[3].inputs_json.contains("/tmp/a_graded.mov")
+        assert plan.generators[3].inputs_json.contains("\"InputDrift\":1")
+        assert plan.generators[3].splines_json.contains("InputSwap")
+        // Clip 5 is BF Several pile with slow_then_faster reveal spline and thin outline.
+        assert plan.generators[4].generator == "BF Several"
+        assert plan.generators[4].inputs_json.contains("\"InputLayoutMode\":1")
+        assert plan.generators[4].inputs_json.contains("\"InputAddMode\":1")
+        assert plan.generators[4].inputs_json.contains("\"InputThinOutline\":1")
+        assert plan.generators[4].splines_json.contains("InputReveal")
+    }
 }

@@ -1,0 +1,99 @@
+/// Unit tests for Drift, PageCard, SeveralCard (row, pile, spread, slow_then_faster, swap_to),
+/// video detection, and OCR section matching using invented generic fixtures.
+namespace design
+
+test "design: drift defaults to Still and scales cleanly for SlowPush and SlowPull" {
+    let clk0 = HostClock { time_f: 0.0, fps: 25.0, clip_start_f: 0.0, clip_end_f: 100.0 }
+    let clk1 = HostClock { time_f: 50.0, fps: 25.0, clip_start_f: 0.0, clip_end_f: 100.0 }
+    let clk2 = HostClock { time_f: 100.0, fps: 25.0, clip_start_f: 0.0, clip_end_f: 100.0 }
+
+    let still = DriftControls {}
+    assert still.mode == 0i32
+    assert (still.scale(clk1) - 1.0).abs() < 0.0001
+
+    let push = DriftControls { mode: 1i32, amount: 0.08, progress: -1.0 }
+    assert (push.scale(clk0) - 1.0).abs() < 0.0001
+    assert (push.scale(clk1) - 1.04).abs() < 0.0005
+    assert (push.scale(clk2) - 1.08).abs() < 0.0005
+
+    let pull = DriftControls { mode: 2i32, amount: 0.08, progress: -1.0 }
+    assert (pull.scale(clk0) - 1.08).abs() < 0.0005
+    assert (pull.scale(clk1) - 1.04).abs() < 0.0005
+    assert (pull.scale(clk2) - 1.0).abs() < 0.0001
+
+    let manual = DriftControls { mode: 1i32, amount: 0.10, progress: 0.25 }
+    assert (manual.scale(clk2) - 1.025).abs() < 0.0005
+}
+
+test "design: several item parser handles mixed pictures, clips with offsets, tweets, and pages" {
+    let wire = "picture:/tmp/a.jpg; clip:/tmp/b.mov@1.5; tweet:123456789|quote=0|counts=0; page:/tmp/doc.png; /tmp/c.mp4"
+    let items = parse_several_items(wire)
+    assert items.len() == 5
+    assert items[0] is .Picture { path: "/tmp/a.jpg" }
+    match items[1] {
+        .Clip { path, start_s } => assert path == "/tmp/b.mov" && (start_s - 1.5).abs() < 0.001
+        _ => assert false
+    }
+    match items[2] {
+        .Tweet { url, quoted_tweet, picture, counts } => assert url == "123456789" && !quoted_tweet && picture && !counts
+        _ => assert false
+    }
+    assert items[3] is .Page { path: "/tmp/doc.png" }
+    assert items[4] is .Clip { path: "/tmp/c.mp4", .. }
+    assert is_video_path("/tmp/clip.MOV") && is_video_path("/tmp/clip.mp4") && !is_video_path("/tmp/photo.heic")
+}
+
+test "design: row and pile slot geometry stay centered and spread monotonically" {
+    // 2 wide 16:9 clips at camera-settings height (495) fit exact 1800px width with gap 40.
+    let cam_slots = compute_row_slots([(1920.0, 1080.0), (1920.0, 1080.0)], 1800.0, 495.0, 0.0, -252.5, 40.0)
+    assert cam_slots.len() == 2
+    assert (cam_slots[0].rect.w - 880.0).abs() < 0.5
+    assert (cam_slots[0].rect.h - 495.0).abs() < 0.5
+    assert (cam_slots[0].rect.x - 60.0).abs() < 0.5
+    assert (cam_slots[1].rect.x - 980.0).abs() < 0.5
+
+    // Pile spread: spread=0 stacks all cards at center; spread=0.5 fans L->R; spread=1.0 fans wider.
+    let sizes: Vec<(f32, f32)> = [(500.0, 620.0), (500.0, 620.0), (500.0, 620.0), (500.0, 620.0), (500.0, 620.0)]
+    let p0 = compute_pile_slots(sizes, 0.0, 1800.0, 760.0, 0.0, -99.0)
+    let p5 = compute_pile_slots(sizes, 0.5, 1800.0, 760.0, 0.0, -99.0)
+    let p1 = compute_pile_slots(sizes, 1.0, 1800.0, 760.0, 0.0, -99.0)
+    assert (p0[0].rect.x - p0[4].rect.x).abs() < 0.5
+    let span5 = p5[4].rect.x - p5[0].rect.x
+    let span1 = p1[4].rect.x - p1[0].rect.x
+    assert span5 > 200.0 && span1 > span5
+
+    // slow_then_faster intervals strictly decrease.
+    let ts = pile_drop_times(7)
+    assert ts.len() == 7
+    assert (ts[1] - ts[0]) > (ts[6] - ts[5]) * 4.0
+}
+
+test "design: OCR locate_section prefers line-start headings over subtitle mentions and stops at next item" {
+    let doc = tweet.OcrDoc {
+        lines: [
+            tweet.OcrLine { text: "Overview: Builders, Operators, and Stewards", box: tweet.OcrBox { x: 0.1, y: 0.05, w: 0.8, h: 0.014 } },
+            tweet.OcrLine { text: "1. Builders: fast generalists shipping prototypes", box: tweet.OcrBox { x: 0.1, y: 0.50, w: 0.78, h: 0.014 } },
+            tweet.OcrLine { text: "across product and tooling teams every week.", box: tweet.OcrBox { x: 0.1, y: 0.519, w: 0.72, h: 0.014 } },
+            tweet.OcrLine { text: "2. Operators: keeping infrastructure reliable", box: tweet.OcrBox { x: 0.1, y: 0.545, w: 0.76, h: 0.014 } },
+            tweet.OcrLine { text: "and secure under heavy production load.", box: tweet.OcrBox { x: 0.1, y: 0.564, w: 0.70, h: 0.014 } },
+            tweet.OcrLine { text: "3. Stewards: setting judgement and standards", box: tweet.OcrBox { x: 0.1, y: 0.590, w: 0.75, h: 0.014 } },
+            tweet.OcrLine { text: "when teams move fast.", box: tweet.OcrBox { x: 0.1, y: 0.609, w: 0.40, h: 0.014 } },
+        ]
+    }
+    let s1 = doc.locate_section("Builders")
+    assert s1.len() == 2 && (s1[0].y - 0.50).abs() < 0.001
+    let s2 = doc.locate_section("Operators")
+    assert s2.len() == 2 && (s2[0].y - 0.545).abs() < 0.001
+    let s3 = doc.locate_section("Stewards")
+    assert s3.len() == 2 && (s3[0].y - 0.590).abs() < 0.001
+}
+
+test "design: new page and several schemas parse cleanly with defaults" {
+    let pp = parse_kv_params("")?
+    let pg = parse_page_controls(mut pp)?
+    assert pg.box_width == 1360.0 && pg.max_height == 810.0 && pg.drift.mode == 0i32
+
+    let ps = parse_kv_params("")?
+    let sv = parse_several_controls(mut ps)?
+    assert sv.layout_mode == 0i32 && (sv.spread - 0.5).abs() < 0.001 && !sv.thin_outline && sv.drift.mode == 0i32
+}

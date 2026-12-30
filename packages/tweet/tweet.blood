@@ -110,9 +110,10 @@ priv fn ensure_mip_path(file: str, divisor: u32) -> (str, f32, f32) needs { MipH
 }
 
 pub fn PictureShelf.mip_slot(mut shelf: PictureShelf, file: str) -> MipSet needs { MipHost } {
-    let full = shelf.slot(file)
-    let (p2, native_w, native_h) = ensure_mip_path(file, 2u32)
+    let (p1, native_w, native_h) = ensure_mip_path(file, 1u32)
+    let (p2, _, _) = ensure_mip_path(file, 2u32)
     let (p4, _, _) = ensure_mip_path(file, 4u32)
+    let full = shelf.slot(p1)
     let half = shelf.slot(p2)
     let quarter = shelf.slot(p4)
     MipSet { full, half, quarter, native_w, native_h }

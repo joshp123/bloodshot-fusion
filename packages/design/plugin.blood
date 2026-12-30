@@ -209,9 +209,13 @@ priv fn render_tweet_inner(
     let mut_last = move last_card
     let mut_ready = move ready
     let mut_size_changes = size_changes
-    let parsed: Result<TweetCard, str> = try {
+    let parsed: Result<(TweetCard, DriftControls, HostClock), str> = try {
         let p = parse_kv_params(text_of(controls)?)?
-        .Ok(parse_tweet_controls(mut p)?)
+        let pdef = stock_plugin_by_kind("tweet")?
+        let card = parse_tweet_controls(mut p)?
+        let drift = parse_drift_controls(pdef, mut p)?
+        let clock = parse_host_clock(mut p)?
+        .Ok((card, drift, clock))
     } catch {
         e => .Err(e.detail)
     }
@@ -220,7 +224,7 @@ priv fn render_tweet_inner(
             std.sys.Stdio.eprintln("bf_tweet_render: $msg")
             2i32
         }
-        .Ok(card) => {
+        .Ok((card, drift, clock)) => {
             let q_size = (card.text_size * 2.0 + 0.5).floor() * 0.5
             let q_card = TweetCard { text_size: q_size, ..card }
             let need_reopen = false
@@ -249,15 +253,22 @@ priv fn render_tweet_inner(
                 .Color => .Some(mut_ready.backdrop_color)
                 _ => .None
             }
+            let drift_s = drift.scale(clock)
+            let (eff_tl, eff_cam): (bloodshot.CompiledTimeline, Option<bloodshot.CameraRig>) = if drift_s > 1.0001 {
+                (try make_drift_camera(spec, drift_s, FRAME_W * 0.5 + mut_last.pos_x, FRAME_H * 0.5 + mut_last.pos_y)).ok() ?? (tl.clone(), .None)
+            } else {
+                (tl.clone(), .None)
+            }
             let scene = bloodshot.Scene<CardRig> {
                 title: "BF Tweet"
                 duration_ns: bloodshot.sec(1.0)
-                tl: tl.clone()
+                tl: eff_tl
                 spec
                 auto_glide: true
                 audio: []
                 images: mut_images.clone()
                 fonts: fonts.clone()
+                camera: eff_cam
                 rig: CardRig {
                     ready: mut_ready.clone()
                     icons: icons.clone()

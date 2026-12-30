@@ -164,6 +164,8 @@ pub struct TweetPlacement {
     /// Multi-stop highlight wipe cues (for sequential highlights separated by ` || `).
     pub highlight_stops: Vec<Cue> = []
     pub highlight_color: Option<ui.Color> = .None
+    pub drift: i32 = 0i32
+    pub drift_amount: f32 = 0.07
     pub transition: str = ""
     pub transition_frames: i64 = 20
     pub enforce_reading_pace: bool = true
@@ -235,6 +237,60 @@ pub struct PicturePlacement {
     pub highlight_stops: Vec<Cue> = []
     pub highlight_color: Option<ui.Color> = .None
     pub highlight: Option<ImageHighlight> = .None
+    pub clip_start_s: f64 = 0.0
+    pub loop_video: bool = true
+    pub drift: i32 = 0i32
+    pub drift_amount: f32 = 0.07
+}
+
+pub struct PagePlacement {
+    pub id: str
+    pub name: str = ""
+    pub page_image: str
+    pub at: At
+    pub seconds: f64 = 6.0
+    pub track: u32 = 2u32
+    pub box_width: f32 = 1360.0
+    pub max_height: f32 = 810.0
+    pub pos_x: Option<f32> = .None
+    pub pos_y: Option<f32> = .None
+    pub corners: Option<f32> = .None
+    pub crop_x: f32 = 0.0
+    pub scroll_target: str = ""
+    pub scroll_stops: Vec<Cue> = []
+    pub highlight_phrase: str = ""
+    pub highlight_stops: Vec<Cue> = []
+    pub highlight_color: Option<ui.Color> = .None
+    pub drift: i32 = 0i32
+    pub drift_amount: f32 = 0.07
+}
+
+pub struct SeveralPlacement {
+    pub id: str
+    pub name: str = ""
+    pub items: Vec<design.SeveralItemSpec>
+    pub swap_items: Vec<design.SeveralItemSpec> = []
+    pub at: At
+    pub seconds: f64 = 6.0
+    pub track: u32 = 2u32
+    /// 0 = Row, 1 = Pile
+    pub layout_mode: i32 = 0i32
+    pub spread: f32 = 0.5
+    /// 0 = Together, 1 = Slow Then Faster
+    pub add_mode: i32 = 0i32
+    pub thin_outline: bool = false
+    pub outline_color: str = "#0B0B1D"
+    pub box_width: f32 = 1800.0
+    pub max_height: f32 = 760.0
+    pub pos_x: Option<f32> = .None
+    pub pos_y: Option<f32> = .None
+    pub gap: f32 = 36.0
+    pub corners: f32 = 18.0
+    pub reveal: Option<Cue> = .None
+    pub swap_stops: Vec<Cue> = []
+    pub loop_videos: bool = true
+    pub drift: i32 = 0i32
+    pub drift_amount: f32 = 0.07
 }
 
 pub struct ChartPlacement {
@@ -607,6 +663,8 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
         j_str("InputPushInTarget", tp.push_in_target),
         j_str("InputHighlightPhrase", tp.highlight_phrase),
         j_str("InputHighlightColor", design.format_hex_color(hl_col)),
+        j_int("InputDrift", tp.drift),
+        j_num("InputDriftAmount", tp.drift_amount.to_f64()),
     ])
 
     let splines: Vec<PlannedSpline> = []
@@ -834,6 +892,10 @@ pub fn Show.picture(mut show: Show, pp: PicturePlacement) fails { bloodshot.Erro
         j_str("InputAccentColor", hl_acc),
         j_str("InputPaperColor", design.format_hex_color(show.look.palette.paper)),
         j_str("InputInkColor", design.format_hex_color(show.look.palette.ink)),
+        j_num("InputClipStartSec", pp.clip_start_s),
+        j_bool("InputLoopVideo", pp.loop_video),
+        j_int("InputDrift", pp.drift),
+        j_num("InputDriftAmount", pp.drift_amount.to_f64()),
     ])
 
     let splines: Vec<PlannedSpline> = []
@@ -1067,6 +1129,134 @@ pub fn Show.note(mut show: Show, np: NotePlacement) fails { bloodshot.Error } {
         generator: "BF Note"
         group_name: "BFNote"
         track: np.track
+        at_frame: at_f
+        after_id
+        duration_frames: dur_f
+        inputs_json: inputs
+        splines_json: encode_splines(splines)
+    })
+}
+
+pub fn Show.page(mut show: Show, pp: PagePlacement) fails { bloodshot.Error } {
+    let (at_f, after_id) = show.resolve_at(pp.at)?
+    let dur_f = show.sec_to_frames(pp.seconds)
+    let end_f = at_f + dur_f
+    if end_f > show.total_frames { show.total_frames = end_f }
+    show.clip_ends.insert(pp.id.clone(), end_f)
+
+    let bw = if pp.box_width > 0.0 { pp.box_width } else { show.look.card.box_width }
+    let mh = if pp.max_height > 0.0 { pp.max_height } else { 810.0 }
+    let px = pp.pos_x ?? show.look.card.pos_x
+    let py = pp.pos_y ?? -99.0
+    let corners = pp.corners ?? show.look.card.corners
+    let hl_col = pp.highlight_color ?? show.look.palette.highlight
+
+    let inputs = json_obj([
+        j_str("InputPageImage", pp.page_image),
+        j_str("InputFontsDir", show.look.fonts_dir),
+        j_str("InputDisplayFont", show.look.display_font),
+        j_num("InputBoxWidth", bw.to_f64()),
+        j_num("InputMaxHeight", mh.to_f64()),
+        j_num("InputPosX", px.to_f64()),
+        j_num("InputPosY", py.to_f64()),
+        j_num("InputCorners", corners.to_f64()),
+        j_num("InputShadowRadius", show.look.card.shadow_radius.to_f64()),
+        j_num("InputCropX", pp.crop_x.to_f64()),
+        j_str("InputScrollTarget", pp.scroll_target),
+        j_str("InputHighlightPhrase", pp.highlight_phrase),
+        j_str("InputHighlightColor", design.format_hex_color(hl_col)),
+        j_int("InputDrift", pp.drift),
+        j_num("InputDriftAmount", pp.drift_amount.to_f64()),
+        j_str("InputPaperColor", design.format_hex_color(show.look.palette.paper)),
+    ])
+
+    let splines: Vec<PlannedSpline> = []
+    if !pp.scroll_stops.is_empty() {
+        splines.push(PlannedSpline { input_name: "InputScroll", keys: cues_to_keys(pp.scroll_stops, show.fps, dur_f) })
+    }
+    if !pp.highlight_stops.is_empty() {
+        splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cues_to_keys(pp.highlight_stops, show.fps, dur_f) })
+    }
+
+    show.generators.push(PlannedGenerator {
+        id: pp.id.clone()
+        name: if pp.name.is_empty() { pp.id.clone() } else { pp.name.clone() }
+        generator: "BF Page"
+        group_name: "BFPage"
+        track: pp.track
+        at_frame: at_f
+        after_id
+        duration_frames: dur_f
+        inputs_json: inputs
+        splines_json: encode_splines(splines)
+    })
+}
+
+pub fn Show.several(mut show: Show, sp: SeveralPlacement)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error }
+{
+    let posts_dir = show.look.posts_dir
+    for it in sp.items {
+        if it is .Tweet { url, .. } && !posts_dir.is_empty() {
+            let _ = x_fetch.ensure_post(posts_dir, url) catch {
+                e => fail bloodshot.err(.Io, "x_fetch failed for '$url': ${e.detail}")
+            }
+        }
+    }
+    for it in sp.swap_items {
+        if it is .Tweet { url, .. } && !posts_dir.is_empty() {
+            let _ = x_fetch.ensure_post(posts_dir, url) catch {
+                e => fail bloodshot.err(.Io, "x_fetch failed for '$url': ${e.detail}")
+            }
+        }
+    }
+
+    let (at_f, after_id) = show.resolve_at(sp.at)?
+    let dur_f = show.sec_to_frames(sp.seconds)
+    let end_f = at_f + dur_f
+    if end_f > show.total_frames { show.total_frames = end_f }
+    show.clip_ends.insert(sp.id.clone(), end_f)
+
+    let px = sp.pos_x ?? 0.0
+    let py = sp.pos_y ?? -99.0
+    let inputs = json_obj([
+        j_str("InputItems", design.encode_several_items(sp.items)),
+        j_str("InputSwapItems", design.encode_several_items(sp.swap_items)),
+        j_str("InputPostsDir", posts_dir),
+        j_str("InputFontsDir", show.look.fonts_dir),
+        j_str("InputDisplayFont", show.look.display_font),
+        j_int("InputLayoutMode", sp.layout_mode),
+        j_num("InputSpread", sp.spread.to_f64()),
+        j_int("InputAddMode", sp.add_mode),
+        j_bool("InputThinOutline", sp.thin_outline),
+        j_str("InputOutlineColor", sp.outline_color),
+        j_num("InputBoxWidth", sp.box_width.to_f64()),
+        j_num("InputMaxHeight", sp.max_height.to_f64()),
+        j_num("InputPosX", px.to_f64()),
+        j_num("InputPosY", py.to_f64()),
+        j_num("InputGap", sp.gap.to_f64()),
+        j_num("InputCorners", sp.corners.to_f64()),
+        j_num("InputShadowRadius", show.look.card.shadow_radius.to_f64()),
+        j_bool("InputLoopVideos", sp.loop_videos),
+        j_int("InputDrift", sp.drift),
+        j_num("InputDriftAmount", sp.drift_amount.to_f64()),
+        j_str("InputPaperColor", design.format_hex_color(show.look.palette.paper)),
+    ])
+
+    let splines: Vec<PlannedSpline> = []
+    if sp.reveal is .Some(c) {
+        splines.push(PlannedSpline { input_name: "InputReveal", keys: cue_to_keys(c, show.fps, dur_f) })
+    }
+    if !sp.swap_stops.is_empty() {
+        splines.push(PlannedSpline { input_name: "InputSwap", keys: cues_to_keys(sp.swap_stops, show.fps, dur_f) })
+    }
+
+    show.generators.push(PlannedGenerator {
+        id: sp.id.clone()
+        name: if sp.name.is_empty() { sp.id.clone() } else { sp.name.clone() }
+        generator: "BF Several"
+        group_name: "BFSeveral"
+        track: sp.track
         at_frame: at_f
         after_id
         duration_frames: dur_f
