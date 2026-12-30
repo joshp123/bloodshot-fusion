@@ -115,6 +115,9 @@ static const char *kBFLinearKernelSrc =
 "    float scaleX, scaleY;\n"
 "    float gainR, gainG, gainB;\n"
 "    int hasRepairContrib;\n"
+"    float hp00, hp01, hp02, hp10, hp11, hp12, hp20, hp21, hp22;\n"
+"    float hn00, hn01, hn02, hn10, hn11, hn12, hn20, hn21, hn22;\n"
+"    int hasPrev, hasNext;\n"
 "};\n"
 "inline float3 bfPerceptualRgb(const device float* p_Input, int srcOffX, int srcOffY, int srcRowFloats, int texOffX, int texOffY, int texHeight, int rwW, int rwH, int fx, int fy) {\n"
 "    int ix = clamp(fx - texOffX, 0, rwW - 1);\n"
@@ -229,19 +232,62 @@ static const char *kBFLinearKernelSrc =
 "    float su = (u.h00 * fx + u.h01 * fy + u.h02) / pw;\n"
 "    const float sv = (u.h10 * fx + u.h11 * fy + u.h12) / pw;\n"
 "    if (u.parallaxSplitV > 0.001f && sv > u.parallaxSplitV) su -= u.subShiftU;\n"
-"    if (su < -0.02f || su > 1.02f || sv < -0.02f || sv > 1.02f) {\n"
+"    const float uvPad = (u.hasPrev != 0 || u.hasNext != 0) ? 0.18f : 0.02f;\n"
+"    if (su < -uvPad || su > 1.0f + uvPad || sv < -uvPad || sv > 1.0f + uvPad) {\n"
 "        p_Output[outIdx] = bg.x; p_Output[outIdx+1] = bg.y; p_Output[outIdx+2] = bg.z; p_Output[outIdx+3] = bg.w;\n"
 "        return;\n"
 "    }\n"
 "    constexpr sampler s(coord::normalized, address::clamp_to_zero, filter::linear);\n"
 "    const float blurPx = (u.focusMatch > 0.01f) ? p_Focus[0] : 0.0f;\n"
+"    const float2 uv0 = float2(su, sv);\n"
+"    const float2 du_dx = float2((u.h00 - u.h20 * su) / pw, (u.h10 - u.h20 * sv) / pw);\n"
+"    const float2 du_dy = float2((u.h01 - u.h21 * su) / pw, (u.h11 - u.h21 * sv) / pw);\n"
+"    // Per-pixel 180-deg shutter half-exposure UV displacement from adjacent valid BSOC homographies.\n"
+"    float2 duv = float2(0.0f);\n"
+"    float velPx = 0.0f;\n"
+"    if (u.hasPrev != 0 || u.hasNext != 0) {\n"
+"        bool okP = false, okN = false;\n"
+"        float2 uvP = uv0, uvN = uv0;\n"
+"        if (u.hasPrev != 0) {\n"
+"            float pwp = u.hp20 * fx + u.hp21 * fy + u.hp22;\n"
+"            if (fabs(pwp) > 1e-6f) {\n"
+"                uvP = float2((u.hp00 * fx + u.hp01 * fy + u.hp02) / pwp, (u.hp10 * fx + u.hp11 * fy + u.hp12) / pwp);\n"
+"                if (u.parallaxSplitV > 0.001f && uvP.y > u.parallaxSplitV) uvP.x -= u.subShiftU;\n"
+"                okP = true;\n"
+"            }\n"
+"        }\n"
+"        if (u.hasNext != 0) {\n"
+"            float pwn = u.hn20 * fx + u.hn21 * fy + u.hn22;\n"
+"            if (fabs(pwn) > 1e-6f) {\n"
+"                uvN = float2((u.hn00 * fx + u.hn01 * fy + u.hn02) / pwn, (u.hn10 * fx + u.hn11 * fy + u.hn12) / pwn);\n"
+"                if (u.parallaxSplitV > 0.001f && uvN.y > u.parallaxSplitV) uvN.x -= u.subShiftU;\n"
+"                okN = true;\n"
+"            }\n"
+"        }\n"
+"        if (okP && okN) duv = 0.125f * (uvN - uvP);\n"
+"        else if (okN)   duv = 0.25f * (uvN - uv0);\n"
+"        else if (okP)   duv = 0.25f * (uv0 - uvP);\n"
+"        float det = du_dx.x * du_dy.y - du_dx.y * du_dy.x;\n"
+"        if (fabs(det) > 1e-12f) {\n"
+"            float dxS = ( du_dy.y * duv.x - du_dy.x * duv.y) / det;\n"
+"            float dyS = (-du_dx.y * duv.x + du_dx.x * duv.y) / det;\n"
+"            velPx = sqrt(dxS * dxS + dyS * dyS);\n"
+"            if (velPx > 24.0f) { duv *= (24.0f / velPx); velPx = 24.0f; }\n"
+"        } else { duv = float2(0.0f); }\n"
+"    }\n"
 "    float4 px;\n"
-"    if (blurPx <= 0.18f) {\n"
-"        px = (su >= 0.0f && su <= 1.0f && sv >= 0.0f && sv <= 1.0f) ? p_Sign.sample(s, float2(su, sv)) : float4(0.0f);\n"
+"    if (velPx > 0.75f) {\n"
+"        int halfTaps = clamp(int(ceil(velPx * 1.25f)), 3, 18);\n"
+"        float invHalf = 1.0f / float(halfTaps);\n"
+"        px = float4(0.0f);\n"
+"        for (int k = -halfTaps; k <= halfTaps; ++k) {\n"
+"            float2 uvk = uv0 + duv * (float(k) * invHalf);\n"
+"            if (uvk.x >= 0.0f && uvk.x <= 1.0f && uvk.y >= 0.0f && uvk.y <= 1.0f) px += p_Sign.sample(s, uvk);\n"
+"        }\n"
+"        px *= (1.0f / float(2 * halfTaps + 1));\n"
+"    } else if (blurPx <= 0.18f) {\n"
+"        px = (su >= 0.0f && su <= 1.0f && sv >= 0.0f && sv <= 1.0f) ? p_Sign.sample(s, uv0) : float4(0.0f);\n"
 "    } else {\n"
-"        float2 du_dx = float2((u.h00 - u.h20 * su) / pw, (u.h10 - u.h20 * sv) / pw);\n"
-"        float2 du_dy = float2((u.h01 - u.h21 * su) / pw, (u.h11 - u.h21 * sv) / pw);\n"
-"        float2 uv0 = float2(su, sv);\n"
 "        float2 r1x = du_dx * (0.95f * blurPx), r1y = du_dy * (0.95f * blurPx);\n"
 "        float2 r2d = (du_dx + du_dy) * (1.06f * blurPx), r2a = (du_dx - du_dy) * (1.06f * blurPx);\n"
 "        float2 r3x = du_dx * (2.10f * blurPx), r3y = du_dy * (2.10f * blurPx);\n"
@@ -252,12 +298,18 @@ static const char *kBFLinearKernelSrc =
 "    }\n"
 "    if (u.hasRepairContrib != 0) {\n"
 "        float4 rpx;\n"
-"        if (blurPx <= 0.18f) {\n"
-"            rpx = (su >= 0.0f && su <= 1.0f && sv >= 0.0f && sv <= 1.0f) ? p_RepC.sample(s, float2(su, sv)) : float4(0.0f);\n"
+"        if (velPx > 0.75f) {\n"
+"            int halfTaps = clamp(int(ceil(velPx * 1.25f)), 3, 18);\n"
+"            float invHalf = 1.0f / float(halfTaps);\n"
+"            rpx = float4(0.0f);\n"
+"            for (int k = -halfTaps; k <= halfTaps; ++k) {\n"
+"                float2 uvk = uv0 + duv * (float(k) * invHalf);\n"
+"                if (uvk.x >= 0.0f && uvk.x <= 1.0f && uvk.y >= 0.0f && uvk.y <= 1.0f) rpx += p_RepC.sample(s, uvk);\n"
+"            }\n"
+"            rpx *= (1.0f / float(2 * halfTaps + 1));\n"
+"        } else if (blurPx <= 0.18f) {\n"
+"            rpx = (su >= 0.0f && su <= 1.0f && sv >= 0.0f && sv <= 1.0f) ? p_RepC.sample(s, uv0) : float4(0.0f);\n"
 "        } else {\n"
-"            float2 du_dx = float2((u.h00 - u.h20 * su) / pw, (u.h10 - u.h20 * sv) / pw);\n"
-"            float2 du_dy = float2((u.h01 - u.h21 * su) / pw, (u.h11 - u.h21 * sv) / pw);\n"
-"            float2 uv0 = float2(su, sv);\n"
 "            float2 r1x = du_dx * (0.95f * blurPx), r1y = du_dy * (0.95f * blurPx);\n"
 "            float2 r2d = (du_dx + du_dy) * (1.06f * blurPx), r2a = (du_dx - du_dy) * (1.06f * blurPx);\n"
 "            float2 r3x = du_dx * (2.10f * blurPx), r3y = du_dy * (2.10f * blurPx);\n"
@@ -331,6 +383,9 @@ typedef struct {
     float scaleX, scaleY;
     float gainR, gainG, gainB;
     int hasRepairContrib;
+    float hp00, hp01, hp02, hp10, hp11, hp12, hp20, hp21, hp22;
+    float hn00, hn01, hn02, hn10, hn11, hn12, hn20, hn21, hn22;
+    int hasPrev, hasNext;
 } BFArUniforms;
 
 typedef struct {
@@ -1182,8 +1237,23 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 gEffectSuite->clipReleaseImage(dstImg);
                 return kOfxStatOK;
             }
-            float hInv[9];
+            float hInv[9], hPrev[9] = {0}, hNext[9] = {0};
             for (int k = 0; k < 9; ++k) hInv[k] = bfReadF32LE(ep + 4 + k * 4);
+            int hasPrev = 0, hasNext = 0;
+            if (rel > 0 && (bsoc.tableOffset + (uint64_t)(rel - 1) * 64uLL + 64uLL <= bsoc.size)) {
+                const uint8_t *epp = bsoc.mapped + bsoc.tableOffset + (uint64_t)(rel - 1) * 64uLL;
+                if (bfReadU32LE(epp) != 0u) {
+                    for (int k = 0; k < 9; ++k) hPrev[k] = bfReadF32LE(epp + 4 + k * 4);
+                    hasPrev = 1;
+                }
+            }
+            if ((uint64_t)(rel + 1) < (uint64_t)bsoc.numFrames && (bsoc.tableOffset + (uint64_t)(rel + 1) * 64uLL + 64uLL <= bsoc.size)) {
+                const uint8_t *epn = bsoc.mapped + bsoc.tableOffset + (uint64_t)(rel + 1) * 64uLL;
+                if (bfReadU32LE(epn) != 0u) {
+                    for (int k = 0; k < 9; ++k) hNext[k] = bfReadF32LE(epn + 4 + k * 4);
+                    hasNext = 1;
+                }
+            }
             int rx = (int)bfReadU16LE(ep + 40), ry = (int)bfReadU16LE(ep + 42);
             int rw = (int)bfReadU16LE(ep + 44), rh = (int)bfReadU16LE(ep + 46);
             uint64_t dataOff = bfReadU64LE(ep + 48);
@@ -1269,6 +1339,9 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 .occlStrength = (float)occlStr, .parallaxSplitV = meta.parallaxSplitV, .subShiftU = subShiftU, .focusMatch = (float)focusMatch,
                 .scaleX = scaleX, .scaleY = scaleY,
                 .gainR = repGain[0], .gainG = repGain[1], .gainB = repGain[2], .hasRepairContrib = hasRepContrib,
+                .hp00 = hPrev[0], .hp01 = hPrev[1], .hp02 = hPrev[2], .hp10 = hPrev[3], .hp11 = hPrev[4], .hp12 = hPrev[5], .hp20 = hPrev[6], .hp21 = hPrev[7], .hp22 = hPrev[8],
+                .hn00 = hNext[0], .hn01 = hNext[1], .hn02 = hNext[2], .hn10 = hNext[3], .hn11 = hNext[4], .hn12 = hNext[5], .hn20 = hNext[6], .hn21 = hNext[7], .hn22 = hNext[8],
+                .hasPrev = hasPrev, .hasNext = hasNext,
             };
             id<MTLBuffer> focusBuf = [queue.device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
             id<MTLCommandBuffer> cb = [queue commandBuffer];

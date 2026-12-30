@@ -655,16 +655,20 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
         let lh_inv = [0.0f32; 9]
         for k in 0..9u64 { lh_inv[k] = rd_f32_le(bsoc.view_of(), le + 4 + k * 4) }
         if invert_h3x3(lh_inv) is .Some(lh_fwd) {
-            let cs = [proj_uv(lh_fwd, 0.0, 0.0), proj_uv(lh_fwd, 1.0, 0.0), proj_uv(lh_fwd, 1.0, 1.0), proj_uv(lh_fwd, 0.0, 1.0)]
-            let all_inside = true
-            for k in 0..4u64 {
+            let cs = [
+                proj_uv(lh_fwd, 0.0, 0.0), proj_uv(lh_fwd, 1.0, 0.0),
+                proj_uv(lh_fwd, 1.0, 1.0), proj_uv(lh_fwd, 0.0, 1.0),
+                proj_uv(lh_fwd, 0.5, 0.5),
+            ]
+            let inside_cnt = 0u32
+            for k in 0..5u64 {
                 let (cx, cy) = cs[k]
-                if cx < 24.0 || cx > bsoc_w_f - 24.0 || cy < 24.0 || cy > bsoc_h_f - 24.0 {
-                    all_inside = false
+                if cx >= 16.0 && cx <= bsoc_w_f - 16.0 && cy >= 16.0 && cy <= bsoc_h_f - 16.0 {
+                    inside_cnt += 1
                 }
             }
-            if all_inside {
-                warnings.push("sign quad is still fully inside frame at cache end f$last_valid (extend track/bsoc until sign exits or confirm intentional end)")
+            if inside_cnt > 0u32 {
+                warnings.push("sign quad is still visibly inside frame at cache end f$last_valid (${inside_cnt}/5 control points on screen; extend track/bsoc until sign exits so it never pops back to Chinese)")
             }
         }
     }
@@ -858,7 +862,9 @@ priv fn sample_exposure_grid_frame(
         let r = srgb_u8_to_lin(fim.pixels[pidx + 0])
         let g = srgb_u8_to_lin(fim.pixels[pidx + 1])
         let b = srgb_u8_to_lin(fim.pixels[pidx + 2])
-        if r > 0.01 && r < 0.97 && g > 0.01 && g < 0.97 && b > 0.004 && b < 0.97 {
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let mx = std.f32.max(r, std.f32.max(g, b))
+        if luma > 0.008 && mx < 0.97 {
             out[gi] = (true, [r, g, b])
         }
     }
@@ -999,22 +1005,26 @@ pub fn ar_fit_exposure(
                 fail e
             },
         }
-        let rr: Vec<f32> = []; let rg: Vec<f32> = []; let rb: Vec<f32> = []
+        let rr: Vec<f32> = []; let rg: Vec<f32> = []; let rb: Vec<f32> = []; let rl: Vec<f32> = []
         for gi in 0..grid_uv.len() {
             let (_, _, is_val) = grid_uv[gi]
             if is_val { continue }
             let (ok0, c0) = ref_pts[gi]
             let (ok1, c1) = cur_pts[gi]
             if ok0 && ok1 {
-                rr.push(std.f32.clamp(c1[0] / c0[0], 0.35, 2.5))
-                rg.push(std.f32.clamp(c1[1] / c0[1], 0.35, 2.5))
-                rb.push(std.f32.clamp(c1[2] / c0[2], 0.35, 2.5))
+                let l0 = 0.2126 * c0[0] + 0.7152 * c0[1] + 0.0722 * c0[2]
+                let l1 = 0.2126 * c1[0] + 0.7152 * c1[1] + 0.0722 * c1[2]
+                if l0 > 0.008 { rl.push(std.f32.clamp(l1 / l0, 0.35, 2.5)) }
+                if c0[0] > 0.008 { rr.push(std.f32.clamp(c1[0] / c0[0], 0.35, 2.5)) }
+                if c0[1] > 0.008 { rg.push(std.f32.clamp(c1[1] / c0[1], 0.35, 2.5)) }
+                if c0[2] > 0.008 { rb.push(std.f32.clamp(c1[2] / c0[2], 0.35, 2.5)) }
             }
         }
-        let fit_n = rr.len()
-        let gr = if fit_n >= 12 { median_f32_vec(mut rr) } else { 1.0 }
-        let gg = if fit_n >= 12 { median_f32_vec(mut rg) } else { 1.0 }
-        let gb = if fit_n >= 12 { median_f32_vec(mut rb) } else { 1.0 }
+        let fit_n = rl.len()
+        let gl = if fit_n >= 12 { median_f32_vec(mut rl) } else { 1.0 }
+        let gr = if rr.len() >= 12 { median_f32_vec(mut rr) } else { gl }
+        let gg = if rg.len() >= 12 { median_f32_vec(mut rg) } else { gl }
+        let gb = if rb.len() >= 12 { median_f32_vec(mut rb) } else { gl }
         // Validate on disjoint withheld 50% checkerboard pixels in 8-bit sRGB MAE!
         let val_n = 0u64
         let mae_before = 0.0f64

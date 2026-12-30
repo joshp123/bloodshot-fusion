@@ -217,6 +217,24 @@ pub fn check_ar_sign_frame_with_pair(
     }
     let h_inv = [0.0f32; 9]
     for k in 0..9u64 { h_inv[k] = rd_f32_le(bsoc_bytes.view_of(), e_off + 4 + k * 4) }
+    let h_prev = [0.0f32; 9]
+    let h_next = [0.0f32; 9]
+    let has_prev = false
+    let has_next = false
+    if rel_i > 0i32 {
+        let ep_off = table_off + (rel_i - 1).to_u64() * 64u64
+        if ep_off + 64u64 <= bsoc_bytes.len() && rd_u32_le(bsoc_bytes.view_of(), ep_off) != 0u32 {
+            for k in 0..9u64 { h_prev[k] = rd_f32_le(bsoc_bytes.view_of(), ep_off + 4 + k * 4) }
+            has_prev = true
+        }
+    }
+    if (rel_i + 1).to_u32() < num_frames {
+        let en_off = table_off + (rel_i + 1).to_u64() * 64u64
+        if en_off + 64u64 <= bsoc_bytes.len() && rd_u32_le(bsoc_bytes.view_of(), en_off) != 0u32 {
+            for k in 0..9u64 { h_next[k] = rd_f32_le(bsoc_bytes.view_of(), en_off + 4 + k * 4) }
+            has_next = true
+        }
+    }
     let rx = rd_u16_le(bsoc_bytes.view_of(), e_off + 40).to_i32()
     let ry = rd_u16_le(bsoc_bytes.view_of(), e_off + 42).to_i32()
     let rw = rd_u16_le(bsoc_bytes.view_of(), e_off + 44).to_i32()
@@ -454,7 +472,8 @@ pub fn check_ar_sign_frame_with_pair(
     let rep_alpha_map: Vec<u8> = if need_pair { Vec.filled<u8>(iw.to_u64() * ih.to_u64(), 0u8) } else { [] }
     let sw = canvas_spec.width_px.to_u64()
     let sh = canvas_spec.height_px.to_u64()
-    let pad = 24i64
+    let pad = if has_prev || has_next { 56i64 } else { 24i64 }
+    let uv_pad = if has_prev || has_next { 0.18f32 } else { 0.02f32 }
     let bx0 = std.num.max<i64>(0, ((rx.to_f32() / scale_x) - pad.to_f32()).to_i64())
     let by0 = std.num.max<i64>(0, ((ry.to_f32() / scale_y) - pad.to_f32()).to_i64())
     let bx1 = std.num.min<i64>(iw, (((rx + rw).to_f32() / scale_x) + pad.to_f32()).to_i64())
@@ -470,15 +489,80 @@ pub fn check_ar_sign_frame_with_pair(
             let su = (h_inv[0] * fx + h_inv[1] * fy + h_inv[2]) / pw
             let sv = (h_inv[3] * fx + h_inv[4] * fy + h_inv[5]) / pw
             if par_split > 0.001 && sv > par_split { su -= sub_shift_u }
-            if su < -0.02 || su > 1.02 || sv < -0.02 || sv > 1.02 { continue }
+            if su < -uv_pad || su > 1.0 + uv_pad || sv < -uv_pad || sv > 1.0 + uv_pad { continue }
 
-            let s = if blur_px <= 0.18 {
+            let dux = (h_inv[0] - h_inv[6] * su) / pw
+            let dvx = (h_inv[3] - h_inv[6] * sv) / pw
+            let duy = (h_inv[1] - h_inv[7] * su) / pw
+            let dvy = (h_inv[4] - h_inv[7] * sv) / pw
+            // Per-pixel 180-deg shutter half-exposure UV displacement (exact parity with Metal BFArCompositeKernel).
+            let duv_u = 0.0f32
+            let duv_v = 0.0f32
+            let vel_px = 0.0f32
+            if has_prev || has_next {
+                let ok_p = false
+                let ok_n = false
+                let up = su; let vp = sv
+                let un = su; let vn = sv
+                if has_prev {
+                    let pwp = h_prev[6] * fx + h_prev[7] * fy + h_prev[8]
+                    if std.f32.abs(pwp) > 1.0e-6 {
+                        up = (h_prev[0] * fx + h_prev[1] * fy + h_prev[2]) / pwp
+                        vp = (h_prev[3] * fx + h_prev[4] * fy + h_prev[5]) / pwp
+                        if par_split > 0.001 && vp > par_split { up -= sub_shift_u }
+                        ok_p = true
+                    }
+                }
+                if has_next {
+                    let pwn = h_next[6] * fx + h_next[7] * fy + h_next[8]
+                    if std.f32.abs(pwn) > 1.0e-6 {
+                        un = (h_next[0] * fx + h_next[1] * fy + h_next[2]) / pwn
+                        vn = (h_next[3] * fx + h_next[4] * fy + h_next[5]) / pwn
+                        if par_split > 0.001 && vn > par_split { un -= sub_shift_u }
+                        ok_n = true
+                    }
+                }
+                if ok_p && ok_n {
+                    duv_u = 0.125 * (un - up)
+                    duv_v = 0.125 * (vn - vp)
+                } else if ok_n {
+                    duv_u = 0.25 * (un - su)
+                    duv_v = 0.25 * (vn - sv)
+                } else if ok_p {
+                    duv_u = 0.25 * (su - up)
+                    duv_v = 0.25 * (sv - vp)
+                }
+                let det = dux * dvy - dvx * duy
+                if std.f32.abs(det) > 1.0e-12 {
+                    let dx_s = (dvy * duv_u - duy * duv_v) / det
+                    let dy_s = (-dvx * duv_u + dux * duv_v) / det
+                    vel_px = std.f32.sqrt(dx_s * dx_s + dy_s * dy_s)
+                    if vel_px > 24.0 {
+                        let sc = 24.0 / vel_px
+                        duv_u *= sc
+                        duv_v *= sc
+                        vel_px = 24.0
+                    }
+                } else {
+                    duv_u = 0.0; duv_v = 0.0
+                }
+            }
+
+            let s = if vel_px > 0.75 {
+                let half_t = std.num.clamp<i32>(std.f32.ceil(vel_px * 1.25).to_i32(), 3i32, 18i32)
+                let n_t = 2 * half_t + 1
+                let inv_h = 1.0 / half_t.to_f32()
+                let acc = [0.0f32; 4]
+                for ki in 0..n_t {
+                    let t = (ki - half_t).to_f32() * inv_h
+                    let tk = sample_slab_lin(bgra.view_of(), sw, sh, su + duv_u * t, sv + duv_v * t)
+                    for c in 0..4u64 { acc[c] += tk[c] }
+                }
+                for c in 0..4u64 { acc[c] /= n_t.to_f32() }
+                acc
+            } else if blur_px <= 0.18 {
                 sample_slab_lin(bgra.view_of(), sw, sh, su, sv)
             } else {
-                let dux = (h_inv[0] - h_inv[6] * su) / pw
-                let dvx = (h_inv[3] - h_inv[6] * sv) / pw
-                let duy = (h_inv[1] - h_inv[7] * su) / pw
-                let dvy = (h_inv[4] - h_inv[7] * sv) / pw
                 let s0 = sample_slab_lin(bgra.view_of(), sw, sh, su, sv)
                 let r1 = 0.95 * blur_px
                 let r2 = 1.06 * blur_px
@@ -504,13 +588,21 @@ pub fn check_ar_sign_frame_with_pair(
                 res
             }
             if use_split_gain {
-                let rc_s = if blur_px <= 0.18 {
+                let rc_s = if vel_px > 0.75 {
+                    let half_t = std.num.clamp<i32>(std.f32.ceil(vel_px * 1.25).to_i32(), 3i32, 18i32)
+                    let n_t = 2 * half_t + 1
+                    let inv_h = 1.0 / half_t.to_f32()
+                    let acc = [0.0f32; 4]
+                    for ki in 0..n_t {
+                        let t = (ki - half_t).to_f32() * inv_h
+                        let tk = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su + duv_u * t, sv + duv_v * t)
+                        for c in 0..4u64 { acc[c] += tk[c] }
+                    }
+                    for c in 0..4u64 { acc[c] /= n_t.to_f32() }
+                    acc
+                } else if blur_px <= 0.18 {
                     sample_slab_lin(bgra_contrib.view_of(), sw, sh, su, sv)
                 } else {
-                    let dux = (h_inv[0] - h_inv[6] * su) / pw
-                    let dvx = (h_inv[3] - h_inv[6] * sv) / pw
-                    let duy = (h_inv[1] - h_inv[7] * su) / pw
-                    let dvy = (h_inv[4] - h_inv[7] * sv) / pw
                     let s0 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su, sv)
                     let r1 = 0.95 * blur_px
                     let r2 = 1.06 * blur_px
