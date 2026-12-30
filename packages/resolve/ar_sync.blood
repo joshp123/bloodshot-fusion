@@ -120,7 +120,9 @@ proj:SetSetting("perfRenderCacheMode", "none")
 local mp = proj:GetMediaPool()
 local tl = mp:CreateEmptyTimeline($tname)
 assert(tl, "Cannot create timeline " .. $tname)
-proj:SetCurrentTimeline(tl)
+assert(proj:SetCurrentTimeline(tl), "SetCurrentTimeline failed for " .. $tname)
+local cur_tl = proj:GetCurrentTimeline()
+assert(cur_tl and cur_tl:GetName() == $tname, "Active timeline mismatch after SetCurrentTimeline: expected " .. $tname)
 """
     } else {
         """
@@ -137,7 +139,9 @@ if not tl then
   tl = mp:CreateEmptyTimeline($tname)
   assert(tl, "Cannot create timeline " .. $tname)
 end
-proj:SetCurrentTimeline(tl)
+assert(proj:SetCurrentTimeline(tl), "SetCurrentTimeline failed for " .. $tname)
+local cur_tl = proj:GetCurrentTimeline()
+assert(cur_tl and cur_tl:GetName() == $tname, "Active timeline mismatch after SetCurrentTimeline: expected " .. $tname)
 """
     }
 
@@ -211,10 +215,9 @@ end
 local summary = {}
 local existing_markers = tl:GetMarkers() or {}
 local function find_marker_frame(sid)
+  local owner = "bf_ar:" .. sid
   for mf, m in pairs(existing_markers) do
-    local note = m.note or ""
-    local mid = note:match("^bf_ar=1%s+id=([^%s]+)") or note:match("^id=([^%s]+)%s+spec=")
-    if mid == sid then return mf end
+    if (m.customData or "") == owner then return mf end
   end
   return nil
 end
@@ -282,14 +285,15 @@ for _, cg in ipairs(plan_clips) do
     local want_mf = clip_offset_tl + sg.cue
     local old_mf = find_marker_frame(sg.id)
     if old_mf ~= want_mf then
-      local new_note = "bf_ar=1 id=" .. sg.id .. " spec=" .. sg.spec
-      local added_ok = tl:AddMarker(want_mf, "Cyan", "AR: " .. sg.name, new_note, 1)
+      local owner = "bf_ar:" .. sg.id
+      local new_note = "id=" .. sg.id .. " spec=" .. sg.spec
+      local added_ok = tl:AddMarker(want_mf, "Cyan", "AR: " .. sg.name, new_note, 1, owner)
       if added_ok then
         if old_mf then
-          tl:DeleteMarkerAtFrame(old_mf)
+          assert(tl:DeleteMarkerAtFrame(old_mf), "DeleteMarkerAtFrame failed at " .. tostring(old_mf))
           existing_markers[old_mf] = nil
         end
-        existing_markers[want_mf] = { note = new_note }
+        existing_markers[want_mf] = { note = new_note, customData = owner }
       end
     end
   end

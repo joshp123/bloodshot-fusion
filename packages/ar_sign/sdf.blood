@@ -226,7 +226,7 @@ pub fn build_text_sdf(
     let sw_scale = if m.width_px > max_w { max_w / m.width_px } else { 1.0f32 }
     let sh_scale = if m.height_px > max_h { max_h / m.height_px } else { 1.0f32 }
     let eff_scale = std.f32.min(sw_scale, sh_scale)
-    let eff_size = std.f32.max(24.0f32, base_size * eff_scale)
+    let eff_size = std.f32.max(4.0f32, base_size * eff_scale)
     let rw = std.num.clamp<u32>((m.width_px * eff_scale + 360.0f32).ceil().to_u32(), 1024u32, 4096u32)
     let rh = std.num.clamp<u32>((m.height_px * eff_scale + 320.0f32).ceil().to_u32(), 512u32, 2048u32)
     let opts = bloodshot.TextRasterOptions {
