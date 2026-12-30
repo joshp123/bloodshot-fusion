@@ -49,6 +49,15 @@ priv fn lin_to_srgb_u8(l: f32) -> u8 {
     std.f32.clamp(s * 255.0 + 0.5, 0.0, 255.0).to_u8()
 }
 
+@overflow(wrap)
+priv fn grain_tri(fxu: u32, fyu: u32, salt: u32) -> f32 {
+    let gx = fxu * 374761393u32 + fyu * 668265263u32 + salt * 2147483647u32
+    let gx2 = (gx ^ (gx >> 13u32)) * 1274126177u32
+    let u1 = ((gx2 ^ (gx2 >> 16u32)) & 65535u32).to_f32() / 65535.0
+    let u2 = (((gx2 * 1664525u32 + 1013904223u32) >> 16u32) & 65535u32).to_f32() / 65535.0
+    u1 - u2
+}
+
 priv fn eval_shift_x(keys: Vec<Vec<f32>>, clip_off: f32) -> f32 {
     let n = keys.len()
     if n == 0 || keys[0].len() < 2 { return 0.0 }
@@ -221,31 +230,40 @@ pub fn check_ar_sign_frame(
     if focus_match > 0.01 && rw > 16i32 && rh > 16i32 {
         let ratios: Vec<f32> = []
         for sy in 0..48u64 {
-            let fy_src = (ry + 6i32).to_f32() + (sy.to_f32() / 48.0) * std.num.max<i32>(1i32, rh - 12i32).to_f32()
+            let fy_src = ry.to_f32() - 0.12 * rh.to_f32() + (sy.to_f32() / 48.0) * (1.24 * rh.to_f32())
             let fy_i = std.f32.round((fy_src + 0.5) / std.f32.max(scale_y, 0.25) - 0.5).to_i64()
             for sx in 0..48u64 {
-                let fx_src = (rx + 6i32).to_f32() + (sx.to_f32() / 48.0) * std.num.max<i32>(1i32, rw - 12i32).to_f32()
+                let fx_src = rx.to_f32() - 0.12 * rw.to_f32() + (sx.to_f32() / 48.0) * (1.24 * rw.to_f32())
                 let fx_i = std.f32.round((fx_src + 0.5) / std.f32.max(scale_x, 0.25) - 0.5).to_i64()
+                let pw_s = h_inv[6] * fx_src + h_inv[7] * fy_src + h_inv[8]
+                if std.f32.abs(pw_s) < 1.0e-6 { continue }
+                let su_s = (h_inv[0] * fx_src + h_inv[1] * fy_src + h_inv[2]) / pw_s
+                let sv_s = (h_inv[3] * fx_src + h_inv[4] * fy_src + h_inv[5]) / pw_s
+                if su_s < -0.15 || su_s > 1.15 || sv_s < -0.15 || sv_s > 1.15 { continue }
                 if has_matte {
-                    let mx = std.num.max<i64>(0, std.num.min<i64>(rw.to_i64() - 1, (fx_src - rx.to_f32()).to_i64())).to_u64()
-                    let my = std.num.max<i64>(0, std.num.min<i64>(rh.to_i64() - 1, (fy_src - ry.to_f32()).to_i64())).to_u64()
-                    if w_plane[my * rw.to_u64() + mx] < 204u8 { continue }
+                    let mxf = fx_src - rx.to_f32()
+                    let myf = fy_src - ry.to_f32()
+                    if mxf >= 0.0 && mxf < rw.to_f32() && myf >= 0.0 && myf < rh.to_f32() {
+                        let mx = mxf.to_i64().to_u64()
+                        let my = myf.to_i64().to_u64()
+                        if w_plane[my * rw.to_u64() + mx] < 204u8 { continue }
+                    }
                 }
                 let lc = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i)
-                if lc > 0.72 { continue }
+                if lc > 0.94 { continue }
                 let lx_p4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i + 4, fy_i)
                 let lx_m4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i - 4, fy_i)
                 let ly_p4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i + 4)
                 let ly_m4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i - 4)
-                if std.f32.max(std.f32.max(lx_p4, lx_m4), std.f32.max(ly_p4, ly_m4)) > 0.78 { continue }
+                if std.f32.max(std.f32.max(lx_p4, lx_m4), std.f32.max(ly_p4, ly_m4)) > 0.97 { continue }
                 let g4 = std.f32.sqrt((lx_p4 - lx_m4) * (lx_p4 - lx_m4) + (ly_p4 - ly_m4) * (ly_p4 - ly_m4))
-                if g4 > 0.16 {
+                if g4 > 0.14 {
                     let lx_p1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i + 1, fy_i)
                     let lx_m1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i - 1, fy_i)
                     let ly_p1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i + 1)
                     let ly_m1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i - 1)
                     let g1 = std.f32.sqrt((lx_p1 - lx_m1) * (lx_p1 - lx_m1) + (ly_p1 - ly_m1) * (ly_p1 - ly_m1))
-                    if g1 > 0.15 * g4 {
+                    if g1 > 0.12 * g4 {
                         ratios.push(std.f32.min(1.0, g1 / g4))
                     }
                 }
@@ -268,9 +286,9 @@ pub fn check_ar_sign_frame(
                     break
                 }
             }
-            if p90 < 0.52 {
-                let ratio = 0.52 / std.f32.max(p90, 0.16)
-                blur_px = std.f32.min(4.8, 2.4 * std.f32.sqrt(std.f32.max(0.0, ratio * ratio - 1.0))) * focus_match * 0.5 * (scale_x + scale_y)
+            if p90 < 0.54 {
+                let ratio = 0.54 / std.f32.max(p90, 0.16)
+                blur_px = std.f32.min(5.2, 3.1 * std.f32.sqrt(std.f32.max(0.0, ratio * ratio - 1.0))) * focus_match * 0.5 * (scale_x + scale_y)
             }
         }
         // Subtle 4K camera lens MTF floor when FocusMatch is enabled (preserves 0.0 override)
@@ -408,6 +426,17 @@ pub fn check_ar_sign_frame(
             let out_r = if has_f { bgr * (1.0 - a) + fr * (a * (1.0 - vis)) + s[0] * vis } else { s[0] * vis + bgr * (1.0 - eff_a) }
             let out_g = if has_f { bgg * (1.0 - a) + fg * (a * (1.0 - vis)) + s[1] * vis } else { s[1] * vis + bgg * (1.0 - eff_a) }
             let out_b = if has_f { bgb * (1.0 - a) + fb * (a * (1.0 - vis)) + s[2] * vis } else { s[2] * vis + bgb * (1.0 - eff_a) }
+            if eff_a > 0.02 {
+                let fxu = std.num.max<i64>(0, fx.to_i64()).to_u32()
+                let fyu = std.num.max<i64>(0, fy.to_i64()).to_u32()
+                let salt = (h_inv[2] * 1024.0).to_i32().to_u32()
+                let tri = grain_tri(fxu, fyu, salt)
+                let lum = std.f32.max(0.0, 0.2126 * out_r + 0.7152 * out_g + 0.0722 * out_b)
+                let amp = 0.0085 * (0.04 + 0.14 * std.f32.sqrt(std.f32.min(lum, 1.0))) * eff_a
+                out_r = std.f32.max(0.0, out_r + tri * amp)
+                out_g = std.f32.max(0.0, out_g + tri * amp)
+                out_b = std.f32.max(0.0, out_b + tri * amp)
+            }
             out_px[idx + 0] = lin_to_srgb_u8(out_r)
             out_px[idx + 1] = lin_to_srgb_u8(out_g)
             out_px[idx + 2] = lin_to_srgb_u8(out_b)
