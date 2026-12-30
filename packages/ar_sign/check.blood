@@ -151,6 +151,25 @@ pub fn check_ar_sign_frame(
         fail bloodshot.err(.InvalidInput, "source_frame $source_frame outside bsoc [$frame_start..${frame_start + num_frames.to_i32() - 1}]")
     }
     let e_off = table_off + rel_i.to_u64() * 64u64
+    let is_valid = rd_u32_le(bsoc_bytes.view_of(), e_off) != 0u32
+    if !is_valid {
+        // Exact parity with Metal OFX host: invalid/extrapolated frames pass through untouched source.
+        let png = image.png_encode(image.Image { w: src_img.w, h: src_img.h, pixels: src_img.pixels.clone() }) catch {
+            _ => fail bloodshot.err(.Io, "png_encode failed for $out_path")
+        }
+        std.sys.Fs.write(out_path, png) catch {
+            _ => fail bloodshot.err(.Io, "failed writing $out_path")
+        }
+        return ArCheckReport {
+            source_frame
+            progress: 0.0
+            focus_sigma: 0.0
+            has_matte: false
+            occluded_px: 0
+            out_path: out_path.clone()
+            crop_path: ""
+        }
+    }
     let h_inv = [0.0f32; 9]
     for k in 0..9u64 { h_inv[k] = rd_f32_le(bsoc_bytes.view_of(), e_off + 4 + k * 4) }
     let rx = rd_u16_le(bsoc_bytes.view_of(), e_off + 40).to_i32()
