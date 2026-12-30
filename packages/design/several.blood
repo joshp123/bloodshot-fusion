@@ -683,6 +683,121 @@ priv fn draw_split_screen(
     }
 }
 
+/// Instantaneous motion pose for one pile card `i` of `n` at the current `SeveralCard` controls.
+@derive(Copy)
+pub struct PileCardPose {
+    pub visible: bool
+    pub landed: bool
+    pub opacity: f32
+    pub ty_pt: f32
+    pub scale: f32
+    pub rot_deg: f32
+    pub blur_px: f32
+}
+
+/// Evaluate the exact pile landing motion curve for card `i` (shared by Bloodshot draw and the Metal pile cache).
+pub fn pile_card_pose(
+    sc: SeveralCard,
+    drop_ts: [f32],
+    total_drop_s: f32,
+    i: u64,
+    slot: SlotPlacement,
+    px_scale: f32,
+) -> PileCardPose {
+    let (u, du_frame): (f32, f32) = if sc.add_mode == 1i32 {
+        let t_sim = std.num.clamp<f32>(sc.reveal, 0.0, 1.0) * total_drop_s
+        let raw = std.num.clamp<f32>((t_sim - drop_ts[i]) / PILE_LAND_S, 0.0, 1.0)
+        let du = if sc.reveal_vel.abs() > 0.00001 {
+            (sc.reveal_vel * total_drop_s) / PILE_LAND_S
+        } else {
+            0.0
+        }
+        (raw, du)
+    } else {
+        (std.num.clamp<f32>(sc.reveal, 0.0, 1.0), sc.reveal_vel)
+    }
+    if u <= 0.001 {
+        return PileCardPose { visible: false, landed: false, opacity: 0.0, ty_pt: 0.0, scale: 1.0, rot_deg: 0.0, blur_px: 0.0 }
+    }
+    // Smooth 11-frame decelerating landing (power-2.2 ease-out keeps all frames readable).
+    let inv = 1.0 - u
+    let e = 1.0 - std.f32.pow(inv, 2.2)
+    let deriv = 2.2 * std.f32.pow(inv, 1.2)
+    let dy_frame_pt = deriv * du_frame * PILE_DROP_Y
+    let b_px = if u < 0.995 {
+        std.num.clamp<f32>((dy_frame_pt * px_scale * 0.55).abs(), 0.0, 64.0)
+    } else {
+        0.0
+    }
+    PileCardPose {
+        visible: true
+        landed: u >= 1.0 && b_px < 0.5
+        opacity: std.num.clamp<f32>(u / 0.22, 0.0, 1.0)
+        ty_pt: -(1.0 - e) * PILE_DROP_Y
+        scale: 1.0 + (1.0 - e) * 0.14
+        rot_deg: slot.rot_deg * (0.35 + 0.65 * e)
+        blur_px: b_px
+    }
+}
+
+/// Draw a single pile card `idx` at identity (un-rotated, un-scaled, un-blurred) shifted by
+/// `(-ox_pt, -oy_pt)` onto a tight per-card canvas with exact content, mask, outline, and shadow.
+pub fn ReadySeveral.draw_single_pile_card(
+    rs: ReadySeveral,
+    idx: u64,
+    ox_pt: f32,
+    oy_pt: f32,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    if idx >= rs.items.len() || idx >= rs.slots.len() { return }
+    let sc = rs.card
+    let pal = resolve_palette(sc.theme, sc.paper_color, "", "", "")
+    let outline_col = parse_hex_color(sc.outline_color) ?? ui.Color.srgb(11u8, 11u8, 29u8, 1.0)
+    let eff_corners = if sc.corners == 18.0 { 14.0 } else { sc.corners }
+    let r0 = rs.slots[idx].rect
+    let r = ui.Rect.new(r0.x - ox_pt, r0.y - oy_pt, r0.w, r0.h)
+    let xform = bloodshot.gpu.LayerTransform { opacity: 1.0 }
+    let zero_clock = HostClock {}
+    paint_rounded_media_box(mut stage, mut v, r, eff_corners, sc.shadow_radius, sc.thin_outline, outline_col, xform) { mut stage, mut v =>
+        draw_resolved_item(rs.items[idx], rs.icons, r, 1.0, false, zero_clock, sc.loop_videos, pal, "sv-$idx", mut stage, mut v)
+    }
+}
+
+/// Collect only the `ImageSpec` mip slots actually sampled by `item` when drawn into `slot_rect` at `px_scale`.
+pub fn collect_used_item_images(
+    item: ResolvedItem,
+    slot_rect: ui.Rect,
+    px_scale: f32,
+    all_images: [bloodshot.ImageSpec],
+) -> Vec<bloodshot.ImageSpec> {
+    let want_slots: Vec<u32> = []
+    match item {
+        .Tweet { laid, .. } => {
+            let draw_scale = slot_rect.w / std.num.max<f32>(1.0, laid.width)
+            for mk in laid.marks {
+                if mk is .Image { mips, rect } {
+                    let s = select_mip(mips, rect.w * draw_scale, px_scale)
+                    if s > 0u32 { want_slots.push(s) }
+                }
+            }
+        }
+        .Picture { mips } | .Page { mips } => {
+            let s = select_mip(mips, slot_rect.w, px_scale)
+            if s > 0u32 { want_slots.push(s) }
+        }
+        .Clip { .. } | .Missing => {}
+    }
+    let out: Vec<bloodshot.ImageSpec> = []
+    for im in all_images {
+        let needed = for ws in want_slots {
+            if ws == im.slot { break true }
+        } else { false }
+        if needed { out.push(im.clone()) }
+    }
+    out
+}
+
 pub fn ReadySeveral.draw(
     rs: ReadySeveral,
     clock: HostClock,
@@ -719,36 +834,9 @@ pub fn ReadySeveral.draw(
         let cy = r.y + r.h * 0.5
 
         let (op, ty, land_s, rot, blur_px): (f32, f32, f32, f32, f32) = if is_pile {
-            let (u, du_frame): (f32, f32) = if sc.add_mode == 1i32 {
-                let t_sim = std.num.clamp<f32>(sc.reveal, 0.0, 1.0) * total_drop_s
-                let raw = std.num.clamp<f32>((t_sim - drop_ts[i]) / PILE_LAND_S, 0.0, 1.0)
-                let du = if sc.reveal_vel.abs() > 0.00001 {
-                    (sc.reveal_vel * total_drop_s) / PILE_LAND_S
-                } else {
-                    0.0
-                }
-                (raw, du)
-            } else {
-                (std.num.clamp<f32>(sc.reveal, 0.0, 1.0), sc.reveal_vel)
-            }
-            if u <= 0.001 { continue }
-            // Smooth 11-frame decelerating landing (power-2.2 ease-out keeps all frames readable).
-            let inv = 1.0 - u
-            let e = 1.0 - std.f32.pow(inv, 2.2)
-            let deriv = 2.2 * std.f32.pow(inv, 1.2)
-            let dy_frame_pt = deriv * du_frame * PILE_DROP_Y
-            let b_px = if u < 0.995 {
-                std.num.clamp<f32>((dy_frame_pt * px_scale * 0.55).abs(), 0.0, 64.0)
-            } else {
-                0.0
-            }
-            (
-                std.num.clamp<f32>(u / 0.22, 0.0, 1.0),
-                -(1.0 - e) * PILE_DROP_Y,
-                1.0 + (1.0 - e) * 0.14,
-                slot.rot_deg * (0.35 + 0.65 * e),
-                b_px,
-            )
+            let pose = pile_card_pose(sc, drop_ts.view_of(), total_drop_s, i, slot, px_scale)
+            if !pose.visible { continue }
+            (pose.opacity, pose.ty_pt, pose.scale, pose.rot_deg, pose.blur_px)
         } else {
             let raw = std.num.clamp<f32>(sc.reveal, 0.0, 1.0)
             if raw <= 0.001 { continue }

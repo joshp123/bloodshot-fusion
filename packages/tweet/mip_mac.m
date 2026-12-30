@@ -10,10 +10,98 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+enum { BF_MIP_MEMO_CAP = 512 };
+
+typedef struct {
+    uint64_t hash;
+    uint32_t raw_divisor;
+    int64_t mt_sec;
+    int64_t mt_nsec;
+    int64_t size;
+    uint64_t w;
+    uint64_t h;
+    char src[512];
+    char dst[512];
+    bool valid;
+} BfMipMemoEntry;
+
+static pthread_mutex_t g_mip_memo_mu = PTHREAD_MUTEX_INITIALIZER;
+static BfMipMemoEntry g_mip_memo[BF_MIP_MEMO_CAP];
+
+static uint64_t fnv1a64(const void *data, size_t len, uint64_t seed);
+
+static bool mip_memo_lookup(
+    const char *src_path,
+    uint32_t raw_divisor,
+    const struct stat *st,
+    char *dst_out,
+    size_t dst_cap,
+    uint64_t *w_out,
+    uint64_t *h_out
+) {
+    size_t slen = strlen(src_path);
+    if (slen >= sizeof(g_mip_memo[0].src)) return false;
+    uint64_t h = fnv1a64(src_path, slen, 14695981039346656037uLL);
+    h = fnv1a64(&raw_divisor, sizeof(raw_divisor), h);
+    uint32_t idx = (uint32_t)(h % BF_MIP_MEMO_CAP);
+    bool hit = false;
+    pthread_mutex_lock(&g_mip_memo_mu);
+    const BfMipMemoEntry *e = &g_mip_memo[idx];
+    if (e->valid && e->hash == h && e->raw_divisor == raw_divisor &&
+        e->mt_sec == (int64_t)st->st_mtimespec.tv_sec &&
+        e->mt_nsec == (int64_t)st->st_mtimespec.tv_nsec &&
+        e->size == (int64_t)st->st_size &&
+        strcmp(e->src, src_path) == 0) {
+        size_t dlen = strlen(e->dst);
+        if (dlen < dst_cap) {
+            memcpy(dst_out, e->dst, dlen + 1);
+            *w_out = e->w;
+            *h_out = e->h;
+            hit = true;
+        }
+    }
+    pthread_mutex_unlock(&g_mip_memo_mu);
+    if (hit && strcmp(dst_out, src_path) != 0) {
+        struct stat dstSt;
+        if (stat(dst_out, &dstSt) != 0 || dstSt.st_size <= 0) return false;
+    }
+    return hit;
+}
+
+static void mip_memo_store(
+    const char *src_path,
+    uint32_t raw_divisor,
+    const struct stat *st,
+    const char *dst_path,
+    uint64_t w,
+    uint64_t h
+) {
+    size_t slen = strlen(src_path);
+    size_t dlen = strlen(dst_path);
+    if (slen >= sizeof(g_mip_memo[0].src) || dlen >= sizeof(g_mip_memo[0].dst)) return;
+    uint64_t hash = fnv1a64(src_path, slen, 14695981039346656037uLL);
+    hash = fnv1a64(&raw_divisor, sizeof(raw_divisor), hash);
+    uint32_t idx = (uint32_t)(hash % BF_MIP_MEMO_CAP);
+    pthread_mutex_lock(&g_mip_memo_mu);
+    BfMipMemoEntry *e = &g_mip_memo[idx];
+    e->hash = hash;
+    e->raw_divisor = raw_divisor;
+    e->mt_sec = (int64_t)st->st_mtimespec.tv_sec;
+    e->mt_nsec = (int64_t)st->st_mtimespec.tv_nsec;
+    e->size = (int64_t)st->st_size;
+    e->w = w;
+    e->h = h;
+    memcpy(e->src, src_path, slen + 1);
+    memcpy(e->dst, dst_path, dlen + 1);
+    e->valid = true;
+    pthread_mutex_unlock(&g_mip_memo_mu);
+}
 
 static inline float srgb_to_lin(float c) {
     return (c <= 0.04045f) ? (c / 12.92f) : powf((c + 0.055f) / 1.055f, 2.4f);
@@ -91,6 +179,18 @@ uint64_t bf_tweet_ensure_mip(
             return n;
         }
 
+        const uint32_t raw_divisor = divisor;
+        char memo_dst[512];
+        uint64_t memo_w = 0, memo_h = 0;
+        if (mip_memo_lookup(srcPath.fileSystemRepresentation, raw_divisor, &st, memo_dst, sizeof(memo_dst), &memo_w, &memo_h)) {
+            if (meta_ptr && meta_len >= 1) meta_ptr[0] = memo_w;
+            if (meta_ptr && meta_len >= 2) meta_ptr[1] = memo_h;
+            uint64_t n = strlen(memo_dst);
+            if (n > out_cap) n = out_cap;
+            memcpy(out_ptr, memo_dst, (size_t)n);
+            return n;
+        }
+
         NSURL *srcUrl = [NSURL fileURLWithPath:srcPath];
         CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)srcUrl, NULL);
         if (!src) {
@@ -119,6 +219,7 @@ uint64_t bf_tweet_ensure_mip(
         const bool too_small = (divisor > 1) && (w < (size_t)divisor * 64 || h < (size_t)divisor * 64);
         if (!circle && !rounded_sq && native_ok && (divisor <= 1 || too_small)) {
             CFRelease(src);
+            mip_memo_store(srcPath.fileSystemRepresentation, raw_divisor, &st, srcPath.UTF8String, (uint64_t)w, (uint64_t)h);
             uint64_t n = path_len < out_cap ? path_len : out_cap;
             memcpy(out_ptr, path_ptr, (size_t)n);
             return n;
@@ -142,6 +243,7 @@ uint64_t bf_tweet_ensure_mip(
         if (stat(dstPath.fileSystemRepresentation, &dstSt) == 0 && dstSt.st_size > 0) {
             CFRelease(src);
             const char *utf8 = dstPath.UTF8String;
+            mip_memo_store(srcPath.fileSystemRepresentation, raw_divisor, &st, utf8, (uint64_t)w, (uint64_t)h);
             uint64_t n = strlen(utf8);
             if (n > out_cap) n = out_cap;
             memcpy(out_ptr, utf8, (size_t)n);
@@ -217,6 +319,7 @@ uint64_t bf_tweet_ensure_mip(
             bool ok1 = write_rgba_png(dstPath, srcRgba, w, h);
             free(srcRgba);
             const char *chosen = ok1 ? dstPath.UTF8String : srcPath.UTF8String;
+            if (ok1) mip_memo_store(srcPath.fileSystemRepresentation, raw_divisor, &st, chosen, (uint64_t)w, (uint64_t)h);
             uint64_t n = strlen(chosen);
             if (n > out_cap) n = out_cap;
             memcpy(out_ptr, chosen, (size_t)n);
@@ -274,6 +377,7 @@ uint64_t bf_tweet_ensure_mip(
         free(dstRgba);
 
         const char *chosen = ok ? dstPath.UTF8String : srcPath.UTF8String;
+        if (ok) mip_memo_store(srcPath.fileSystemRepresentation, raw_divisor, &st, chosen, (uint64_t)w, (uint64_t)h);
         uint64_t n = strlen(chosen);
         if (n > out_cap) n = out_cap;
         memcpy(out_ptr, chosen, (size_t)n);
