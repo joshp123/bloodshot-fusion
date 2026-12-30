@@ -1,4 +1,4 @@
-/// Diarized word-level transcript loader, spoken-moment matcher, and subtitle/caption generator.
+/// Diarized word-level transcript loader, spoken-moment matcher, and unified subtitle/caption generator.
 /// Single source of truth for BOTH `when(speaker, "...")` moments AND captions/SRT subtitles.
 namespace resolve
 
@@ -37,8 +37,7 @@ pub struct CaptionOptions {
     pub max_chars: u64 = 36
     pub max_lines: u64 = 2
     pub pause_gap_s: f64 = 1.6
-    pub max_words_before: u64 = 22
-    pub max_words_after: u64 = 26
+    pub min_duration_s: f64 = 0.85
     pub spellings: Map<str, str> = Map.new()
 }
 
@@ -75,7 +74,11 @@ priv fn norm_word(s: str) -> str {
 }
 
 priv fn is_filler(nw: str) -> bool {
-    nw == "um" || nw == "uh" || nw == "mm"
+    nw == "um" || nw == "uh" || nw == "mm" || nw == "mhm" || nw == "uhhuh"
+}
+
+priv fn is_backchannel_word(nw: str) -> bool {
+    nw == "yeah" || nw == "yep" || nw == "yes" || nw == "right" || nw == "nice" || nw == "cool" || nw == "okay" || nw == "ok" || nw == "sure" || nw == "true" || nw == "wow"
 }
 
 priv fn ascii_eq_icase(a: str, b: str) -> bool {
@@ -94,7 +97,6 @@ priv fn ends_sentence(w: str) -> bool {
     let i = w.len()
     while i > 0 {
         let b = w.byte(i - 1)
-        // Skip trailing quotes/brackets/spaces.
         if b == 34u8 || b == 39u8 || b == 41u8 || b == 93u8 || b == 32u8 {
             i -= 1
             continue
@@ -123,7 +125,6 @@ pub fn Transcript.speaker_stream(t: Transcript, speaker: str) -> Vec<SpokenWord>
         }
         out.push(w.clone())
         norms.push(nw)
-        // Collapse immediate 2-word repeat (`a b a b` -> `a b`).
         if out.len() >= 4 {
             let n = out.len()
             if norms[n - 4] == norms[n - 2] && norms[n - 3] == norms[n - 1] {
@@ -247,63 +248,422 @@ priv fn strip_trailing_comma(s: str) -> str {
     if t.ends_with(",") { t[0..(t.len() - 1)].clone() } else { t }
 }
 
-priv fn wrap_caption_segment(words: Vec<SpokenWord>, opts: CaptionOptions) -> Vec<CaptionCue> {
-    if words.is_empty() { return [] }
-    let line_texts: Vec<str> = []
-    let line_starts: Vec<f64> = []
-    let line_ends: Vec<f64> = []
+priv struct Utterance {
+    speaker: str
+    start_s: f64
+    end_s: f64
+    words: Vec<SpokenWord>
+}
 
-    let cur = ""
-    let cur_start = words[0].start
-    let cur_end = words[0].end
+priv fn distinct_speakers(words: Vec<SpokenWord>) -> Vec<str> {
+    let out: Vec<str> = []
     for w in words {
-        let shown = apply_spelling(w.word, opts.spellings)
-        let candidate = if cur.is_empty() { shown.clone() } else { "$cur $shown" }
-        if !cur.is_empty() && candidate.len() > opts.max_chars {
-            line_texts.push(cur.clone())
-            line_starts.push(cur_start)
-            line_ends.push(cur_end)
-            cur = shown
-            cur_start = w.start
-            cur_end = w.end
-        } else {
-            cur = candidate
-            cur_end = w.end
+        let seen = for sp in out {
+            if ascii_eq_icase(sp, w.speaker) { break true }
+        } else { false }
+        if !seen && !w.speaker.trim().is_empty() {
+            out.push(w.speaker.clone())
         }
     }
-    if !cur.is_empty() {
-        line_texts.push(cur)
-        line_starts.push(cur_start)
-        line_ends.push(cur_end)
-    }
+    out
+}
 
-    let cues: Vec<CaptionCue> = []
-    let step = std.num.max<u64>(1, opts.max_lines)
-    let k: u64 = 0
-    while k < line_texts.len() {
-        let end_k = std.num.min<u64>(line_texts.len(), k + step)
-        let ls: Vec<str> = []
-        for idx in k..end_k {
-            let ln = line_texts[idx].clone()
-            if idx + 1 == end_k {
-                ls.push(strip_trailing_comma(ln))
-            } else {
-                ls.push(ln)
+/// Group one speaker's cleaned stream into intact sentences/pauses so another speaker's short
+/// backchannels ("Yeah.", "Nice.") never chop a sentence in half.
+priv fn speaker_utterances(stream: Vec<SpokenWord>, pause_gap_s: f64) -> Vec<Utterance> {
+    let out: Vec<Utterance> = []
+    let seg: Vec<SpokenWord> = []
+    for w in stream {
+        if !seg.is_empty() {
+            let prev = seg[seg.len() - 1]
+            let paused = (w.start - prev.end) >= pause_gap_s
+            let sentence_done = ends_sentence(prev.word)
+            if paused || sentence_done {
+                let s0 = seg[0].start
+                let s1 = seg[seg.len() - 1].end
+                let sp = seg[0].speaker.clone()
+                let taken = std.mem.take(mut seg)
+                out.push(Utterance { speaker: sp, start_s: s0, end_s: s1, words: taken })
             }
         }
-        cues.push(CaptionCue {
-            start_s: line_starts[k]
-            end_s: line_ends[end_k - 1]
+        seg.push(w.clone())
+    }
+    if !seg.is_empty() {
+        let s0 = seg[0].start
+        let s1 = seg[seg.len() - 1].end
+        let sp = seg[0].speaker.clone()
+        out.push(Utterance { speaker: sp, start_s: s0, end_s: s1, words: seg })
+    }
+    out
+}
+
+priv fn is_short_backchannel(u: Utterance) -> bool {
+    if u.words.len() > 2 || (u.end_s - u.start_s) > 1.1 { return false }
+    for w in u.words {
+        if !is_backchannel_word(norm_word(w.word)) { return false }
+    }
+    true
+}
+
+priv fn utterance_text(u: Utterance, spellings: Map<str, str>) -> str {
+    let parts: Vec<str> = []
+    for w in u.words {
+        parts.push(apply_spelling(w.word, spellings))
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn capitalize_first(s: str) -> str {
+    if s.is_empty() { return s.clone() }
+    let b0 = s.byte(0)
+    if b0 >= 97u8 && b0 <= 122u8 {
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        out.push_byte(b0 - 32u8)
+        for i in 1..s.len() { out.push_byte(s.byte(i)) }
+        return (try out.to_str()).ok() ?? s.clone()
+    }
+    s.clone()
+}
+
+/// Wrap one cue's words into at most `max_lines` visually balanced lines.
+priv fn wrap_one_cue_lines(words: Vec<SpokenWord>, opts: CaptionOptions) -> Vec<str> {
+    if words.is_empty() { return [] }
+    let shown: Vec<str> = []
+    let total_chars: u64 = 0
+    for i in 0..words.len() {
+        let w = apply_spelling(words[i].word, opts.spellings)
+        let w2 = if i == 0 { capitalize_first(w) } else { w }
+        if i > 0 { total_chars += 1 }
+        total_chars += w2.len()
+        shown.push(w2)
+    }
+    if opts.max_lines <= 1 || total_chars <= opts.max_chars {
+        let joined = strip_trailing_comma(std.text.join(shown, " "))
+        return [joined]
+    }
+    // Balance across 2 lines near `total_chars / 2` while staying <= `max_chars`.
+    let target = std.num.min<u64>(opts.max_chars, (total_chars + 1) / 2 + 2)
+    let lines: Vec<str> = []
+    let cur = ""
+    for w in shown {
+        let cand = if cur.is_empty() { w.clone() } else { "$cur $w" }
+        let limit = if lines.len() + 1 < opts.max_lines { target } else { opts.max_chars }
+        if !cur.is_empty() && cand.len() > limit && lines.len() + 1 < opts.max_lines {
+            lines.push(cur.clone())
+            cur = w.clone()
+        } else {
+            cur = cand
+        }
+    }
+    if !cur.is_empty() { lines.push(cur.clone()) }
+    if !lines.is_empty() {
+        let last_i = lines.len() - 1
+        lines[last_i] = strip_trailing_comma(lines[last_i])
+    }
+    lines
+}
+
+priv fn wrap_caption_segment(words: Vec<SpokenWord>, opts: CaptionOptions) -> Vec<CaptionCue> {
+    if words.is_empty() { return [] }
+    // Measure total rendered length so multi-cue utterances split evenly instead of leaving 1-2 word orphans.
+    let total_chars: u64 = 0
+    for i in 0..words.len() {
+        if i > 0 { total_chars += 1 }
+        total_chars += apply_spelling(words[i].word, opts.spellings).len()
+    }
+    let cue_cap = std.num.max<u64>(opts.max_chars, opts.max_chars * opts.max_lines)
+    let soft_cap = (cue_cap * 9) / 10
+    if total_chars <= cue_cap {
+        let lines = wrap_one_cue_lines(words, opts)
+        return [CaptionCue {
+            start_s: words[0].start
+            end_s: words[words.len() - 1].end
             speaker: words[0].speaker.clone()
-            lines: ls
+            lines
+        }]
+    }
+
+    let n_cues = (total_chars + soft_cap - 1) / soft_cap
+    let target_per_cue = (total_chars + n_cues - 1) / n_cues
+    let cues: Vec<CaptionCue> = []
+    let start_i: u64 = 0
+    let rem_cues = n_cues
+    while start_i < words.len() {
+        if rem_cues <= 1 || words.len() - start_i <= 4 {
+            let chunk: Vec<SpokenWord> = []
+            for j in start_i..words.len() { chunk.push(words[j].clone()) }
+            let lines = wrap_one_cue_lines(chunk, opts)
+            cues.push(CaptionCue {
+                start_s: chunk[0].start
+                end_s: chunk[chunk.len() - 1].end
+                speaker: chunk[0].speaker.clone()
+                lines
+            })
+            break
+        }
+        // Choose split index near `target_per_cue`, keeping >= 3 words for remaining cues.
+        let acc: u64 = 0
+        let best_end = start_i + 1
+        let max_end = if words.len() > 3 { words.len() - 3 } else { words.len() }
+        let idx = start_i
+        while idx < max_end {
+            let wlen = apply_spelling(words[idx].word, opts.spellings).len()
+            let next_acc = if idx == start_i { wlen } else { acc + 1 + wlen }
+            if next_acc > cue_cap && idx > start_i {
+                break
+            }
+            acc = next_acc
+            best_end = idx + 1
+            if acc >= target_per_cue {
+                // If the next word finishes a comma clause and fits, include it; otherwise stop here.
+                if idx + 1 < max_end && words[idx].word.ends_with(",") {
+                    break
+                }
+                break
+            }
+            idx += 1
+        }
+        let chunk: Vec<SpokenWord> = []
+        for j in start_i..best_end { chunk.push(words[j].clone()) }
+        let lines = wrap_one_cue_lines(chunk, opts)
+        cues.push(CaptionCue {
+            start_s: chunk[0].start
+            end_s: chunk[chunk.len() - 1].end
+            speaker: chunk[0].speaker.clone()
+            lines
         })
-        k = end_k
+        start_i = best_end
+        if rem_cues > 1 { rem_cues -= 1 }
     }
     cues
 }
 
-/// Return the caption cue displayed on screen at the moment `speaker` says `phrase`
-/// (matching the sentence-bounded 2-line wrapping logic of the approved review page).
+priv fn total_word_count(lines: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for ln in lines {
+        for tok in ln.split(" ") {
+            if !tok.trim().is_empty() { n += 1 }
+        }
+    }
+    n
+}
+
+/// Single unified caption generator for the entire diarized transcript.
+/// 1. Cleans each speaker's stream independently and builds intact sentences/pauses.
+/// 2. Keeps short overlapping backchannels ("Yeah.", "Nice.") from chopping another speaker's
+///    sentence; renders them as a dual-speaker `– <interjection>` line when space allows.
+/// 3. Merges tiny same-speaker orphan cues (`<= 2` words) when adjacent and fitting in 2 lines.
+/// 4. Enforces strict broadcast invariants: monotonically ordered, zero overlaps, and minimum
+///    readable duration up to the next cue.
+pub fn Transcript.generate_captions(t: Transcript, opts: CaptionOptions = CaptionOptions {}) -> Vec<CaptionCue> {
+    let speakers = distinct_speakers(t.words)
+    let all_utts: Vec<Utterance> = []
+    for sp in speakers {
+        let stream = t.speaker_stream(sp)
+        for u in speaker_utterances(stream, opts.pause_gap_s) {
+            all_utts.push(u.clone())
+        }
+    }
+    // Sort all utterances chronologically by start time.
+    all_utts.sort_by { a, b =>
+        if a.start_s < b.start_s { .Less }
+        else if a.start_s > b.start_s { .Greater }
+        else { .Equal }
+    }
+
+    // Separate primary utterances from short overlapping backchannels (e.g. "Yeah." while the other
+    // speaker is mid-sentence).
+    let primary: Vec<Utterance> = []
+    let interjections: Vec<Utterance> = []
+    for i in 0..all_utts.len() {
+        let u = all_utts[i]
+        let is_overlapped_bc = if is_short_backchannel(u) {
+            for j in 0..all_utts.len() {
+                if i == j { continue }
+                let other = all_utts[j]
+                if !ascii_eq_icase(other.speaker, u.speaker)
+                    && other.words.len() >= 3
+                    && u.start_s >= other.start_s - 0.15
+                    && u.end_s <= other.end_s + 0.15
+                {
+                    break true
+                }
+            } else { false }
+        } else {
+            false
+        }
+        if is_overlapped_bc {
+            interjections.push(u.clone())
+        } else {
+            primary.push(u.clone())
+        }
+    }
+
+    // Merge consecutive tiny same-speaker utterances (e.g. "Taxes." + "I did my taxes..." or short
+    // trailing fragments) when pause < 0.7s and combined length fits comfortably in one 2-line cue.
+    let merged_primary: Vec<Utterance> = []
+    for u in primary {
+        if !merged_primary.is_empty() {
+            let last_i = merged_primary.len() - 1
+            let prev_sp = merged_primary[last_i].speaker.clone()
+            let prev_end = merged_primary[last_i].end_s
+            let prev_len = merged_primary[last_i].words.len()
+            let gap = u.start_s - prev_end
+            if ascii_eq_icase(prev_sp, u.speaker)
+                && gap < 0.7
+                && (prev_len <= 2 || u.words.len() <= 2)
+                && (prev_len + u.words.len()) <= 12
+            {
+                let comb_chars = utterance_text(merged_primary[last_i], opts.spellings).len() + 1 + utterance_text(u, opts.spellings).len()
+                if comb_chars <= opts.max_chars * opts.max_lines {
+                    for w in u.words {
+                        merged_primary[last_i].words.push(w.clone())
+                    }
+                    merged_primary[last_i].end_s = std.num.max<f64>(prev_end, u.end_s)
+                    continue
+                }
+            }
+        }
+        merged_primary.push(u.clone())
+    }
+
+    // Wrap each primary utterance into balanced 2-line cues.
+    let cues: Vec<CaptionCue> = []
+    for u in merged_primary {
+        for c in wrap_caption_segment(u.words, opts) {
+            cues.push(c.clone())
+        }
+    }
+
+    // Attach non-trivial overlapping interjections (like "– Nice.") as a second speaker line on any
+    // 1-line cue they overlap, matching dual-speaker broadcast convention.
+    for bc in interjections {
+        let txt = utterance_text(bc, opts.spellings)
+        let nw = if !bc.words.is_empty() { norm_word(bc.words[0].word) } else { "" }
+        // Pure "yeah"/"mm" overlap noise during a 2-line cue is omitted; meaningful reactions attach
+        // when the active cue has a spare line.
+        if nw == "yeah" && bc.words.len() == 1 { continue }
+        for i in 0..cues.len() {
+            if cues[i].lines.len() < opts.max_lines
+                && !ascii_eq_icase(cues[i].speaker, bc.speaker)
+                && bc.start_s >= cues[i].start_s - 0.15
+                && bc.start_s <= cues[i].end_s + 0.15
+            {
+                let dashed = "– $txt"
+                if bc.start_s <= cues[i].start_s + 0.15 {
+                    let prev_ln = cues[i].lines[0].clone()
+                    cues[i].lines = [dashed, prev_ln]
+                } else {
+                    cues[i].lines.push(dashed)
+                }
+                break
+            }
+        }
+    }
+
+    // Sort cues chronologically and merge any remaining 1-2 word same-speaker cue into its neighbour
+    // if adjacent (< 0.5s gap) and fitting within `max_lines`.
+    cues.sort_by { a, b =>
+        if a.start_s < b.start_s { .Less }
+        else if a.start_s > b.start_s { .Greater }
+        else { .Equal }
+    }
+
+    let compact: Vec<CaptionCue> = []
+    for c in cues {
+        if !compact.is_empty() {
+            let li = compact.len() - 1
+            let gap = c.start_s - compact[li].end_s
+            let prev_w = total_word_count(compact[li].lines)
+            let cur_w = total_word_count(c.lines)
+            let same_sp = ascii_eq_icase(compact[li].speaker, c.speaker)
+            if same_sp
+                && gap < 0.75
+                && (prev_w <= 2 || cur_w <= 2)
+                && (compact[li].lines.len() + c.lines.len()) <= opts.max_lines
+            {
+                for ln in c.lines { compact[li].lines.push(ln.clone()) }
+                compact[li].end_s = std.num.max<f64>(compact[li].end_s, c.end_s)
+                continue
+            }
+            // Pair rapid cross-speaker exchanges (or near-simultaneous turns) as dual-speaker
+            // `– Line A` / `– Line B`, matching broadcast subtitle convention.
+            let near_simul = c.start_s - compact[li].start_s < 0.45
+            let rapid_exchange = gap < 0.35 && (prev_w <= 3 || cur_w <= 3)
+            if !same_sp
+                && (near_simul || rapid_exchange)
+                && compact[li].lines.len() == 1
+                && c.lines.len() == 1
+                && opts.max_lines >= 2
+                && !compact[li].lines[0].starts_with("– ")
+                && !c.lines[0].starts_with("– ")
+            {
+                let l0 = "– ${compact[li].lines[0]}"
+                let l1 = "– ${c.lines[0]}"
+                compact[li].lines = [l0, l1]
+                compact[li].end_s = std.num.max<f64>(compact[li].end_s, c.end_s)
+                continue
+            }
+        }
+        compact.push(c.clone())
+    }
+
+    // Final invariant pass:
+    // 1. Extend very short cues into trailing silence up to `min_duration_s`.
+    // 2. If a cue would be squeezed under 0.45s by the next cue, borrow a small amount from a long
+    //    neighbour so neither flashes illegibly.
+    // 3. Enforce strict monotonicity and ZERO overlaps (`compact[i].end_s <= compact[i+1].start_s`).
+    for i in 0..compact.len() {
+        let min_end = compact[i].start_s + opts.min_duration_s
+        if compact[i].end_s < min_end {
+            compact[i].end_s = min_end
+        }
+    }
+    for i in 0..compact.len() {
+        if i + 1 < compact.len() {
+            if compact[i + 1].start_s < compact[i].start_s + 0.06 {
+                compact[i + 1].start_s = compact[i].start_s + 0.06
+                if compact[i + 1].end_s < compact[i + 1].start_s + 0.45 {
+                    compact[i + 1].end_s = compact[i + 1].start_s + 0.45
+                }
+            }
+            let avail = compact[i + 1].start_s - compact[i].start_s
+            let next_dur = compact[i + 1].end_s - compact[i + 1].start_s
+            if avail < 0.45 && next_dur > 0.95 {
+                let borrow = std.num.min<f64>(0.45 - avail, next_dur - 0.65)
+                if borrow > 0.0 {
+                    compact[i + 1].start_s += borrow
+                }
+            }
+            if compact[i].end_s > compact[i + 1].start_s {
+                compact[i].end_s = compact[i + 1].start_s
+            }
+        }
+    }
+    compact
+}
+
+/// Find the exact caption cue active at `at_s` inside a pre-generated caption list.
+pub fn find_caption_at(cues: Vec<CaptionCue>, at_s: f64) -> Option<CaptionCue> {
+    if cues.is_empty() { return .None }
+    for c in cues {
+        if at_s >= c.start_s - 0.02 && at_s <= c.end_s + 0.02 {
+            return .Some(c.clone())
+        }
+    }
+    // Nearest cue fallback if `at_s` falls in a brief inter-cue gap.
+    let best = cues[0].clone()
+    let best_d = (best.start_s - at_s).abs()
+    for c in cues {
+        let d = (c.start_s - at_s).abs()
+        if d < best_d { best = c.clone(); best_d = d }
+    }
+    .Some(best)
+}
+
+/// Return the caption cue displayed on screen at the moment `speaker` says `phrase`.
+/// Uses the exact same unified `generate_captions` routine so phrase captions and full-track
+/// subtitles are guaranteed 100% consistent.
 pub fn Transcript.caption_for_phrase(
     t: Transcript,
     speaker: str,
@@ -313,66 +673,11 @@ pub fn Transcript.caption_for_phrase(
     near_s: Option<f64> = .None,
 ) -> CaptionCue fails { bloodshot.Error } {
     let span = t.find_phrase(speaker, phrase, after_s, near_s)?
-    let stream = t.speaker_stream(speaker)
-    let i = span.stream_start_idx
-    let j = span.stream_end_idx
-    let a = i
-    while a > 0 && !ends_sentence(stream[a - 1].word) && (stream[a].start - stream[a - 1].end) < opts.pause_gap_s && (i - a) < opts.max_words_before {
-        a -= 1
+    let cues = t.generate_captions(opts)
+    match find_caption_at(cues, span.start_s) {
+        .Some(c) => c
+        .None => CaptionCue { start_s: span.start_s, end_s: span.end_s, speaker: speaker.clone(), lines: [phrase.clone()] }
     }
-    let b = j
-    while b < stream.len() && !ends_sentence(stream[b - 1].word) && (stream[b].start - stream[b - 1].end) < opts.pause_gap_s && (b - i) < opts.max_words_after {
-        b += 1
-    }
-    let seg: Vec<SpokenWord> = []
-    for idx in a..b { seg.push(stream[idx].clone()) }
-    let cues = wrap_caption_segment(seg, opts)
-    for c in cues {
-        if span.start_s >= c.start_s - 0.001 && span.start_s <= c.end_s + 0.001 {
-            return c.clone()
-        }
-    }
-    if !cues.is_empty() { return cues[0].clone() }
-    CaptionCue { start_s: span.start_s, end_s: span.end_s, speaker: speaker.clone(), lines: [phrase.clone()] }
-}
-
-/// Generate a complete chronological caption track from the diarized transcript.
-pub fn Transcript.generate_captions(t: Transcript, opts: CaptionOptions = CaptionOptions {}) -> Vec<CaptionCue> {
-    let cleaned: Vec<SpokenWord> = []
-    for w in t.words {
-        let nw = norm_word(w.word)
-        if nw.is_empty() || is_filler(nw) { continue }
-        if !cleaned.is_empty() {
-            let last_idx = cleaned.len() - 1
-            if ascii_eq_icase(cleaned[last_idx].speaker, w.speaker)
-                && norm_word(cleaned[last_idx].word) == nw
-                && (w.start - cleaned[last_idx].end) < 1.0
-            {
-                cleaned[last_idx] = w.clone()
-                continue
-            }
-        }
-        cleaned.push(w.clone())
-    }
-    let cues: Vec<CaptionCue> = []
-    let seg: Vec<SpokenWord> = []
-    for w in cleaned {
-        if !seg.is_empty() {
-            let prev = seg[seg.len() - 1]
-            let speaker_changed = !ascii_eq_icase(prev.speaker, w.speaker)
-            let paused = (w.start - prev.end) >= opts.pause_gap_s
-            let sentence_done = ends_sentence(prev.word)
-            if speaker_changed || paused || sentence_done {
-                for c in wrap_caption_segment(seg, opts) { cues.push(c.clone()) }
-                seg.clear()
-            }
-        }
-        seg.push(w.clone())
-    }
-    if !seg.is_empty() {
-        for c in wrap_caption_segment(seg, opts) { cues.push(c.clone()) }
-    }
-    cues
 }
 
 priv fn pad2(n: u64) -> str {
@@ -400,7 +705,7 @@ pub fn format_srt(cues: Vec<CaptionCue>) -> str {
     for i in 0..cues.len() {
         let c = cues[i]
         let t0 = format_srt_time(c.start_s)
-        let t1 = format_srt_time(std.num.max<f64>(c.start_s + 0.2, c.end_s))
+        let t1 = format_srt_time(std.num.max<f64>(c.start_s + 0.04, c.end_s))
         let body = std.text.join(c.lines, "\n")
         blocks.push("${i + 1}\n$t0 --> $t1\n$body")
     }

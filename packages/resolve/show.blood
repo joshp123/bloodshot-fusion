@@ -121,6 +121,7 @@ pub struct EditPlan {
     pub media: Vec<PlannedMedia> = []
     pub generators: Vec<PlannedGenerator> = []
     pub markers: Vec<PlannedMarker> = []
+    pub warnings: Vec<str> = []
     pub subtitles_srt: str = ""
     pub total_frames: i64 = 0
 }

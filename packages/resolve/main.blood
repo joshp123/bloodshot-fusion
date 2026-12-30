@@ -192,11 +192,40 @@ priv fn cmd_sync_tweet(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.
     for l in lines { say(l) }
 }
 
+priv fn cmd_captions(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { bloodshot.Error } {
+    let words_path = if args.len() > 1 && !args[1].starts_with("--") { args[1].clone() } else { arg_value(args, "--words", "") }
+    if words_path.is_empty() { fail bloodshot.err(.Cli, "usage: bf captions <words.json> [--out <out.srt>] [--stats]") }
+    let tr = Transcript.load_json(words_path)?
+    let cues = tr.generate_captions()
+    let out_path = arg_value(args, "--out", "")
+    if !out_path.is_empty() {
+        let srt = format_srt(cues)
+        try { std.sys.write_text(out_path, srt)? } catch {
+            _ => fail bloodshot.err(.Io, "cannot write SRT to $out_path")
+        }
+    }
+    if has_flag(args, "--stats") || out_path.is_empty() {
+        let short_words: u64 = 0
+        let short_dur: u64 = 0
+        let overlaps: u64 = 0
+        for i in 0..cues.len() {
+            let wc: u64 = 0
+            for ln in cues[i].lines {
+                for tok in ln.split(" ") { if !tok.trim().is_empty() { wc += 1 } }
+            }
+            if wc <= 2 { short_words += 1 }
+            if (cues[i].end_s - cues[i].start_s) < 0.4 { short_dur += 1 }
+            if i + 1 < cues.len() && cues[i].end_s > cues[i + 1].start_s + 0.0005 { overlaps += 1 }
+        }
+        say("cues=${cues.len()} short_words(<=2)=$short_words short_dur(<0.4s)=$short_dur overlaps=$overlaps")
+    }
+}
+
 pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio
 } {
     if args.is_empty() {
-        say("usage: bf <templates|fetch|list|inspect|patch|sync-tweet> [flags]")
+        say("usage: bf <templates|fetch|captions|list|inspect|patch|sync-tweet> [flags]")
         return 1u8
     }
     let sub = args[0]
@@ -205,6 +234,8 @@ pub fn run(args: Vec<str>) -> u8 needs {
             cmd_templates(args)?
         } else if sub == "fetch" {
             cmd_fetch(args)?
+        } else if sub == "captions" {
+            cmd_captions(args)?
         } else if sub == "list" {
             say(describe_timeline()?)
         } else if sub == "inspect" {

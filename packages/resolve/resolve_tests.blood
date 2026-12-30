@@ -165,3 +165,97 @@ test "resolve: compile_moves builds multi-stop scroll, highlight, and push_in sp
     assert cm.highlight_stops.len() == 2
     assert cm.highlight_stops[0].to == 0.5 && cm.highlight_stops[1].to == 1.0
 }
+
+test "resolve: unified captions avoid overlaps and ignore mid-sentence backchannel chopping" {
+    let tr = Transcript.from_words([
+        SpokenWord { start: 1.0, end: 1.3, speaker: "HostA", word: "We", turn: 0 },
+        SpokenWord { start: 1.35, end: 1.6, speaker: "HostA", word: "built", turn: 0 },
+        SpokenWord { start: 1.65, end: 1.9, speaker: "HostA", word: "a", turn: 0 },
+        SpokenWord { start: 1.95, end: 2.1, speaker: "HostB", word: "Yeah.", turn: 1 },
+        SpokenWord { start: 2.0, end: 2.4, speaker: "HostA", word: "complete", turn: 0 },
+        SpokenWord { start: 2.45, end: 2.9, speaker: "HostA", word: "solar", turn: 0 },
+        SpokenWord { start: 2.95, end: 3.4, speaker: "HostA", word: "system.", turn: 0 },
+        SpokenWord { start: 4.5, end: 4.9, speaker: "HostB", word: "That", turn: 2 },
+        SpokenWord { start: 4.95, end: 5.3, speaker: "HostB", word: "worked", turn: 2 },
+        SpokenWord { start: 5.35, end: 5.8, speaker: "HostB", word: "great.", turn: 2 },
+    ])
+    let cues = tr.generate_captions()
+    assert cues.len() == 2
+    assert cues[0].lines[0].contains("We built a complete solar system.")
+    assert cues[0].end_s <= cues[1].start_s
+    let by_phrase = tr.caption_for_phrase("HostA", "complete solar system")?
+    assert by_phrase.lines[0] == cues[0].lines[0]
+    assert by_phrase.start_s == cues[0].start_s
+}
+
+test "resolve: Episode enforces when start time, clip-local nested when, stable IDs, strict errors, and overflow warnings" {
+    provide { std.sys.Host } {
+        let tr = Transcript.from_words([
+            SpokenWord { start: 10.0, end: 10.5, speaker: "HostA", word: "first", turn: 0 },
+            SpokenWord { start: 10.55, end: 11.0, speaker: "HostA", word: "topic", turn: 0 },
+            SpokenWord { start: 19.0, end: 19.4, speaker: "HostA", word: "zoom", turn: 0 },
+            SpokenWord { start: 19.45, end: 19.9, speaker: "HostA", word: "here", turn: 0 },
+            SpokenWord { start: 50.0, end: 50.4, speaker: "HostA", word: "later", turn: 1 },
+            SpokenWord { start: 50.45, end: 50.9, speaker: "HostA", word: "topic", turn: 1 },
+            SpokenWord { start: 51.5, end: 51.9, speaker: "HostA", word: "quick", turn: 1 },
+            SpokenWord { start: 51.95, end: 52.3, speaker: "HostA", word: "cut", turn: 1 },
+        ])
+        let pics: Map<str, str> = Map.new()
+        pics.insert("img_a", "/tmp/a.png")
+        pics.insert("img_b", "/tmp/b.png")
+        pics.insert("img_c", "/tmp/c.png")
+        pics.insert("img_d", "/tmp/d.png")
+
+        // 1. Two clips inside one `when`: nested `when` on clip 2 is timed from clip 2's start (16.0s),
+        //    so "zoom here" at 19.0s lands at rel=3.0s (frame 75), NOT 9.0s (frame 225)!
+        // 2. Separate `when` with `then: true` at 50.0s starts at 50.0s (frame 1250), NOT after clip 2!
+        // 3. `quick cut` at 51.5s trims `img_c` (which has 2 moves) -> emits overflow warning with numbers!
+        let ep = Episode.new(Show.new(design.Look {}, 25u32), tr.clone(), EpisodeAssets { pictures: pics.clone() })
+        ep.when("HostA", "first topic") { s =>
+            s.show(thing_picture("img_a"))
+            s.animate(thing_picture("img_b"), Put { then: true }) { t =>
+                t.when("HostA", "zoom here") { t => t.push_in(tweet.PlaceSpec.words("target")) }
+            }
+        }?
+        ep.when("HostA", "later topic") { s =>
+            s.animate(thing_picture("img_c"), Put { then: true }) { t =>
+                t.push_in(tweet.PlaceSpec.words("one"))
+                t.highlight(tweet.PlaceSpec.words("two"))
+                t.scroll_to(.Undecided)
+            }
+        }?
+        ep.when("HostA", "quick cut") { s =>
+            s.show(thing_picture("img_d"), Put { then: true })
+        }?
+        let plan = (move ep).finish()
+        assert plan.generators.len() == 4
+        // Clip 2 (`img_b`) follows `img_a` (6s -> starts at 16s = frame 400); push_in at 19s -> local frame 75!
+        assert plan.generators[1].at_frame == 400
+        assert plan.generators[1].splines_json.contains("[75,0")
+        // Clip 3 (`img_c`) opens its own `when` at 50s (frame 1250) even with `then: true`!
+        assert plan.generators[2].at_frame == 1250
+        assert plan.generators[2].transition.is_none()
+        // Clip 4 (`img_d`) starts at 51.5s (frame 1288) while `img_c` is still up -> trims `img_c` and warns!
+        assert plan.generators[3].at_frame == 1288
+        assert plan.generators[2].duration_frames == 38
+        assert plan.warnings.len() == 2
+        assert plan.warnings[0].contains("undecided")
+        assert plan.warnings[1].contains("moves overflow")
+
+        // 4. Stable IDs: building WITHOUT `first topic` gives `later topic` the EXACT same clip ID!
+        let ep2 = Episode.new(Show.new(design.Look {}, 25u32), tr.clone(), EpisodeAssets { pictures: pics.clone() })
+        ep2.when("HostA", "later topic") { s =>
+            s.show(thing_picture("img_c"))
+        }?
+        let plan2 = (move ep2).finish()
+        assert plan2.generators[0].id == plan.generators[2].id
+
+        // 5. Missing assets & unsupported things fail loudly (never dropped silently)!
+        let ep3 = Episode.new(Show.new(design.Look {}, 25u32), tr.clone(), EpisodeAssets { pictures: pics })
+        let missing_res: Result<(), bloodshot.Error> = try {
+            ep3.when("HostA", "later topic") { s => s.show(thing_picture("does_not_exist")) }?
+            .Ok(())
+        } catch { e => .Err(e) }
+        assert missing_res.is_err()
+    }
+}

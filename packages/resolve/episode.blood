@@ -2,6 +2,20 @@
 /// Compiles human-readable episode scripts (`when(speaker, "...")`, `show(...)`, `animate(...)`,
 /// `scroll_to(place)`, `highlight(place)`, `push_in(place)`) into trim-safe `EditPlan` clips
 /// driven by the diarized word-level `Transcript` and Resolve Fusion `BezierSpline` keyframes.
+///
+/// Key invariants:
+/// 1. Every `when(speaker, phrase)` starts its first thing at the exact spoken phrase timestamp.
+///    `then: true` adds a `BF Scroll Reveal` transition if the previous clip on that track is still
+///    up at that moment (and follows sequentially for multiple items inside the SAME `when`).
+/// 2. Nested `t.when(...)` moves are timed relative to THAT clip's actual start frame (not the
+///    enclosing `ep.when` if an earlier clip ran first inside the same `when`).
+/// 3. Clip IDs are content-addressed from `(moment, thing)` — never global counters — so adding,
+///    removing, or reordering blocks never renames later clips or breaks Resolve sync/trims.
+/// 4. Missing assets, unsupported things, or unknown names inside `several(...)` fail loudly with
+///    the block label and missing name. `.Undecided` moves place the graphic, skip the move, and
+///    record a plain warning in `EditPlan.warnings`.
+/// 5. When a subsequent clip starts before the previous clip's compiled moves finish, an explicit
+///    overflow warning with exact durations is recorded in `EditPlan.warnings`.
 namespace resolve
 
 @derive(Copy, Eq)
@@ -80,12 +94,13 @@ pub fn thing_several(move things: Vec<Thing>, arrange: Arrange = Arrange {}) -> 
     .Several { things: move things, arrange }
 }
 
-/// Asset lookup table mapping short names (e.g. `"hero_post"`) to URLs/IDs or file paths.
+/// Asset lookup table mapping short names (e.g. `"hero_post"`) to URLs/IDs, file paths, or data specs.
 pub struct EpisodeAssets {
     pub tweets: Map<str, str> = Map.new()
     pub pictures: Map<str, str> = Map.new()
     pub clips: Map<str, str> = Map.new()
     pub pages: Map<str, str> = Map.new()
+    pub charts: Map<str, str> = Map.new()
 }
 
 /// Default animation timing policy for unpinned and spoken-word-pinned moves.
@@ -107,12 +122,15 @@ pub enum MoveAction {
 }
 
 /// Collects moves inside `Moment.animate(...)`, resolving inner `when(speaker, said)` against the
-/// diarized transcript relative to the enclosing clip's start timestamp.
+/// diarized transcript relative to THAT clip's actual start timestamp.
 pub struct MoveTrack {
     pub transcript: Transcript
     pub clip_start_s: f64
     pub timing: MoveTiming
+    pub block_label: str = ""
+    pub thing_label: str = ""
     pub actions: Vec<MoveAction> = []
+    pub warnings: Vec<str> = []
     pub pinned_word_frames: Vec<i64> = []
     pub fps: u32 = 25u32
     priv seq_cursor_s: f64
@@ -140,24 +158,33 @@ priv fn MoveTrack.next_offset(mut t: MoveTrack, dur_s: f64) -> (f64, bool) {
 }
 
 pub fn MoveTrack.scroll_to(mut t: MoveTrack, to: tweet.PlaceSpec) {
-    if to is .Undecided { return }
+    if to is .Undecided {
+        t.warnings.push("undecided move [${t.block_label}]: skipped scroll_to(.Undecided) on ${t.thing_label}")
+        return
+    }
     let (off, pinned) = t.next_offset(t.timing.scroll_duration_s)
     t.actions.push(.ScrollTo { place: to.clone(), offset_s: off, pinned })
 }
 
 pub fn MoveTrack.highlight(mut t: MoveTrack, what: tweet.PlaceSpec) {
-    if what is .Undecided { return }
+    if what is .Undecided {
+        t.warnings.push("undecided move [${t.block_label}]: skipped highlight(.Undecided) on ${t.thing_label}")
+        return
+    }
     let (off, pinned) = t.next_offset(t.timing.highlight_duration_s)
     t.actions.push(.Highlight { place: what.clone(), offset_s: off, pinned })
 }
 
 pub fn MoveTrack.push_in(mut t: MoveTrack, to: tweet.PlaceSpec) {
-    if to is .Undecided { return }
+    if to is .Undecided {
+        t.warnings.push("undecided move [${t.block_label}]: skipped push_in(.Undecided) on ${t.thing_label}")
+        return
+    }
     let (off, pinned) = t.next_offset(t.timing.push_in_duration_s)
     t.actions.push(.PushIn { place: to.clone(), offset_s: off, pinned })
 }
 
-/// Pin nested moves to a spoken phrase inside the clip.
+/// Pin nested moves to a spoken phrase inside THIS clip (timed from `t.clip_start_s`).
 pub fn MoveTrack.when(mut t: MoveTrack, speaker: str, said: str, body: (mut MoveTrack) -> ()) {
     let found: Result<SpokenSpan, str> = try {
         .Ok(t.transcript.find_phrase(speaker, said, t.clip_start_s, .None)?)
@@ -166,9 +193,15 @@ pub fn MoveTrack.when(mut t: MoveTrack, speaker: str, said: str, body: (mut Move
     }
     match found {
         .Err(msg) => {
-            if t.error.is_none() { t.error = .Some(msg) }
+            if t.error.is_none() { t.error = .Some("[${t.block_label}] $msg") }
         }
         .Ok(span) => {
+            if span.start_s < t.clip_start_s - 0.05 {
+                if t.error.is_none() {
+                    t.error = .Some("[${t.block_label}] nested when($speaker, \"$said\") at ${span.start_s}s occurs before ${t.thing_label} starts at ${t.clip_start_s}s")
+                }
+                return
+            }
             let rel = std.num.max<f64>(0.0, span.start_s - t.clip_start_s)
             t.pinned_word_frames.push((span.start_s * t.fps.to_f64() + 0.5).to_i64())
             let prev_pin = t.active_pin_s
@@ -189,6 +222,8 @@ pub struct CompiledMoves {
     pub highlight_stops: Vec<Cue>
     pub push_in_target: str
     pub push_in_stops: Vec<Cue>
+    pub move_count: u64
+    pub moves_end_s: f64
     pub min_duration_s: f64
 }
 
@@ -268,8 +303,21 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
         highlight_stops
         push_in_target
         push_in_stops
+        move_count: actions.len()
+        moves_end_s: max_end_s
         min_duration_s: min_dur
     }
+}
+
+priv struct ClipTimingMeta {
+    pub id: str
+    pub name: str
+    pub track: u32
+    pub at_frame: i64
+    pub duration_frames: i64
+    pub move_count: u64
+    pub moves_end_s: f64
+    pub block_label: str
 }
 
 /// Top-level spoken-word-driven episode builder wrapping `Show` + `Transcript` + `EpisodeAssets`.
@@ -279,11 +327,13 @@ pub struct Episode {
     pub assets: EpisodeAssets
     pub timing: MoveTiming = MoveTiming {}
     pub cursor_s: f64 = 0.0
-    pub clip_seq: u64 = 0
-    pub last_clip_id: str = ""
     pub track: u32 = 2u32
     /// Optional explicit timeline origin offset subtracted from transcript timestamps (e.g. for excerpts).
     pub origin_s: f64 = 0.0
+    /// Plain warnings emitted for `.Undecided` moves and moves that overflow before the next clip.
+    pub warnings: Vec<str> = []
+    priv used_ids: Map<str, u64> = Map.new()
+    priv clip_meta: Vec<ClipTimingMeta> = []
 }
 
 pub fn Episode.new(
@@ -301,7 +351,136 @@ pub struct Moment {
     pub moment_s: f64
     pub speaker: str
     pub said: str
+    pub label: str
+    /// Actual start timestamp (in transcript seconds) for the next sequential clip inside this `when`.
+    pub next_clip_s: f64
+    /// Number of non-overlay clips already placed inside THIS `when` block.
+    pub placed_in_moment: u64 = 0
+    /// ID of the most recent non-overlay clip placed inside THIS `when` block.
+    pub last_in_moment_id: str = ""
+    /// Duration (seconds) of the underlying clip when placing an `over: .LastThing` overlay.
+    pub last_in_moment_dur_s: f64 = 0.0
     priv error: Option<str> = .None
+}
+
+@overflow(wrap)
+priv fn stable_hash_hex6(s: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let bs = std.bytes.of_str(s)
+    for i in 0..bs.len() {
+        h = (h ^ bs[i].to_u64()) * 1099511628211u64
+    }
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(6)
+    for shift in 0..6 {
+        let nib = ((h >> ((5 - shift) * 4)) & 15u64)
+        out.push_byte(digits.byte(nib))
+    }
+    (try out.to_str()).ok() ?? "000000"
+}
+
+priv fn slugify(s: str, max_len: u64 = 24) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(s.len(), max_len))
+    let prev_sep = true
+    for i in 0..s.len() {
+        if out.len() >= max_len { break }
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+            prev_sep = false
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push_byte(b)
+            prev_sep = false
+        } else if !prev_sep {
+            out.push_byte(95u8)
+            prev_sep = true
+        }
+    }
+    let res = (try out.to_str()).ok() ?? "item"
+    let trimmed = if res.ends_with("_") { res[0..(res.len() - 1)].clone() } else { res }
+    if trimmed.is_empty() { "item" } else { trimmed }
+}
+
+priv fn thing_tag(thing: Thing) -> (str, str) {
+    match thing {
+        .Tweet { name, .. } => ("tw", name.clone())
+        .Page { name } => ("pg", name.clone())
+        .Picture { name } => ("pic", name.clone())
+        .Clip { name } => ("clip", name.clone())
+        .Chart { name, .. } => ("ch", name.clone())
+        .Prompt { words } => ("pr", words.clone())
+        .Text { head, .. } => ("txt", head.clone())
+        .Several { things, .. } => {
+            if !things.is_empty() {
+                let (_, first_name) = thing_tag(things[0])
+                ("sev", first_name)
+            } else {
+                ("sev", "empty")
+            }
+        }
+    }
+}
+
+/// Content-addressed clip ID derived from `(speaker, said, thing_kind, thing_name)`.
+/// Invariant when other blocks are inserted, removed, or reordered.
+priv fn Moment.stable_id(mut m: Moment, thing: Thing) -> str {
+    let (kind, raw_name) = thing_tag(thing)
+    let mom_hash = stable_hash_hex6("${m.speaker}|${m.said}")
+    let base = "${kind}.${slugify(raw_name, 28)}.$mom_hash"
+    let prev_n = m.ep.used_ids.lookup(base) ?? 0
+    m.ep.used_ids.insert(base.clone(), prev_n + 1)
+    if prev_n == 0 { base } else { "${base}_${prev_n + 1}" }
+}
+
+/// Validate that every asset referenced by `thing` (including children inside `Several`) exists in
+/// `EpisodeAssets`. Fails loudly with block label and missing name if anything is unknown.
+priv fn validate_thing_assets(assets: EpisodeAssets, block_label: str, thing: Thing) fails { bloodshot.Error } {
+    match thing {
+        .Tweet { name, .. } => {
+            let direct_ok = name.starts_with("http://") || name.starts_with("https://") || name.ends_with(".json")
+            if !direct_ok && !assets.tweets.contains(name) {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: unknown tweet '$name' (not in EpisodeAssets.tweets)")
+            }
+        }
+        .Picture { name } => {
+            if !assets.pictures.contains(name) {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: unknown picture '$name' (not in EpisodeAssets.pictures)")
+            }
+        }
+        .Clip { name } => {
+            if !assets.clips.contains(name) {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: unknown clip '$name' (not in EpisodeAssets.clips)")
+            }
+        }
+        .Page { name } => {
+            if !assets.pages.contains(name) {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: unknown page '$name' (not in EpisodeAssets.pages)")
+            }
+        }
+        .Chart { name, .. } => {
+            if !assets.charts.contains(name) {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: unknown chart '$name' (not in EpisodeAssets.charts)")
+            }
+        }
+        .Prompt { words } => {
+            if words.trim().is_empty() {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: prompt() requires non-empty text")
+            }
+        }
+        .Text { head, .. } => {
+            if head.trim().is_empty() {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: text() requires non-empty heading")
+            }
+        }
+        .Several { things, .. } => {
+            if things.is_empty() {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: several() requires at least one item")
+            }
+            for child in things {
+                validate_thing_assets(assets, block_label, child)?
+            }
+        }
+    }
 }
 
 /// Start a block at the exact word-level timestamp when `speaker` says `said`.
@@ -315,13 +494,21 @@ pub fn Episode.when(
         _ => ep.transcript.find_phrase(speaker, said, 0.0, .None)?
     }
     ep.cursor_s = span.start_s
+    let label = "when $speaker \"$said\""
 
     let moved_ep = std.mem.replace(mut ep, Episode {
         show: Show.new(design.Look {}, 25u32)
         transcript: Transcript { words: [] }
         assets: EpisodeAssets {}
     })
-    let m = Moment { ep: move moved_ep, moment_s: span.start_s, speaker: speaker.clone(), said: said.clone() }
+    let m = Moment {
+        ep: move moved_ep
+        moment_s: span.start_s
+        speaker: speaker.clone()
+        said: said.clone()
+        label
+        next_clip_s: span.start_s
+    }
     body(mut m)
     let err = m.error.clone()
     ep = move m.ep
@@ -330,9 +517,61 @@ pub fn Episode.when(
     }
 }
 
-priv fn Moment.next_id(mut m: Moment, prefix: str, name: str) -> str {
-    m.ep.clip_seq += 1
-    "${prefix}_${m.ep.clip_seq}_$name"
+/// Actual transcript-clock start timestamp for the next placement inside `m`.
+priv fn Moment.effective_start_s(m: Moment, put: Put) -> f64 {
+    if put.over == .LastThing {
+        m.moment_s
+    } else if m.placed_in_moment > 0 {
+        m.next_clip_s
+    } else {
+        m.moment_s
+    }
+}
+
+/// Check previous clip on `target_track` when starting a new clip at `at_frame`.
+/// - If `prev` is still up at `at_frame` (`prev_end >= at_frame`): trims `prev` cleanly at `at_frame`,
+///   records an overflow warning with exact numbers if `prev`'s moves don't fit in the trimmed window,
+///   and returns `true` (previous clip IS still up, so `then: true` may attach `BF Scroll Reveal`).
+/// - Otherwise returns `false` (no previous clip still up at `at_frame`).
+priv fn Episode.prepare_track_slot(
+    mut ep: Episode,
+    target_track: u32,
+    at_frame: i64,
+    next_label: str,
+) -> bool {
+    let fps_f = ep.show.fps.to_f64()
+    let prev_still_up = false
+    for i in 0..ep.show.generators.len() {
+        let g_track = ep.show.generators[i].track
+        let g_at = ep.show.generators[i].at_frame
+        let g_dur = ep.show.generators[i].duration_frames
+        let g_end = g_at + g_dur
+        if g_track == target_track && g_at < at_frame && g_end >= at_frame {
+            prev_still_up = true
+            let new_dur = std.num.max<i64>(1, at_frame - g_at)
+            if new_dur < g_dur {
+                let g_id = ep.show.generators[i].id.clone()
+                ep.show.generators[i].duration_frames = new_dur
+                ep.show.update_clip_end(g_id, at_frame)
+                // Check whether compiled moves on `g_id` overflow the trimmed window.
+                for mi in 0..ep.clip_meta.len() {
+                    if ep.clip_meta[mi].id == g_id {
+                        let avail_s = new_dur.to_f64() / fps_f
+                        let need_s = ep.clip_meta[mi].moves_end_s
+                        let mcount = ep.clip_meta[mi].move_count
+                        let mname = ep.clip_meta[mi].name.clone()
+                        let mblk = ep.clip_meta[mi].block_label.clone()
+                        ep.clip_meta[mi].duration_frames = new_dur
+                        if mcount > 0 && need_s > avail_s + 0.04 {
+                            ep.warnings.push("moves overflow [$mblk]: '$mname' ($g_id) has $mcount move(s) needing ${need_s}s, but only ${avail_s}s available before [$next_label]")
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+    prev_still_up
 }
 
 priv fn Moment.place_thing(
@@ -341,24 +580,26 @@ priv fn Moment.place_thing(
     put: Put,
     compiled: Option<CompiledMoves>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
-    let tl_s = std.num.max<f64>(0.0, m.moment_s - m.ep.origin_s)
+    validate_thing_assets(m.ep.assets, m.label, thing)?
+
+    let clip_start_s = m.effective_start_s(put)
+    let tl_s = std.num.max<f64>(0.0, clip_start_s - m.ep.origin_s)
     let at_frame = (tl_s * m.ep.show.fps.to_f64() + 0.5).to_i64()
     let target_track = if put.over == .LastThing { m.ep.track + 1u32 } else { m.ep.track }
-    if !put.then && !m.ep.show.generators.is_empty() {
-        let last_idx = m.ep.show.generators.len() - 1
-        let prev_track = m.ep.show.generators[last_idx].track
-        let prev_at = m.ep.show.generators[last_idx].at_frame
-        let prev_dur = m.ep.show.generators[last_idx].duration_frames
-        let prev_id = m.ep.show.generators[last_idx].id.clone()
-        if prev_track == target_track && prev_at < at_frame && (prev_at + prev_dur) > at_frame {
-            m.ep.show.generators[last_idx].duration_frames = std.num.max<i64>(1, at_frame - prev_at)
-            m.ep.show.update_clip_end(prev_id, at_frame)
-        }
-    }
-    let at = if put.then && !m.ep.last_clip_id.is_empty() {
-        At.after(m.ep.last_clip_id)
+
+    let is_followup_in_same_when = put.over != .LastThing && m.placed_in_moment > 0
+    let prev_still_up = if is_followup_in_same_when {
+        true
+    } else if put.over != .LastThing {
+        m.ep.prepare_track_slot(target_track, at_frame, m.label)
     } else {
-        At.seconds(tl_s)
+        false
+    }
+
+    let at = if is_followup_in_same_when && !m.last_in_moment_id.is_empty() {
+        At.after(m.last_in_moment_id)
+    } else {
+        At.frame(at_frame)
     }
     let backdrop: Option<design.Backdrop> = match put.over {
         .Camera => .Some(.Clear)
@@ -367,25 +608,33 @@ priv fn Moment.place_thing(
     }
     let dur_s = match compiled {
         .Some(cm) => cm.min_duration_s
-        .None => m.ep.timing.default_clip_s
+        .None => if put.over == .LastThing && m.last_in_moment_dur_s > 0.0 {
+            m.last_in_moment_dur_s
+        } else {
+            m.ep.timing.default_clip_s
+        }
     }
+    let (move_count, moves_end_s): (u64, f64) = match compiled {
+        .Some(cm) => (cm.move_count, cm.moves_end_s)
+        .None => (0, 0.0)
+    }
+    let id = m.stable_id(thing)
 
     match thing {
         .Tweet { name, look } => {
             let url = m.ep.assets.tweets.lookup(name) ?? name.clone()
-            let id = m.next_id("tw", name)
             let (sc_target, sc_stops, hl_phrase, hl_stops, pi_target, pi_stops): (str, Vec<Cue>, str, Vec<Cue>, str, Vec<Cue>) = match compiled {
                 .Some(cm) => (cm.scroll_target.clone(), cm.scroll_stops.clone(), cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.push_in_target.clone(), cm.push_in_stops.clone())
                 .None => ("", [], "", [], "", [])
             }
-            let transition = if put.then && !m.ep.last_clip_id.is_empty() { "BF Scroll Reveal" } else { "" }
+            let transition = if put.then && prev_still_up { "BF Scroll Reveal" } else { "" }
             m.ep.show.tweet(TweetPlacement {
                 id: id.clone()
                 name: name.clone()
                 url
                 at
                 seconds: dur_s
-                track: if put.over == .LastThing { m.ep.track + 1u32 } else { m.ep.track }
+                track: target_track
                 backdrop
                 include_quoted_tweet: look.quoted_tweet
                 full_quote: true
@@ -400,11 +649,20 @@ priv fn Moment.place_thing(
                 transition
                 enforce_reading_pace: false
             })?
-            m.ep.last_clip_id = id
+            let dur_f = (dur_s * m.ep.show.fps.to_f64() + 0.5).to_i64()
+            m.ep.clip_meta.push(ClipTimingMeta {
+                id: id.clone(), name: name.clone(), track: target_track,
+                at_frame, duration_frames: dur_f, move_count, moves_end_s, block_label: m.label.clone()
+            })
+            if put.over != .LastThing {
+                m.placed_in_moment += 1
+                m.last_in_moment_id = id
+                m.last_in_moment_dur_s = dur_s
+                m.next_clip_s = clip_start_s + dur_s
+            }
         }
         .Picture { name } => {
-            let img = m.ep.assets.pictures.lookup(name) ?? name.clone()
-            let id = m.next_id("pic", name)
+            let img = m.ep.assets.pictures.lookup(name) ?? fail bloodshot.err(.InvalidInput, "[${m.label}]: unknown picture '$name'")
             let (hl_phrase, hl_stops, pi_target, pi_stops): (str, Vec<Cue>, str, Vec<Cue>) = match compiled {
                 .Some(cm) => (cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.push_in_target.clone(), cm.push_in_stops.clone())
                 .None => ("", [], "", [])
@@ -415,45 +673,74 @@ priv fn Moment.place_thing(
                 image: img
                 at
                 seconds: dur_s
-                track: if put.over == .LastThing { m.ep.track + 1u32 } else { m.ep.track }
+                track: target_track
                 highlight_phrase: hl_phrase
                 highlight_stops: hl_stops
                 push_in_target: pi_target
                 push_in_stops: pi_stops
             })?
-            m.ep.last_clip_id = id
+            let dur_f = (dur_s * m.ep.show.fps.to_f64() + 0.5).to_i64()
+            m.ep.clip_meta.push(ClipTimingMeta {
+                id: id.clone(), name: name.clone(), track: target_track,
+                at_frame, duration_frames: dur_f, move_count, moves_end_s, block_label: m.label.clone()
+            })
+            if put.over != .LastThing {
+                m.placed_in_moment += 1
+                m.last_in_moment_id = id
+                m.last_in_moment_dur_s = dur_s
+                m.next_clip_s = clip_start_s + dur_s
+            }
         }
         .Clip { name } => {
-            let path = m.ep.assets.clips.lookup(name) ?? name.clone()
-            let id = m.next_id("clip", name)
+            let path = m.ep.assets.clips.lookup(name) ?? fail bloodshot.err(.InvalidInput, "[${m.label}]: unknown clip '$name'")
             m.ep.show.media(MediaPlacement {
                 id: id.clone()
                 name: name.clone()
                 path
                 at
                 seconds: dur_s
-                track: m.ep.track
+                track: target_track
             })?
-            m.ep.last_clip_id = id
+            if put.over != .LastThing {
+                m.placed_in_moment += 1
+                m.last_in_moment_id = id
+                m.last_in_moment_dur_s = dur_s
+                m.next_clip_s = clip_start_s + dur_s
+            }
         }
         .Text { head, rest } => {
-            let id = m.next_id("txt", "note")
             let pos_x: f32 = match put.at { .Left => -480.0, .Right => 480.0, _ => 0.0 }
             let pos_y: f32 = match put.at { .Top => -340.0, _ => -220.0 }
+            let note_track = if put.over == .LastThing || put.over == .Camera { m.ep.track + 1u32 } else { m.ep.track }
             m.ep.show.note(NotePlacement {
                 id: id.clone()
                 name: head.clone()
                 at
                 seconds: dur_s
-                track: if put.over == .LastThing || put.over == .Camera { m.ep.track + 1u32 } else { m.ep.track }
+                track: note_track
                 text: head.clone()
                 subtext: rest.clone()
                 pos_x
                 pos_y
             })?
+            if put.over != .LastThing && put.over != .Camera {
+                m.placed_in_moment += 1
+                m.last_in_moment_id = id
+                m.last_in_moment_dur_s = dur_s
+                m.next_clip_s = clip_start_s + dur_s
+            }
         }
-        _ => {
-            // Extension point for later primitives (`Page`, `Chart`, `Prompt`, `Several`).
+        .Page { name } => {
+            fail bloodshot.err(.InvalidInput, "[${m.label}]: unsupported thing page('$name') on this branch (requires episode-layout merge)")
+        }
+        .Chart { name, .. } => {
+            fail bloodshot.err(.InvalidInput, "[${m.label}]: unsupported thing chart('$name') on this branch (requires episode-words merge)")
+        }
+        .Prompt { words } => {
+            fail bloodshot.err(.InvalidInput, "[${m.label}]: unsupported thing prompt('$words') on this branch (requires episode-words merge)")
+        }
+        .Several { things, .. } => {
+            fail bloodshot.err(.InvalidInput, "[${m.label}]: unsupported thing several(${things.len()} items) on this branch (requires episode-layout merge)")
         }
     }
 }
@@ -468,14 +755,19 @@ pub fn Moment.show(mut m: Moment, move thing: Thing, put: Put = Put {})
 pub fn Moment.animate(mut m: Moment, move thing: Thing, put: Put = Put {}, moves: (mut MoveTrack) -> ())
     needs { std.sys.Fs, std.sys.Process, std.sys.Env }
 {
+    let (kind, raw_name) = thing_tag(thing)
+    let clip_start_s = m.effective_start_s(put)
     let mt = MoveTrack {
         transcript: m.ep.transcript.clone()
-        clip_start_s: m.moment_s
+        clip_start_s
         timing: m.ep.timing
+        block_label: m.label.clone()
+        thing_label: "$kind('$raw_name')"
         fps: m.ep.show.fps
         seq_cursor_s: m.ep.timing.lead_in_s
     }
     moves(mut mt)
+    for w in mt.warnings { m.ep.warnings.push(w.clone()) }
     if mt.error is .Some(msg) {
         if m.error.is_none() { m.error = .Some(msg) }
         return
@@ -486,5 +778,6 @@ pub fn Moment.animate(mut m: Moment, move thing: Thing, put: Put = Put {}, moves
 }
 
 pub fn Episode.finish(move ep: Episode) -> EditPlan {
-    (move ep.show).finish()
+    let plan = (move ep.show).finish()
+    EditPlan { warnings: ep.warnings, ..plan }
 }
