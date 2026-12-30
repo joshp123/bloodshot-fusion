@@ -11,6 +11,7 @@ pub struct CardRig {
     pub pin_author: bool
     pub highlight_progress: f32
     pub push_in: f32 = 0.0
+    pub arrow_progress: f32 = 0.0
     pub ground: Option<ui.Color>
 }
 
@@ -18,7 +19,7 @@ impl bloodshot.Painter for CardRig {
     fn draw(rig: CardRig, _sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         let root = v.style(ui.Style { bg: rig.ground })
         v.stack("frame", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            rig.ready.draw(rig.icons, rig.scroll, rig.scroll_vel, rig.pin_author, rig.highlight_progress, rig.push_in, mut stage, mut v)
+            rig.ready.draw(rig.icons, rig.scroll, rig.scroll_vel, rig.pin_author, rig.highlight_progress, rig.push_in, mut stage, mut v, rig.arrow_progress)
         }
     }
 }
@@ -28,6 +29,8 @@ priv linear struct TweetSession {
     spec: bloodshot.CanvasSpec
     tl: bloodshot.CompiledTimeline
     fonts: Vec<bloodshot.FontSpec>
+    fonts_dir: str
+    display_font: str
     images: Vec<bloodshot.ImageSpec>
     post: tweet.Post
     icons: tweet.Icons
@@ -98,7 +101,7 @@ priv fn open_tweet_session(
     let seq = bloodshot.Seq.new()
     seq.seek(bloodshot.sec(1.0))
     let tl = seq.compile_timeline()?
-    let fonts = chirp_fonts(fonts_dir)
+    let fonts = register_design_fonts(fonts_dir, "")?
     let images = shelf.images.clone()
     let scene = bloodshot.Scene<CardRig> {
         title: "BF Tweet"
@@ -117,6 +120,8 @@ priv fn open_tweet_session(
         spec
         tl
         fonts
+        fonts_dir: fonts_dir.clone()
+        display_font: ""
         images
         post
         icons: assets.icons
@@ -137,6 +142,8 @@ priv fn card_layout_eq(a: TweetCard, b: TweetCard) -> bool {
         && a.corners == b.corners
         && a.theme == b.theme
         && a.paper_color == b.paper_color
+        && a.accent_color == b.accent_color
+        && a.display_font == b.display_font
         && a.shadow_radius == b.shadow_radius
         && a.backdrop_mode == b.backdrop_mode
         && a.backdrop_color == b.backdrop_color
@@ -153,6 +160,13 @@ priv fn card_layout_eq(a: TweetCard, b: TweetCard) -> bool {
         && a.push_in_target == b.push_in_target
         && a.highlight_phrase == b.highlight_phrase
         && a.highlight_color == b.highlight_color
+        && a.arrow_label == b.arrow_label
+        && a.arrow_target == b.arrow_target
+        && a.arrow_nudge_x == b.arrow_nudge_x
+        && a.arrow_nudge_y == b.arrow_nudge_y
+        && a.arrow_pos_x == b.arrow_pos_x
+        && a.arrow_pos_y == b.arrow_pos_y
+        && a.arrow_bend == b.arrow_bend
 }
 
 pub fn stock_tweet_open(
@@ -194,7 +208,7 @@ priv fn render_tweet_inner(
     gpu_mode: bool,
     dst_mtl_tex: u64,
     mut pixels: [u8],
-) -> i32 needs { std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } {
+) -> i32 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } {
     let taken = match std.hot.try_box_take<TweetSession>(handle) {
         .Some(s) => move s
         .None => {
@@ -203,10 +217,12 @@ priv fn render_tweet_inner(
         }
     }
     let TweetSession {
-        reader, spec, tl, fonts, images, post, icons, posts_dir, backdrop_image, last_card, ready, size_changes,
+        reader, spec, tl, fonts, fonts_dir, display_font, images, post, icons, posts_dir, backdrop_image, last_card, ready, size_changes,
     } = move taken
 
     let mut_reader = move reader
+    let mut_fonts = move fonts
+    let mut_display_font = move display_font
     let mut_images = move images
     let mut_last = move last_card
     let mut_ready = move ready
@@ -230,6 +246,13 @@ priv fn render_tweet_inner(
             let q_size = (card.text_size * 2.0 + 0.5).floor() * 0.5
             let q_card = TweetCard { text_size: q_size, ..card }
             let need_reopen = false
+            if !q_card.display_font.is_empty() && q_card.display_font != mut_display_font {
+                if (try register_design_fonts(fonts_dir, q_card.display_font)).ok() is .Some(new_fonts) {
+                    mut_fonts = new_fonts
+                    mut_display_font = q_card.display_font.clone()
+                    need_reopen = true
+                }
+            }
             if !card_layout_eq(q_card, mut_last) {
                 if q_card.text_size != mut_last.text_size {
                     mut_size_changes += 1u32
@@ -269,7 +292,7 @@ priv fn render_tweet_inner(
                 auto_glide: true
                 audio: []
                 images: mut_images.clone()
-                fonts: fonts.clone()
+                fonts: mut_fonts.clone()
                 camera: eff_cam
                 rig: CardRig {
                     ready: mut_ready.clone()
@@ -279,6 +302,7 @@ priv fn render_tweet_inner(
                     pin_author: q_card.pin_author
                     highlight_progress: q_card.highlight_progress
                     push_in: q_card.push_in
+                    arrow_progress: q_card.arrow_progress
                     ground
                 }
             }
@@ -321,7 +345,7 @@ priv fn render_tweet_inner(
 
     let put_back = TweetSession {
         reader: move mut_reader
-        spec, tl, fonts, images: move mut_images, post, icons, posts_dir, backdrop_image
+        spec, tl, fonts: move mut_fonts, fonts_dir, display_font: move mut_display_font, images: move mut_images, post, icons, posts_dir, backdrop_image
         last_card: move mut_last
         ready: move mut_ready
         size_changes: mut_size_changes

@@ -19,6 +19,8 @@ pub struct TweetCard {
     /// Theme index (0=Light, 1=Warm, 2=Dark) + optional hex paper override.
     pub theme: i32 = 0i32
     pub paper_color: str = ""
+    pub accent_color: str = ""
+    pub display_font: str = ""
     pub shadow_radius: f32 = 18.0
     /// Transparent by default (`Clear`); show or Inspector can override with `Color` or `Image`.
     pub backdrop_mode: BackdropMode = .Clear
@@ -56,6 +58,18 @@ pub struct TweetCard {
     pub highlight_progress: f32 = 1.0
     /// Optional `#RRGGBB` highlight colour override (defaults to soft warm yellow).
     pub highlight_color: str = ""
+    /// Optional curved arrow callout pointing at words/place inside the tweet or its picture.
+    pub arrow_label: str = ""
+    pub arrow_target: str = ""
+    pub arrow_progress: f32 = 0.0
+    /// Target offset as fraction of picture width/height so nudges stay locked across `push_in`.
+    pub arrow_nudge_x: f32 = 0.0
+    pub arrow_nudge_y: f32 = 0.0
+    /// Optional label box X/Y offset from automatic placement in 1080p logical px.
+    pub arrow_pos_x: f32 = 0.0
+    pub arrow_pos_y: f32 = 0.0
+    /// Quadratic curve bend (`0.0` = automatic bend away from target).
+    pub arrow_bend: f32 = 0.0
 }
 
 pub fn resolve_tweet_highlight(hex: str, pal: Palette) -> ui.Color {
@@ -63,6 +77,16 @@ pub fn resolve_tweet_highlight(hex: str, pal: Palette) -> ui.Color {
         .Some(c) => ui.Color { a: 0.72, ..c }
         .None => ui.Color { a: 0.72, ..pal.highlight }
     }
+}
+
+/// Resolved camera stop along `scroll_target` in vertical tweet layout, letting nested places
+/// (`.QuotedTweet`, `.PictureInside`) fill the card width and ease smoothly to `text_size` at `.Top`.
+@derive(Copy)
+pub struct ScrollStopView {
+    pub y_css: f32
+    pub css_cx: f32
+    pub scale: f32
+    pub paper_w: f32
 }
 
 /// Resolved push-in camera target in tweet CSS coordinates (for vertical `Below` layout).
@@ -73,20 +97,37 @@ pub struct PushInStop {
     pub css_cy: f32
 }
 
-/// Resolved frame-space stop for `picture=beside` and `push_in` from beside to full picture / OCR words.
+/// Resolved frame-space stop for one solid `picture=beside` card and its `push_in` into the picture.
+/// One card rectangle (`card_*`), one shadow, and one opaque picture (`win_*`, `img_*`) that grows
+/// from its place to cover the card edge-to-edge with no dissolve and no second white mount.
 @derive(Copy)
 pub struct BesidePushStop {
-    pub card_opacity: f32
+    pub card_x: f32
+    pub card_y: f32
+    pub card_w: f32
+    pub card_h: f32
     pub win_x: f32
     pub win_y: f32
     pub win_w: f32
     pub win_h: f32
-    pub border_px: f32
-    pub shadow_alpha: f32
+    pub pic_corners: f32
     pub img_ox: f32
     pub img_oy: f32
     pub img_w: f32
     pub img_h: f32
+}
+
+/// Pre-laid-out arrow callout anchored to either a Beside picture OCR rect (`mode == 1`, normalized
+/// 0..1 inside the image) or a vertical tweet CSS rect (`mode == 2`).
+pub struct TweetArrow {
+    pub callout: ReadyArrowCallout
+    pub mode: i32 = 0i32
+    pub target_box: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub nudge_x: f32 = 0.0
+    pub nudge_y: f32 = 0.0
+    pub pos_x: f32 = 0.0
+    pub pos_y: f32 = 0.0
+    pub bend: f32 = 0.0
 }
 
 @derive(Copy)
@@ -108,9 +149,11 @@ pub struct ReadyCard {
     pub scale: f32
     pub scroll_range_css: f32
     pub scroll_stops: Vec<f32> = []
+    pub scroll_views: Vec<ScrollStopView> = []
     pub push_in_stops: Vec<PushInStop> = []
     pub beside: BesideLayout = BesideLayout {}
     pub beside_stops: Vec<BesidePushStop> = []
+    pub arrow: Option<TweetArrow> = .None
     pub backdrop_slot: u32
     pub backdrop_mode: BackdropMode
     pub backdrop_color: ui.Color
@@ -242,6 +285,94 @@ priv fn search_fit_text_size(
     .Some((best_laid, best_sc))
 }
 
+priv fn build_tweet_arrow_callout(card: TweetCard, pal: Palette) -> ReadyArrowCallout needs { bloodshot.TextHost } {
+    let acc_col = parse_hex_color(card.accent_color) ?? pal.accent
+    let lbl = card.arrow_label.trim()
+    let pt: f32 = if lbl.len() > 38 { 40.0 } else { 48.0 }
+    let seed = ArrowCalloutSpec {
+        label: lbl.clone()
+        box_cx: 960.0
+        box_cy: 300.0
+        tip_x: 960.0
+        tip_y: 440.0
+        bend: if card.arrow_bend.abs() > 0.001 { card.arrow_bend } else { -0.22 }
+        text_size: pt
+        max_box_width: 620.0
+        progress: 1.0
+        paper_color: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        accent_color: acc_col
+        case_color: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    }
+    seed.layout()
+}
+
+priv fn locate_ocr_place_box(file: str, raw_target: str) -> Option<ui.Rect> needs { tweet.MipHost } {
+    let .Some(pl) = tweet.parse_place(raw_target) else { return .None }
+    let .Some(doc) = (try tweet.ocr_image(file)).ok() else { return .None }
+    let boxes = match pl {
+        .Words { text } => doc.locate_words(text)
+        .Passage { first, last } => doc.locate_passage(first, last)
+        .Section { name } => doc.locate_section(name)
+        _ => []
+    }
+    match tweet.ocr_union_box(boxes) {
+        .Some(u) => .Some(ui.Rect.new(u.x, u.y, u.w, u.h))
+        .None => .None
+    }
+}
+
+priv fn beside_zoom_stop(
+    cb: ui.Rect,
+    cx: f32,
+    cy: f32,
+    card_h: f32,
+    w1: f32,
+    full_iw: f32,
+    full_ih: f32,
+    corners: f32,
+    focus_x: f32,
+    focus_y: f32,
+) -> BesidePushStop {
+    let ww = std.num.max<f32>(w1, 1560.0)
+    let wh = card_h
+    let zoom = std.num.max<f32>(2.0, ww / std.num.max<f32>(1.0, w1))
+    let iw = full_iw * zoom
+    let ih = full_ih * zoom
+    let content_w = iw * cb.w
+    let content_h = ih * cb.h
+    let min_ox = ww - (cb.x + cb.w) * iw
+    let max_ox = -cb.x * iw
+    let min_oy = wh - (cb.y + cb.h) * ih
+    let max_oy = -cb.y * ih
+    let ox = if content_w >= ww {
+        std.num.clamp<f32>(ww * 0.5 - focus_x * iw, min_ox, max_ox)
+    } else {
+        (ww - content_w) * 0.5 - cb.x * iw
+    }
+    let oy = if content_h >= wh {
+        std.num.clamp<f32>(wh * 0.5 - focus_y * ih, min_oy, max_oy)
+    } else {
+        (wh - content_h) * 0.5 - cb.y * ih
+    }
+    let wx = cx - ww * 0.5
+    let wy = cy - wh * 0.5
+    BesidePushStop {
+        card_x: wx
+        card_y: wy
+        card_w: ww
+        card_h: wh
+        win_x: wx
+        win_y: wy
+        win_w: ww
+        win_h: wh
+        pic_corners: corners
+        img_ox: ox
+        img_oy: oy
+        img_w: iw
+        img_h: ih
+    }
+}
+
 priv fn layout_beside(
     card: TweetCard,
     post: tweet.Post,
@@ -257,11 +388,16 @@ priv fn layout_beside(
     let max_card_w = std.num.clamp<f32>(card.box_width * 1.2941, 680.0, 1820.0)
     let pw = std.num.max<f32>(1.0, pic.width)
     let ph = std.num.max<f32>(1.0, pic.height)
+    let cb = tweet.image_content_bounds(pic.file)
+    let cw_px = std.num.max<f32>(1.0, pw * cb.w)
+    let ch_px = std.num.max<f32>(1.0, ph * cb.h)
     let pic_max_w = max_card_w * 0.6023
     let pic_max_h = std.num.max<f32>(160.0, card_h - 2.0 * pad)
-    let s_pic = std.num.min<f32>(pic_max_w / pw, pic_max_h / ph)
-    let pic_w = pw * s_pic
-    let pic_h = ph * s_pic
+    let s_pic = std.num.min<f32>(pic_max_w / cw_px, pic_max_h / ch_px)
+    let pic_w = cw_px * s_pic
+    let pic_h = ch_px * s_pic
+    let rest_iw = pw * s_pic
+    let rest_ih = ph * s_pic
     let card_w = std.num.min<f32>(max_card_w, pic_w + 3.0 * pad + 700.0)
     let text_col_w = std.num.max<f32>(260.0, card_w - pic_w - 3.0 * pad)
 
@@ -302,17 +438,19 @@ priv fn layout_beside(
     let pic_mips = shelf.mip_slot(pic.file)
 
     let rest_stop = BesidePushStop {
-        card_opacity: 1.0
+        card_x: paper.x
+        card_y: paper.y
+        card_w: paper.w
+        card_h: paper.h
         win_x: pic_x
         win_y: pic_y
         win_w: pic_w
         win_h: pic_h
-        border_px: 0.0
-        shadow_alpha: 0.0
-        img_ox: 0.0
-        img_oy: 0.0
-        img_w: pic_w
-        img_h: pic_h
+        pic_corners: 14.0
+        img_ox: -cb.x * rest_iw
+        img_oy: -cb.y * rest_ih
+        img_w: rest_iw
+        img_h: rest_ih
     }
 
     let beside_stops: Vec<BesidePushStop> = []
@@ -322,95 +460,57 @@ priv fn layout_beside(
         if !has_top {
             beside_stops.push(rest_stop)
         }
-        let full_scale = std.num.min<f32>(1640.0 / pw, card_h / ph)
-        let w1 = pw * full_scale
-        let h1 = ph * full_scale
+        // Land on the picture's real content bounds (trimming empty outer screenshot margins if any),
+        // with the card's outer edges converging directly onto the picture with zero leftover white mount.
+        let full_scale = std.num.min<f32>(1640.0 / cw_px, card_h / ch_px)
+        let w1 = cw_px * full_scale
+        let h1 = ch_px * full_scale
+        let full_x = cx - w1 * 0.5
+        let full_y = cy - h1 * 0.5
+        let full_iw = pw * full_scale
+        let full_ih = ph * full_scale
+        let full_ox = -cb.x * full_iw
+        let full_oy = -cb.y * full_ih
         let full_stop = BesidePushStop {
-            card_opacity: 0.0
-            win_x: cx - w1 * 0.5
-            win_y: cy - h1 * 0.5
+            card_x: full_x
+            card_y: full_y
+            card_w: w1
+            card_h: h1
+            win_x: full_x
+            win_y: full_y
             win_w: w1
             win_h: h1
-            border_px: 4.0
-            shadow_alpha: 1.0
-            img_ox: 0.0
-            img_oy: 0.0
-            img_w: w1
-            img_h: h1
+            pic_corners: card.corners
+            img_ox: full_ox
+            img_oy: full_oy
+            img_w: full_iw
+            img_h: full_ih
         }
         for pl in push_places {
             match pl {
                 .Top => beside_stops.push(rest_stop)
                 .PictureInside => beside_stops.push(full_stop)
                 .Words { text } => {
-                    let focus_x: f32 = 0.5
-                    let focus_y: f32 = 0.5
+                    let focus_x = cb.x + cb.w * 0.5
+                    let focus_y = cb.y + cb.h * 0.5
                     if (try tweet.ocr_image(pic.file)).ok() is .Some(doc) {
-                        let boxes = doc.locate_words(text)
-                        if tweet.ocr_union_box(boxes) is .Some(u) {
+                        if tweet.ocr_union_box(doc.locate_words(text)) is .Some(u) {
                             focus_x = u.x + u.w * 0.5
                             focus_y = u.y + u.h * 0.5
                         }
                     }
-                    let ww = std.num.max<f32>(w1, 1560.0)
-                    let wh = card_h
-                    let zoom = std.num.max<f32>(2.0, ww / std.num.max<f32>(1.0, w1))
-                    let iw = w1 * zoom
-                    let ih = h1 * zoom
-                    let ox = if iw >= ww {
-                        std.num.clamp<f32>(ww * 0.5 - focus_x * iw, ww - iw, 0.0)
-                    } else {
-                        (ww - iw) * 0.5
-                    }
-                    let oy = if ih >= wh {
-                        std.num.clamp<f32>(wh * 0.5 - focus_y * ih, wh - ih, 0.0)
-                    } else {
-                        (wh - ih) * 0.5
-                    }
-                    beside_stops.push(BesidePushStop {
-                        card_opacity: 0.0
-                        win_x: cx - ww * 0.5
-                        win_y: cy - wh * 0.5
-                        win_w: ww
-                        win_h: wh
-                        border_px: 4.0
-                        shadow_alpha: 1.0
-                        img_ox: ox
-                        img_oy: oy
-                        img_w: iw
-                        img_h: ih
-                    })
+                    beside_stops.push(beside_zoom_stop(cb, cx, cy, card_h, w1, full_iw, full_ih, card.corners, focus_x, focus_y))
                 }
                 .Passage { first, last } => {
-                    let focus_x: f32 = 0.5
-                    let focus_y: f32 = 0.5
+                    let focus_x = cb.x + cb.w * 0.5
+                    let focus_y = cb.y + cb.h * 0.5
                     if (try tweet.ocr_image(pic.file)).ok() is .Some(doc) {
-                        let boxes = doc.locate_passage(first, last)
-                        if tweet.ocr_union_box(boxes) is .Some(u) {
+                        if tweet.ocr_union_box(doc.locate_passage(first, last)) is .Some(u) {
                             focus_x = u.x + u.w * 0.5
                             focus_y = u.y + u.h * 0.5
                         }
                     }
-                    let ww = std.num.max<f32>(w1, 1560.0)
-                    let wh = card_h
-                    let zoom = std.num.max<f32>(2.0, ww / std.num.max<f32>(1.0, w1))
-                    let iw = w1 * zoom
-                    let ih = h1 * zoom
-                    let ox = if iw >= ww { std.num.clamp<f32>(ww * 0.5 - focus_x * iw, ww - iw, 0.0) } else { (ww - iw) * 0.5 }
-                    let oy = if ih >= wh { std.num.clamp<f32>(wh * 0.5 - focus_y * ih, wh - ih, 0.0) } else { (wh - ih) * 0.5 }
-                    beside_stops.push(BesidePushStop {
-                        card_opacity: 0.0
-                        win_x: cx - ww * 0.5
-                        win_y: cy - wh * 0.5
-                        win_w: ww
-                        win_h: wh
-                        border_px: 4.0
-                        shadow_alpha: 1.0
-                        img_ox: ox
-                        img_oy: oy
-                        img_w: iw
-                        img_h: ih
-                    })
+                    beside_stops.push(beside_zoom_stop(cb, cx, cy, card_h, w1, full_iw, full_ih, card.corners, focus_x, focus_y))
                 }
                 _ => beside_stops.push(full_stop)
             }
@@ -419,12 +519,29 @@ priv fn layout_beside(
         beside_stops.push(rest_stop)
     }
 
+    let arrow: Option<TweetArrow> = if !card.arrow_label.trim().is_empty() {
+        let target_box = locate_ocr_place_box(pic.file, card.arrow_target) ?? ui.Rect.new(0.5, 0.5, 0.0, 0.0)
+        .Some(TweetArrow {
+            callout: build_tweet_arrow_callout(card, pal)
+            mode: 1i32
+            target_box
+            nudge_x: card.arrow_nudge_x
+            nudge_y: card.arrow_nudge_y
+            pos_x: card.arrow_pos_x
+            pos_y: card.arrow_pos_y
+            bend: card.arrow_bend
+        })
+    } else {
+        .None
+    }
+
     ReadyCard {
         laid: move chosen_laid
         paper
         scale: chosen_scale
         scroll_range_css: 0.0
         scroll_stops: []
+        scroll_views: []
         push_in_stops: []
         beside: BesideLayout {
             active: true
@@ -437,6 +554,7 @@ priv fn layout_beside(
             pic_corners: 14.0
         }
         beside_stops
+        arrow
         backdrop_slot
         backdrop_mode: card.backdrop_mode
         backdrop_color: bg_col
@@ -523,8 +641,79 @@ pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.Pict
     let scroll_range_css = std.num.max<f32>(0.0, laid.height - window_css)
 
     let scroll_stops: Vec<f32> = []
+    let scroll_views: Vec<ScrollStopView> = []
+    let base_cx = laid.width * 0.5
+    let target_full_w = std.num.max<f32>(card_w, card.box_width)
     for pl in tweet.parse_place_list(card.scroll_target) {
-        scroll_stops.push(laid.scroll_frac_for_place(pl, window_css))
+        let frac = laid.scroll_frac_for_place(pl, window_css)
+        scroll_stops.push(frac)
+        let view = match pl {
+            .QuotedTweet => {
+                if laid.quote_rect.h > 0.0 {
+                    let inset: f32 = 18.0
+                    let q_scale = std.num.max<f32>(scale, (target_full_w - 2.0 * inset) / std.num.max<f32>(120.0, laid.quote_rect.w))
+                    let pw = std.num.min<f32>(target_full_w, std.num.max<f32>(card_w, laid.quote_rect.w * q_scale + 2.0 * inset))
+                    let win_css = card_h / q_scale
+                    let max_y = std.num.max<f32>(0.0, laid.height - win_css)
+                    let y_css = std.num.clamp<f32>(laid.quote_rect.y - inset / q_scale, 0.0, max_y)
+                    ScrollStopView {
+                        y_css
+                        css_cx: laid.quote_rect.x + laid.quote_rect.w * 0.5
+                        scale: q_scale
+                        paper_w: pw
+                    }
+                } else {
+                    ScrollStopView { y_css: scroll_range_css * frac, css_cx: base_cx, scale, paper_w: card_w }
+                }
+            }
+            .PictureInside => {
+                let is_nested_pic = laid.picture_rect.h <= 0.0 && laid.quoted_picture_rect.h > 0.0
+                let pr = if laid.picture_rect.h > 0.0 { laid.picture_rect } else { laid.quoted_picture_rect }
+                if pr.h > 0.0 {
+                    let pic_margin: f32 = 24.0
+                    let is_nested_or_narrow = pr.w < laid.width - 2.0 * tweet.PAD - 1.0 || card_w < target_full_w - 1.0
+                    let fit_w = (target_full_w - 2.0 * pic_margin) / std.num.max<f32>(60.0, pr.w)
+                    let fit_h = (card_h - 2.0 * pic_margin) / std.num.max<f32>(60.0, pr.h)
+                    let p_scale = if is_nested_or_narrow {
+                        std.num.max<f32>(scale, std.num.min<f32>(fit_w, fit_h))
+                    } else {
+                        scale
+                    }
+                    let pw = if p_scale > scale + 0.001 { target_full_w } else { card_w }
+                    let win_css = card_h / p_scale
+                    let max_y = std.num.max<f32>(0.0, laid.height - win_css)
+                    let raw_y = if pr.h < win_css * 0.85 {
+                        pr.y - (win_css - pr.h) * 0.45
+                    } else {
+                        pr.y - pic_margin / p_scale
+                    }
+                    // For a picture inside a nested quote card, stop the viewport bottom right
+                    // below the quote card so the wider outer post's timestamp/footer never peeks in clipped.
+                    let clamped_raw = if is_nested_pic && laid.quote_rect.h > 0.0 {
+                        let q_bot = laid.quote_rect.y + laid.quote_rect.h
+                        let nested_cap = std.num.max<f32>(0.0, q_bot + 8.0 - win_css)
+                        if pr.y + pr.h <= q_bot + 1.0 && pr.h + 12.0 <= win_css {
+                            std.num.min<f32>(raw_y, nested_cap)
+                        } else {
+                            raw_y
+                        }
+                    } else {
+                        raw_y
+                    }
+                    let y_css = std.num.clamp<f32>(clamped_raw, 0.0, max_y)
+                    ScrollStopView {
+                        y_css
+                        css_cx: pr.x + pr.w * 0.5
+                        scale: p_scale
+                        paper_w: pw
+                    }
+                } else {
+                    ScrollStopView { y_css: scroll_range_css * frac, css_cx: base_cx, scale, paper_w: card_w }
+                }
+            }
+            _ => ScrollStopView { y_css: scroll_range_css * frac, css_cx: base_cx, scale, paper_w: card_w }
+        }
+        scroll_views.push(view)
     }
 
     let push_in_stops: Vec<PushInStop> = []
@@ -552,13 +741,35 @@ pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.Pict
         }
     }
 
+    let arrow: Option<TweetArrow> = if !card.arrow_label.trim().is_empty() {
+        let resolved: Option<ui.Rect> = match tweet.parse_place(card.arrow_target) {
+            .Some(pl) => laid.resolve_place_rect(pl)
+            .None => .None
+        }
+        let target_box = resolved ?? ui.Rect.new(laid.width * 0.5, window_css * 0.5, 0.0, 0.0)
+        .Some(TweetArrow {
+            callout: build_tweet_arrow_callout(card, pal)
+            mode: 2i32
+            target_box
+            nudge_x: card.arrow_nudge_x
+            nudge_y: card.arrow_nudge_y
+            pos_x: card.arrow_pos_x
+            pos_y: card.arrow_pos_y
+            bend: card.arrow_bend
+        })
+    } else {
+        .None
+    }
+
     ReadyCard {
         laid: move laid
         paper
         scale
         scroll_range_css
         scroll_stops
+        scroll_views
         push_in_stops
+        arrow
         backdrop_slot
         backdrop_mode: card.backdrop_mode
         backdrop_color: bg_col
@@ -571,11 +782,49 @@ priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+priv fn eval_scroll_views(
+    views: Vec<ScrollStopView>,
+    base_range_css: f32,
+    base_cx: f32,
+    base_scale: f32,
+    base_w: f32,
+    scroll_frac: f32,
+    scroll_vel: f32,
+) -> (ScrollStopView, f32) {
+    if views.is_empty() {
+        let u = std.num.clamp<f32>(scroll_frac, 0.0, 1.0)
+        return (
+            ScrollStopView { y_css: base_range_css * u, css_cx: base_cx, scale: base_scale, paper_w: base_w },
+            scroll_vel * base_range_css,
+        )
+    }
+    if views.len() == 1 {
+        return (views[0], 0.0)
+    }
+    let u = std.num.clamp<f32>(scroll_frac, 0.0, 1.0)
+    let segs = (views.len() - 1).to_f32()
+    let scaled = u * segs
+    let idx = std.num.min<u64>(scaled.floor().to_u64(), views.len() - 2)
+    let t = scaled - idx.to_f32()
+    let a = views[idx]
+    let b = views[idx + 1]
+    (
+        ScrollStopView {
+            y_css: lerp_f32(a.y_css, b.y_css, t)
+            css_cx: lerp_f32(a.css_cx, b.css_cx, t)
+            scale: lerp_f32(a.scale, b.scale, t)
+            paper_w: lerp_f32(a.paper_w, b.paper_w, t)
+        },
+        scroll_vel * (b.y_css - a.y_css) * segs,
+    )
+}
+
 priv fn eval_beside_stops(stops: Vec<BesidePushStop>, progress: f32) -> BesidePushStop {
     if stops.is_empty() {
         return BesidePushStop {
-            card_opacity: 1.0, win_x: 0.0, win_y: 0.0, win_w: 0.0, win_h: 0.0,
-            border_px: 0.0, shadow_alpha: 0.0, img_ox: 0.0, img_oy: 0.0, img_w: 0.0, img_h: 0.0
+            card_x: 0.0, card_y: 0.0, card_w: 0.0, card_h: 0.0,
+            win_x: 0.0, win_y: 0.0, win_w: 0.0, win_h: 0.0, pic_corners: 14.0,
+            img_ox: 0.0, img_oy: 0.0, img_w: 0.0, img_h: 0.0
         }
     }
     if stops.len() == 1 { return stops[0] }
@@ -586,25 +835,71 @@ priv fn eval_beside_stops(stops: Vec<BesidePushStop>, progress: f32) -> BesidePu
     let t = scaled - idx.to_f32()
     let a = stops[idx]
     let b = stops[idx + 1]
-    // Fade the beside card out slightly faster than the picture expands so words clear cleanly.
-    let card_op = if a.card_opacity > b.card_opacity {
-        std.num.clamp<f32>(a.card_opacity - t * 2.2, b.card_opacity, a.card_opacity)
-    } else {
-        lerp_f32(a.card_opacity, b.card_opacity, t)
-    }
     BesidePushStop {
-        card_opacity: card_op
+        card_x: lerp_f32(a.card_x, b.card_x, t)
+        card_y: lerp_f32(a.card_y, b.card_y, t)
+        card_w: lerp_f32(a.card_w, b.card_w, t)
+        card_h: lerp_f32(a.card_h, b.card_h, t)
         win_x: lerp_f32(a.win_x, b.win_x, t)
         win_y: lerp_f32(a.win_y, b.win_y, t)
         win_w: lerp_f32(a.win_w, b.win_w, t)
         win_h: lerp_f32(a.win_h, b.win_h, t)
-        border_px: lerp_f32(a.border_px, b.border_px, t)
-        shadow_alpha: lerp_f32(a.shadow_alpha, b.shadow_alpha, t)
+        pic_corners: lerp_f32(a.pic_corners, b.pic_corners, t)
         img_ox: lerp_f32(a.img_ox, b.img_ox, t)
         img_oy: lerp_f32(a.img_oy, b.img_oy, t)
         img_w: lerp_f32(a.img_w, b.img_w, t)
         img_h: lerp_f32(a.img_h, b.img_h, t)
     }
+}
+
+priv fn draw_tweet_arrow_at(
+    ta: TweetArrow,
+    screen_box: ui.Rect,
+    ref_w: f32,
+    ref_h: f32,
+    target_norm_x: f32,
+    arrow_progress: f32,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    if arrow_progress <= 0.005 { return }
+    let has_nudge = ta.nudge_x.abs() > 0.0001 || ta.nudge_y.abs() > 0.0001
+    let box_cx0 = screen_box.x + screen_box.w * 0.5
+    let box_cy0 = screen_box.y + screen_box.h * 0.5
+    let raw_x = if has_nudge { box_cx0 + ta.nudge_x * ref_w } else { box_cx0 }
+    let raw_y = if has_nudge { box_cy0 + ta.nudge_y * ref_h } else { box_cy0 }
+    // Anchor arrow approach side from the target's normalized horizontal position inside the picture/card
+    // so it stays consistent across push_in (never flipping sides mid-motion or covering tweet text).
+    let prefer_left = target_norm_x >= 0.5
+    let need_span = ta.callout.box_w + 110.0
+    if !prefer_left && raw_x + need_span > FRAME_W - 40.0 && raw_x - need_span >= 40.0 {
+        prefer_left = true
+    } else if prefer_left && raw_x - need_span < 40.0 && raw_x + need_span <= FRAME_W - 40.0 {
+        prefer_left = false
+    }
+    let (tip_x, tip_y) = if has_nudge {
+        (raw_x, raw_y)
+    } else if prefer_left {
+        (screen_box.x - 10.0, box_cy0)
+    } else {
+        (screen_box.x + screen_box.w + 10.0, box_cy0)
+    }
+    let (auto_cx, auto_cy, auto_bend) = auto_callout_placement(
+        tip_x, tip_y, ta.callout.box_w, ta.callout.box_h, prefer_left,
+    )
+    let placed = ReadyArrowCallout {
+        spec: ArrowCalloutSpec {
+            box_cx: auto_cx + ta.pos_x
+            box_cy: auto_cy + ta.pos_y
+            tip_x
+            tip_y
+            bend: if ta.bend.abs() > 0.001 { ta.bend } else { auto_bend }
+            progress: arrow_progress
+            ..ta.callout.spec.clone()
+        }
+        ..ta.callout.clone()
+    }
+    placed.draw(mut stage, mut v, "tw-arw")
 }
 
 priv fn eval_push_in_stops(stops: Vec<PushInStop>, progress: f32) -> (f32, f32, f32) {
@@ -633,6 +928,7 @@ pub fn ReadyCard.draw(
     push_in: f32,
     mut stage: bloodshot.Stage,
     mut v: ui.View<bloodshot.PreviewMsg>,
+    arrow_progress: f32 = 0.0,
 ) {
     if rc.backdrop_mode == .Image && rc.backdrop_slot > 0u32 {
         stage.image(rc.backdrop_slot, stage.canvas, 1.0)
@@ -640,47 +936,84 @@ pub fn ReadyCard.draw(
 
     if rc.beside.active {
         let st = eval_beside_stops(rc.beside_stops, push_in)
-        if st.card_opacity > 0.01 {
-            let text_win = ui.Rect.new(rc.beside.text_x, rc.beside.text_y, rc.beside.text_w, rc.beside.text_h)
-            rc.chrome.paint_card(mut stage, mut v, rc.paper, st.card_opacity, false, 0.0) { mut stage, mut v =>
-                rc.laid.draw(mut stage, mut v, icons, "tweet-beside", text_win, 0.0, rc.scale, highlight_progress, rc.highlight_color, 1.0)
-            }
-        }
+        let cur_card = ui.Rect.new(st.card_x, st.card_y, st.card_w, st.card_h)
         let pic_win = ui.Rect.new(st.win_x, st.win_y, st.win_w, st.win_h)
-        let pic_chrome = CardChrome {
-            card_paper: ui.Color.srgb(10u8, 11u8, 13u8, 1.0)
-            corners: rc.beside.pic_corners
-            shadow_radius: 0.0
-            allow_bleed: true
-        }
-        if st.shadow_alpha > 0.01 {
-            stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: st.shadow_alpha })
-            let _ = bloodshot.draw_panel(mut v, "beside-pic-shadow", pic_win, bloodshot.PanelSpec {
-                radius: rc.beside.pic_corners
-                fill: ui.Color.srgb(10u8, 11u8, 13u8, 1.0)
+        let gap_l = std.num.max<f32>(0.0, pic_win.x - cur_card.x)
+        let gap_r = std.num.max<f32>(0.0, (cur_card.x + cur_card.w) - (pic_win.x + pic_win.w))
+        let gap_t = std.num.max<f32>(0.0, pic_win.y - cur_card.y)
+        let gap_b = std.num.max<f32>(0.0, (cur_card.y + cur_card.h) - (pic_win.y + pic_win.h))
+        let max_gap = std.num.max<f32>(std.num.max<f32>(gap_l, gap_r), std.num.max<f32>(gap_t, gap_b))
+
+        // Layer 1: One unified drop shadow under the moving solid card (inset slightly when
+        // picture covers the card edge-to-edge so no white fringe bleeds around dark screenshots).
+        if rc.chrome.shadow_radius > 0.0 {
+            let inset = if max_gap < 6.0 { 1.5 * (1.0 - max_gap / 6.0) } else { 0.0 }
+            let sh_rect = ui.Rect.new(
+                cur_card.x + inset,
+                cur_card.y + inset,
+                std.num.max<f32>(4.0, cur_card.w - 2.0 * inset),
+                std.num.max<f32>(4.0, cur_card.h - 2.0 * inset),
+            )
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+            let _ = bloodshot.draw_panel(mut v, "beside-shadow", sh_rect, bloodshot.PanelSpec {
+                radius: std.num.max<f32>(0.0, rc.chrome.corners - inset)
+                fill: if max_gap < 2.0 { ui.Color.srgb(10u8, 11u8, 13u8, 1.0) } else { rc.chrome.card_paper }
             })
             stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
-                radius_px: 20.0
-                spread_px: 0.0
+                radius_px: rc.chrome.shadow_radius
+                spread_px: inset
                 dx_px: 0.0
                 dy_px: 8.0
-                tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.35)
+                tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.28)
             }))
             stage.layer_end(v)
         }
+
+        // Layer 2: Solid card paper + tweet text (no dissolve — covered directly as the picture
+        // expands to fill `cur_card` and clipped cleanly by `cur_card`'s moving rounded edges).
+        if max_gap > 0.5 {
+            let paper_inset = if max_gap < 6.0 { 1.5 * (1.0 - max_gap / 6.0) } else { 0.0 }
+            let paper_rect = ui.Rect.new(
+                cur_card.x + paper_inset,
+                cur_card.y + paper_inset,
+                std.num.max<f32>(4.0, cur_card.w - 2.0 * paper_inset),
+                std.num.max<f32>(4.0, cur_card.h - 2.0 * paper_inset),
+            )
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+            let _ = bloodshot.draw_panel(mut v, "beside-paper", paper_rect, bloodshot.PanelSpec {
+                radius: std.num.max<f32>(0.0, rc.chrome.corners - paper_inset)
+                fill: rc.chrome.card_paper
+            })
+            stage.layer_end(v)
+
+            let card_dx = cur_card.x - rc.paper.x
+            let card_dy = cur_card.y - rc.paper.y
+            let text_win = ui.Rect.new(rc.beside.text_x + card_dx, rc.beside.text_y + card_dy, rc.beside.text_w, rc.beside.text_h)
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+            stage.bleed_begin(v)
+            rc.laid.draw(mut stage, mut v, icons, "tweet-beside", text_win, 0.0, rc.scale, highlight_progress, rc.highlight_color, 1.0)
+            stage.bleed_end(v)
+            stage.layer_effect(rc.chrome.rounded_mask(stage, cur_card))
+            stage.layer_end(v)
+        }
+
+        // Layer 3: One opaque picture growing smoothly from its beside rect to fill `cur_card`.
+        let pic_chrome = CardChrome {
+            card_paper: rc.chrome.card_paper
+            corners: st.pic_corners
+            shadow_radius: 0.0
+            allow_bleed: true
+        }
+        let img_dst = ui.Rect.new(st.win_x + st.img_ox, st.win_y + st.img_oy, st.img_w, st.img_h)
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
         stage.bleed_begin(v)
-        let _ = bloodshot.draw_panel(mut v, "beside-pic-bg", pic_win, bloodshot.PanelSpec {
-            radius: rc.beside.pic_corners
-            fill: ui.Color.srgb(10u8, 11u8, 13u8, 1.0)
-        })
-        let img_dst = ui.Rect.new(st.win_x + st.img_ox, st.win_y + st.img_oy, st.img_w, st.img_h)
         let px_scale = stage.output.scale.factor().to_f32()
         let slot = select_mip(rc.beside.pic_mips, img_dst.w, px_scale)
         stage.image(slot, img_dst, 1.0)
         stage.bleed_end(v)
         stage.layer_effect(pic_chrome.rounded_mask(stage, pic_win))
         stage.layer_end(v)
+
         if rc.beside.pic_is_video {
             stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
             stage.bleed_begin(v)
@@ -689,47 +1022,61 @@ pub fn ReadyCard.draw(
             stage.layer_effect(pic_chrome.rounded_mask(stage, pic_win))
             stage.layer_end(v)
         }
-        if st.border_px > 0.1 {
-            stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
-            let _ = bloodshot.draw_panel(mut v, "beside-pic-border", pic_win, bloodshot.PanelSpec {
-                radius: rc.beside.pic_corners
-                border: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-                border_w: st.border_px
-            })
-            stage.layer_end(v)
+
+        if rc.arrow is .Some(ta) && ta.mode == 1i32 && arrow_progress > 0.005 {
+            let sbox = ui.Rect.new(
+                img_dst.x + ta.target_box.x * img_dst.w,
+                img_dst.y + ta.target_box.y * img_dst.h,
+                ta.target_box.w * img_dst.w,
+                ta.target_box.h * img_dst.h,
+            )
+            let target_norm_x = ta.target_box.x + ta.target_box.w * 0.5 + ta.nudge_x
+            draw_tweet_arrow_at(ta, sbox, img_dst.w, img_dst.h, target_norm_x, arrow_progress, mut stage, mut v)
         }
         return
     }
 
-    let (resolved_scroll, vel_slope) = eval_place_stops(rc.scroll_stops, scroll_frac)
-    let clamped = std.num.clamp<f32>(resolved_scroll, 0.0, 1.0)
-    let scroll_css = rc.scroll_range_css * clamped
+    let (sv, vel_y_css) = eval_scroll_views(
+        rc.scroll_views,
+        rc.scroll_range_css,
+        rc.laid.width * 0.5,
+        rc.scale,
+        rc.paper.w,
+        scroll_frac,
+        scroll_vel,
+    )
+    let cur_paper = ui.Rect.new(
+        rc.paper.x + rc.paper.w * 0.5 - sv.paper_w * 0.5,
+        rc.paper.y,
+        sv.paper_w,
+        rc.paper.h,
+    )
+    let eff_scale = sv.scale
+    let eff_scroll_css = sv.y_css
+    let content_x = cur_paper.x + cur_paper.w * 0.5 - sv.css_cx * eff_scale
+    let eff_paper = ui.Rect.new(content_x, cur_paper.y, rc.laid.width * eff_scale, cur_paper.h)
 
-    let eff_paper = rc.paper
-    let eff_scale = rc.scale
-    let eff_scroll_css = scroll_css
     let pi = std.num.clamp<f32>(push_in, 0.0, 1.0)
     if pi > 0.001 && rc.push_in_stops.len() >= 2 {
         let (z, t_cx, t_cy) = eval_push_in_stops(rc.push_in_stops, pi)
         if z > 1.001 {
-            eff_scale = rc.scale * z
-            // Center the zoomed target cleanly inside the card's frame area.
-            let view_cx = rc.paper.x + rc.paper.w * 0.5
+            eff_scale = sv.scale * z
+            let view_cx = cur_paper.x + cur_paper.w * 0.5
             let content_w = rc.laid.width * eff_scale
-            let content_x = view_cx - t_cx * eff_scale
-            let clamped_x = std.num.clamp<f32>(content_x, rc.paper.x + rc.paper.w - content_w, rc.paper.x)
-            eff_scroll_css = std.num.clamp<f32>(t_cy - (rc.paper.h * 0.5) / eff_scale, 0.0, std.num.max<f32>(0.0, rc.laid.height - rc.paper.h / eff_scale))
-            eff_paper = ui.Rect.new(clamped_x, rc.paper.y, content_w, rc.paper.h)
+            let pushed_x = view_cx - t_cx * eff_scale
+            let clamped_x = std.num.clamp<f32>(pushed_x, cur_paper.x + cur_paper.w - content_w, cur_paper.x)
+            eff_scroll_css = std.num.clamp<f32>(t_cy - (cur_paper.h * 0.5) / eff_scale, 0.0, std.num.max<f32>(0.0, rc.laid.height - cur_paper.h / eff_scale))
+            eff_paper = ui.Rect.new(clamped_x, cur_paper.y, content_w, cur_paper.h)
         }
     }
 
-    let more_below = eff_scroll_css + rc.paper.h / eff_scale < rc.laid.height - 3.0
+    let more_below = eff_scroll_css + cur_paper.h / eff_scale < rc.laid.height - 3.0
     let px_scale = stage.output.scale.factor().to_f32()
-    let eff_vel = (scroll_vel * vel_slope).abs()
-    let rest_blend = std.num.clamp<f32>(1.0 - eff_vel / 0.006, 0.0, 1.0)
-    let raw_blur = -(scroll_vel * vel_slope) * rc.scroll_range_css * rc.scale * px_scale * 0.28
+    let vel_pt = (vel_y_css * eff_scale).abs()
+    let rest_blend = std.num.clamp<f32>(1.0 - vel_pt / 4.0, 0.0, 1.0)
+    let raw_blur = -vel_y_css * eff_scale * px_scale * 0.28
     let blur_px = std.num.clamp<f32>(raw_blur, -26.0, 26.0)
-    rc.chrome.paint_card(mut stage, mut v, rc.paper, 1.0, more_below, blur_px) { mut stage, mut v =>
+    rc.chrome.paint_card(mut stage, mut v, cur_paper, 1.0, more_below, blur_px) { mut stage, mut v =>
         rc.laid.draw(mut stage, mut v, icons, "tweet", eff_paper, eff_scroll_css, eff_scale, highlight_progress, rc.highlight_color, rest_blend)
     }
 
@@ -740,7 +1087,7 @@ pub fn ReadyCard.draw(
         stage.bleed_begin(v)
         rc.laid.draw_play_buttons(mut stage, mut v, icons, eff_paper, eff_scroll_css, eff_scale, rest_blend)
         stage.bleed_end(v)
-        stage.layer_effect(rc.chrome.rounded_mask(stage, rc.paper))
+        stage.layer_effect(rc.chrome.rounded_mask(stage, cur_paper))
         stage.layer_end(v)
     }
 
@@ -752,7 +1099,12 @@ pub fn ReadyCard.draw(
         stage.bleed_begin(v)
         rc.laid.draw_image_highlights(mut stage, mut v, "tweet", eff_paper, eff_scroll_css, eff_scale, highlight_progress, mul_col, rest_blend)
         stage.bleed_end(v)
-        stage.layer_effect(rc.chrome.rounded_mask(stage, rc.paper))
+        if blur_px.abs() >= 0.5 {
+            stage.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(
+                bloodshot.gpu.DirectionalBlur.from_velocity(0.0, blur_px, 1.0)
+            ))
+        }
+        stage.layer_effect(rc.chrome.rounded_mask(stage, cur_paper))
         stage.layer_end(v)
     }
 
@@ -760,26 +1112,38 @@ pub fn ReadyCard.draw(
         let rule_alpha = std.num.clamp<f32>(eff_scroll_css / 8.0, 0.0, 1.0)
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
         stage.bleed_begin(v)
-        rc.laid.draw_pinned_header(mut stage, mut v, icons, "tweet", rc.paper, rc.scale, rc.chrome.card_paper, rule_alpha)
+        rc.laid.draw_pinned_header(mut stage, mut v, icons, "tweet", cur_paper, eff_scale, rc.chrome.card_paper, rule_alpha)
         stage.bleed_end(v)
-        stage.layer_effect(rc.chrome.rounded_mask(stage, rc.paper))
+        stage.layer_effect(rc.chrome.rounded_mask(stage, cur_paper))
         stage.layer_end(v)
     } else if eff_scroll_css > 2.0 {
-        // Subtle top fade cue when scrolled down without pinned author header.
-        let fade_top_h: f32 = 18.0
+        // Subtle top fade cue when scrolled down without pinned author header (14pt stays above
+        // the 18pt top inset of zoomed quoted tweets so quote borders stay crisp).
+        let fade_top_h: f32 = 14.0
         let clear = ui.Color { a: 0.0, ..rc.chrome.card_paper }
         stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
         stage.fill_quad_gradient(
             [
-                ui.canvas.Pt.new(rc.paper.x, rc.paper.y),
-                ui.canvas.Pt.new(rc.paper.x + rc.paper.w, rc.paper.y),
-                ui.canvas.Pt.new(rc.paper.x + rc.paper.w, rc.paper.y + fade_top_h),
-                ui.canvas.Pt.new(rc.paper.x, rc.paper.y + fade_top_h),
+                ui.canvas.Pt.new(cur_paper.x, cur_paper.y),
+                ui.canvas.Pt.new(cur_paper.x + cur_paper.w, cur_paper.y),
+                ui.canvas.Pt.new(cur_paper.x + cur_paper.w, cur_paper.y + fade_top_h),
+                ui.canvas.Pt.new(cur_paper.x, cur_paper.y + fade_top_h),
             ],
             [rc.chrome.card_paper, rc.chrome.card_paper, clear, clear],
         )
-        stage.layer_effect(rc.chrome.rounded_mask(stage, rc.paper))
+        stage.layer_effect(rc.chrome.rounded_mask(stage, cur_paper))
         stage.layer_end(v)
+    }
+
+    if rc.arrow is .Some(ta) && ta.mode == 2i32 && arrow_progress > 0.005 {
+        let sbox = ui.Rect.new(
+            eff_paper.x + ta.target_box.x * eff_scale,
+            eff_paper.y + (ta.target_box.y - eff_scroll_css) * eff_scale,
+            ta.target_box.w * eff_scale,
+            ta.target_box.h * eff_scale,
+        )
+        let target_norm_x = (ta.target_box.x + ta.target_box.w * 0.5) / std.num.max<f32>(1.0, rc.laid.width) + ta.nudge_x
+        draw_tweet_arrow_at(ta, sbox, cur_paper.w, cur_paper.h, target_norm_x, arrow_progress, mut stage, mut v)
     }
 }
 
@@ -797,6 +1161,8 @@ pub fn parse_tweet_controls(mut p: bloodshot.FilmParams) -> TweetCard fails { bl
         corners: param_f32(pdef, mut p, "corners")?
         theme: param_choice_i32(pdef, mut p, "theme")?
         paper_color: param_str(pdef, mut p, "paper_color")?
+        accent_color: param_str(pdef, mut p, "accent_color")?
+        display_font: param_str(pdef, mut p, "display_font")?
         shadow_radius: param_f32(pdef, mut p, "shadow_radius")?
         backdrop_mode: if backdrop_idx == 2i32 { .Image } else if backdrop_idx == 1i32 { .Color } else { .Clear }
         backdrop_color: param_str(pdef, mut p, "backdrop_color")?
@@ -818,5 +1184,13 @@ pub fn parse_tweet_controls(mut p: bloodshot.FilmParams) -> TweetCard fails { bl
         highlight_phrase: param_str(pdef, mut p, "highlight_phrase")?
         highlight_progress: param_f32(pdef, mut p, "highlight_progress")?
         highlight_color: param_str(pdef, mut p, "highlight_color")?
+        arrow_label: param_str(pdef, mut p, "arrow_label")?
+        arrow_target: param_str(pdef, mut p, "arrow_target")?
+        arrow_progress: param_f32(pdef, mut p, "arrow_progress")?
+        arrow_nudge_x: param_f32(pdef, mut p, "arrow_nudge_x")?
+        arrow_nudge_y: param_f32(pdef, mut p, "arrow_nudge_y")?
+        arrow_pos_x: param_f32(pdef, mut p, "arrow_pos_x")?
+        arrow_pos_y: param_f32(pdef, mut p, "arrow_pos_y")?
+        arrow_bend: param_f32(pdef, mut p, "arrow_bend")?
     }
 }

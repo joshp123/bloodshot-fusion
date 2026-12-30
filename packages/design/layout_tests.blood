@@ -117,8 +117,76 @@ test "design: new page and several schemas parse cleanly with defaults" {
     let pp = parse_kv_params("")?
     let pg = parse_page_controls(mut pp)?
     assert pg.box_width == 1360.0 && pg.max_height == 810.0 && pg.drift.mode == 0i32
+    assert pg.crop_from.is_empty() && pg.crop_to.is_empty()
 
     let ps = parse_kv_params("")?
     let sv = parse_several_controls(mut ps)?
     assert sv.layout_mode == 0i32 && (sv.spread - 0.5).abs() < 0.001 && !sv.thin_outline && sv.drift.mode == 0i32
+}
+
+test "design: resolve_page_crop_bounds isolates slice between places without peeking into neighbouring lines" {
+    let doc = tweet.OcrDoc {
+        lines: [
+            tweet.OcrLine { text: "Preamble line right before the crop.", box: tweet.OcrBox { x: 0.1, y: 0.100, w: 0.70, h: 0.015 } },
+            tweet.OcrLine {
+                text: "Opening thesis of the excerpt.",
+                box: tweet.OcrBox { x: 0.1, y: 0.125, w: 0.65, h: 0.015 },
+                words: [
+                    tweet.OcrWord { text: "Opening", box: tweet.OcrBox { x: 0.10, y: 0.125, w: 0.16, h: 0.015 } },
+                    tweet.OcrWord { text: "thesis", box: tweet.OcrBox { x: 0.27, y: 0.125, w: 0.12, h: 0.015 } },
+                    tweet.OcrWord { text: "of", box: tweet.OcrBox { x: 0.40, y: 0.125, w: 0.05, h: 0.015 } },
+                    tweet.OcrWord { text: "the", box: tweet.OcrBox { x: 0.46, y: 0.125, w: 0.07, h: 0.015 } },
+                    tweet.OcrWord { text: "excerpt.", box: tweet.OcrBox { x: 0.54, y: 0.125, w: 0.21, h: 0.015 } },
+                ]
+            },
+            tweet.OcrLine { text: "1. Builders: fast generalists shipping prototypes", box: tweet.OcrBox { x: 0.1, y: 0.160, w: 0.78, h: 0.015 } },
+            tweet.OcrLine { text: "across product and tooling teams every week.", box: tweet.OcrBox { x: 0.1, y: 0.180, w: 0.72, h: 0.015 } },
+            tweet.OcrLine { text: "2. Operators: keeping infrastructure reliable", box: tweet.OcrBox { x: 0.1, y: 0.210, w: 0.76, h: 0.015 } },
+            tweet.OcrLine { text: "and secure under heavy production load.", box: tweet.OcrBox { x: 0.1, y: 0.230, w: 0.70, h: 0.015 } },
+            tweet.OcrLine { text: "3. Stewards: setting judgement and standards", box: tweet.OcrBox { x: 0.1, y: 0.260, w: 0.75, h: 0.015 } },
+            tweet.OcrLine { text: "when teams move fast.", box: tweet.OcrBox { x: 0.1, y: 0.280, w: 0.40, h: 0.015 } },
+        ]
+    }
+    assert resolve_page_crop_bounds(doc, "", "").is_none()
+
+    let .Some((ry0, ry1, cy0, cy1)) = resolve_page_crop_bounds(doc, "Opening thesis", "section:Operators") else {
+        assert false
+        return
+    }
+    assert (ry0 - 0.125).abs() < 0.001
+    assert (ry1 - 0.245).abs() < 0.001
+    // Clip bleed stays strictly below the preamble line (y1 = 0.115) and above section 3 (y0 = 0.260).
+    assert cy0 > 0.115 && cy0 <= ry0
+    assert cy1 >= ry1 && cy1 < 0.260
+
+    // Inverted crop returns None cleanly.
+    assert resolve_page_crop_bounds(doc, "section:Stewards", "Opening thesis").is_none()
+}
+
+test "design: scroll views and beside push stops interpolate smoothly across multi-stop paths" {
+    let views: Vec<ScrollStopView> = [
+        ScrollStopView { y_css: 240.0, css_cx: 297.0, scale: 2.35, paper_w: 1360.0 },
+        ScrollStopView { y_css: 480.0, css_cx: 297.0, scale: 2.55, paper_w: 1360.0 },
+        ScrollStopView { y_css: 0.0, css_cx: 297.0, scale: 1.88, paper_w: 1118.0 },
+    ]
+    let (v0, _) = eval_scroll_views(views, 600.0, 297.0, 1.88, 1118.0, 0.0, 0.0)
+    assert (v0.y_css - 240.0).abs() < 0.01 && (v0.scale - 2.35).abs() < 0.01 && (v0.paper_w - 1360.0).abs() < 0.01
+
+    let (vmid, vel) = eval_scroll_views(views, 600.0, 297.0, 1.88, 1118.0, 0.75, 0.02)
+    assert (vmid.y_css - 240.0).abs() < 0.01
+    assert (vmid.scale - 2.215).abs() < 0.01
+    assert (vmid.paper_w - 1239.0).abs() < 0.5
+    assert vel < 0.0
+
+    let (vend, _) = eval_scroll_views(views, 600.0, 297.0, 1.88, 1118.0, 1.0, 0.0)
+    assert vend.y_css.abs() < 0.01 && (vend.scale - 1.88).abs() < 0.01 && (vend.paper_w - 1118.0).abs() < 0.01
+
+    let stops: Vec<BesidePushStop> = [
+        BesidePushStop { card_x: 140.0, card_y: 40.0, card_w: 1640.0, card_h: 810.0, win_x: 900.0, win_y: 76.0, win_w: 844.0, win_h: 738.0, pic_corners: 14.0, img_ox: 0.0, img_oy: 0.0, img_w: 844.0, img_h: 738.0 },
+        BesidePushStop { card_x: 320.0, card_y: 40.0, card_w: 1280.0, card_h: 810.0, win_x: 320.0, win_y: 40.0, win_w: 1280.0, win_h: 810.0, pic_corners: 18.0, img_ox: 0.0, img_oy: 0.0, img_w: 1280.0, img_h: 810.0 },
+    ]
+    let b50 = eval_beside_stops(stops, 0.5)
+    assert (b50.card_x - 230.0).abs() < 0.1 && (b50.win_x - 610.0).abs() < 0.1
+    let b100 = eval_beside_stops(stops, 1.0)
+    assert (b100.card_x - b100.win_x).abs() < 0.001 && (b100.card_w - b100.win_w).abs() < 0.001
 }

@@ -12,6 +12,10 @@ test "design: single schema parses cleanly with exact defaults for all stock pri
     assert tw.box_width == 1360.0
     assert tw.text_size == 40.0
     assert tw.max_height == 810.0 && tw.pos_y == -99.0
+    assert tw.display_font.is_empty() && tw.accent_color.is_empty()
+    assert tw.arrow_label.is_empty() && tw.arrow_target.is_empty()
+    assert tw.arrow_progress == 0.0 && tw.arrow_nudge_x == 0.0 && tw.arrow_nudge_y == 0.0
+    assert tw.arrow_pos_x == 0.0 && tw.arrow_pos_y == 0.0 && tw.arrow_bend == 0.0
 
     let p1 = parse_kv_params("")?
     let pic = parse_picture_controls(mut p1)?

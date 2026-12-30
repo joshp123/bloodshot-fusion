@@ -771,3 +771,127 @@ test "resolve: split screen, pile linear clock, and picture over Camera compile 
         }
     }
 }
+
+test "resolve: tweet start_at, text_size, native arrow, and cropped page IDs stay stable as targets change" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-round2-tw-")?
+        let posts_dir = tmp.path()
+        let fixture = "{\"name\":\"Ada\",\"handle\":\"@ada\",\"avatar\":\"\",\"verified\":true,\"text\":\"Outer body copy\",\"pictures\":[],\"quoted\":[]}"
+        let wrote = try std.sys.write_text("$posts_dir/2001.json", fixture)
+        if wrote.is_err() {
+            tmp.close()?
+            assert false
+            return
+        }
+
+        let tr = Transcript.from_words([
+            SpokenWord { start: 1.0, end: 1.4, speaker: "HostA", word: "nested", turn: 0 },
+            SpokenWord { start: 1.5, end: 1.9, speaker: "HostA", word: "post", turn: 0 },
+            SpokenWord { start: 8.0, end: 8.4, speaker: "HostA", word: "scroll", turn: 0 },
+            SpokenWord { start: 8.5, end: 8.9, speaker: "HostA", word: "back", turn: 0 },
+            SpokenWord { start: 18.0, end: 18.4, speaker: "HostA", word: "badge", turn: 1 },
+            SpokenWord { start: 18.5, end: 18.9, speaker: "HostA", word: "demo", turn: 1 },
+            SpokenWord { start: 21.0, end: 21.4, speaker: "HostA", word: "point", turn: 1 },
+            SpokenWord { start: 21.5, end: 21.9, speaker: "HostA", word: "here", turn: 1 },
+            SpokenWord { start: 30.0, end: 30.4, speaker: "HostA", word: "crop", turn: 2 },
+            SpokenWord { start: 30.5, end: 30.9, speaker: "HostA", word: "one", turn: 2 },
+            SpokenWord { start: 36.0, end: 36.4, speaker: "HostA", word: "crop", turn: 3 },
+            SpokenWord { start: 36.5, end: 36.9, speaker: "HostA", word: "two", turn: 3 },
+        ])
+        let assets = EpisodeAssets {}
+        assets.tweets.insert("nested_post", "2001")
+        assets.tweets.insert("badge_post", "2001")
+        assets.pages.insert("sample_doc", "/tmp/sample_doc.png")
+
+        let ep1 = Episode.new(
+            Show.new(design.Look { posts_dir: posts_dir.clone(), display_font: "/tmp/Display.ttf" }, 25u32),
+            tr.clone(),
+            assets.clone(),
+        )
+        let plan1_res = try {
+            ep1.when("HostA", "nested post") { s =>
+                s.animate(thing_tweet("nested_post"), Put { text_size: 32.0 }) { t =>
+                    t.start_at(.QuotedTweet)
+                    t.highlight(tweet.PlaceSpec.words("inner phrase"))
+                    t.scroll_to(.PictureInside)
+                    t.highlight(tweet.PlaceSpec.words("chart phrase"))
+                    t.when("HostA", "scroll back") { t =>
+                        t.scroll_to(.Top)
+                        t.highlight(tweet.PlaceSpec.words("outer phrase"))
+                    }
+                }
+            }?
+            ep1.when("HostA", "badge demo") { s =>
+                s.animate(thing_tweet("badge_post", TweetLook { picture: .Beside })) { t =>
+                    t.push_in(.PictureInside)
+                    t.when("HostA", "point here") { t =>
+                        t.arrow("Active count", tweet.PlaceSpec.words("Project A"), nudge_x: 0.0625, nudge_y: -0.03125)
+                    }
+                }
+            }?
+            ep1.when("HostA", "crop one") { s =>
+                s.animate(thing_page("sample_doc", from: tweet.PlaceSpec.words("Opening"), to: tweet.PlaceSpec.section("Operators"))) { p =>
+                    p.highlight(tweet.PlaceSpec.section("Builders"))
+                }
+            }?
+            ep1.when("HostA", "crop two") { s =>
+                s.animate(thing_page("sample_doc", from: tweet.PlaceSpec.words("Opening"), to: tweet.PlaceSpec.section("Operators")), Put { then: true }) { p =>
+                    p.highlight(tweet.PlaceSpec.section("Operators"))
+                }
+            }?
+            (move ep1).finish()?
+        }
+
+        // Edit crop bounds and highlight targets on the same two page clips: their sync IDs must stay identical!
+        let ep2 = Episode.new(
+            Show.new(design.Look { posts_dir: posts_dir.clone(), display_font: "/tmp/Display.ttf" }, 25u32),
+            tr,
+            assets,
+        )
+        let plan2_res = try {
+            ep2.when("HostA", "crop one") { s =>
+                s.animate(thing_page("sample_doc", from: tweet.PlaceSpec.section("Builders"), to: tweet.PlaceSpec.section("Stewards"))) { p =>
+                    p.highlight(tweet.PlaceSpec.section("Stewards"))
+                }
+            }?
+            ep2.when("HostA", "crop two") { s =>
+                s.animate(thing_page("sample_doc", from: tweet.PlaceSpec.section("Stewards"), to: tweet.PlaceSpec.section("Finale")), Put { then: true }) { p =>
+                    p.highlight(tweet.PlaceSpec.section("Finale"))
+                }
+            }?
+            (move ep2).finish()?
+        }
+        tmp.close()?
+        let p1 = plan1_res?
+        let p2 = plan2_res?
+
+        // No separate BF Note spawned for the tweet arrow -> exactly 4 generators.
+        assert p1.generators.len() == 4
+        // 1. Nested tweet starts at @quoted_tweet, travels to @picture then @top, uses text_size 32, fit_whole 0.
+        assert p1.generators[0].generator == "BF Tweet"
+        assert p1.generators[0].inputs_json.contains("\"InputScrollTarget\":\"@quoted_tweet || @picture || @top\"")
+        assert p1.generators[0].inputs_json.contains("\"InputTextSize\":32")
+        assert p1.generators[0].inputs_json.contains("\"InputFitWhole\":0")
+        assert p1.generators[0].splines_json.contains("InputScroll")
+        assert p1.generators[0].splines_json.contains("InputHighlightProgress")
+
+        // 2. Native arrow on BF Tweet tracks push_in without a separate BF Note clip.
+        assert p1.generators[1].generator == "BF Tweet"
+        assert p1.generators[1].inputs_json.contains("\"InputArrowLabel\":\"Active count\"")
+        assert p1.generators[1].inputs_json.contains("\"InputArrowTarget\":\"Project A\"")
+        assert p1.generators[1].inputs_json.contains("\"InputArrowNudgeX\":0.0625")
+        assert p1.generators[1].inputs_json.contains("\"InputArrowNudgeY\":-0.03125")
+        assert p1.generators[1].inputs_json.contains("\"InputDisplayFont\":\"/tmp/Display.ttf\"")
+        assert p1.generators[1].splines_json.contains("InputArrowProgress")
+
+        // 3. Cropped pages emit InputCropFrom/InputCropTo, skip scroll chaining, stay distinct AND stable across target edits.
+        assert p1.generators[2].generator == "BF Page"
+        assert p1.generators[3].generator == "BF Page"
+        assert p1.generators[2].inputs_json.contains("\"InputCropFrom\":\"Opening\"")
+        assert p1.generators[2].inputs_json.contains("\"InputCropTo\":\"section:Operators\"")
+        assert !p1.generators[3].splines_json.contains("InputScroll")
+        assert p1.generators[2].id != p1.generators[3].id
+        assert p1.generators[2].id == p2.generators[0].id
+        assert p1.generators[3].id == p2.generators[1].id
+    }
+}

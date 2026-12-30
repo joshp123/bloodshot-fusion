@@ -177,6 +177,14 @@ pub struct TweetPlacement {
     /// Multi-stop highlight wipe cues (for sequential highlights separated by ` || `).
     pub highlight_stops: Vec<Cue> = []
     pub highlight_color: Option<ui.Color> = .None
+    pub arrow_label: str = ""
+    pub arrow_target: str = ""
+    pub arrow: Option<Cue> = .None
+    pub arrow_nudge_x: f32 = 0.0
+    pub arrow_nudge_y: f32 = 0.0
+    pub arrow_pos_x: f32 = 0.0
+    pub arrow_pos_y: f32 = 0.0
+    pub arrow_bend: f32 = 0.0
     pub drift: i32 = 0i32
     pub drift_amount: f32 = 0.07
     pub transition: str = ""
@@ -273,6 +281,8 @@ pub struct PagePlacement {
     pub pos_y: Option<f32> = .None
     pub corners: Option<f32> = .None
     pub crop_x: f32 = 0.0
+    pub crop_from: str = ""
+    pub crop_to: str = ""
     pub scroll_target: str = ""
     pub scroll_stops: Vec<Cue> = []
     pub highlight_phrase: str = ""
@@ -731,6 +741,7 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
     let inputs = json_obj([
         j_str("InputPostsDir", posts_dir),
         j_str("InputFontsDir", show.look.fonts_dir),
+        j_str("InputDisplayFont", show.look.display_font),
         j_str("InputTweetURL", status_id),
         j_num("InputBoxWidth", bw.to_f64()),
         j_num("InputTextSize", ts.to_f64()),
@@ -740,6 +751,7 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
         j_num("InputCorners", corners.to_f64()),
         j_int("InputTheme", 0i32),
         j_str("InputPaperColor", design.format_hex_color(paper)),
+        j_str("InputAccentColor", design.format_hex_color(show.look.palette.accent)),
         j_num("InputShadowRadius", show.look.card.shadow_radius.to_f64()),
         j_int("InputBackdrop", bg_mode),
         j_str("InputBackdropColor", bg_col),
@@ -757,6 +769,13 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
         j_str("InputPushInTarget", tp.push_in_target),
         j_str("InputHighlightPhrase", tp.highlight_phrase),
         j_str("InputHighlightColor", design.format_hex_color(hl_col)),
+        j_str("InputArrowLabel", tp.arrow_label),
+        j_str("InputArrowTarget", tp.arrow_target),
+        j_num("InputArrowNudgeX", tp.arrow_nudge_x.to_f64()),
+        j_num("InputArrowNudgeY", tp.arrow_nudge_y.to_f64()),
+        j_num("InputArrowPosX", tp.arrow_pos_x.to_f64()),
+        j_num("InputArrowPosY", tp.arrow_pos_y.to_f64()),
+        j_num("InputArrowBend", tp.arrow_bend.to_f64()),
         j_int("InputDrift", tp.drift),
         j_num("InputDriftAmount", tp.drift_amount.to_f64()),
     ])
@@ -779,6 +798,9 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
         splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cues_to_keys(tp.highlight_stops, show.fps, dur_f) })
     } else if tp.highlight is .Some(c) {
         splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cue_to_keys(c, show.fps, dur_f) })
+    }
+    if tp.arrow is .Some(c) {
+        splines.push(PlannedSpline { input_name: "InputArrowProgress", keys: cue_to_keys(c, show.fps, dur_f) })
     }
 
     let tr: Option<PlannedTransition> = if !tp.transition.is_empty() {
@@ -1282,6 +1304,8 @@ pub fn Show.page(mut show: Show, pp: PagePlacement) fails { bloodshot.Error } {
         j_num("InputCorners", corners.to_f64()),
         j_num("InputShadowRadius", show.look.card.shadow_radius.to_f64()),
         j_num("InputCropX", pp.crop_x.to_f64()),
+        j_str("InputCropFrom", pp.crop_from),
+        j_str("InputCropTo", pp.crop_to),
         j_str("InputScrollTarget", pp.scroll_target),
         j_str("InputHighlightPhrase", pp.highlight_phrase),
         j_str("InputHighlightColor", design.format_hex_color(hl_col)),
