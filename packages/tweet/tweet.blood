@@ -816,8 +816,9 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
     if include.picture && !post.pictures.is_empty() {
         let inner = col_w - 2.0 * PAD
         let bounded = include.fit_photo && include.window_css > 0.0
+        let footer_reserve: f32 = if include.view_metrics { 108.0 } else { 28.0 }
         let max_photo_css: f32 = if bounded {
-            std.num.max<f32>(96.0, include.window_css - y - 28.0)
+            std.num.max<f32>(96.0, include.window_css - y - footer_reserve)
         } else {
             10000.0
         }

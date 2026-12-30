@@ -308,7 +308,7 @@ test "resolve: chained page clips stay trim-isolated and several compiles row, s
         }?
         ep.when("HostA", "compare clips") { m =>
             m.animate(
-                thing_several([thing_clip("cam_a_raw"), thing_clip("cam_b_raw")], Arrange { as_layout: .Row, under: .CameraSettings }),
+                thing_several([thing_clip("cam_a_raw"), thing_clip("cam_b_raw")], Arrange { as: .Row, under: .CameraSettings }),
                 Put { drift: .SlowPush },
             ) { mv =>
                 mv.when("HostA", "now grade") { mv =>
@@ -319,7 +319,7 @@ test "resolve: chained page clips stay trim-isolated and several compiles row, s
         ep.when("HostA", "pile cards") { m =>
             m.show(thing_several(
                 [thing_picture("p1"), thing_picture("p2"), thing_picture("p3")],
-                Arrange { as_layout: .Pile, spread: 0.5, add: .SlowThenFaster, thin_outline: true },
+                Arrange { as: .Pile, spread: 0.5, add: .SlowThenFaster, thin_outline: true },
             ))
         }?
 
@@ -416,4 +416,57 @@ test "resolve: compile_moves compiles chart grow, highlight, keep, arrow, and ov
     assert cm.chart_arrow.is_some()
     assert cm.overlay_notes.len() == 1
     assert cm.overlay_notes[0].head == "Short note"
+}
+
+test "resolve: captions strip false starts, preserve mid-sentence case, and apply British spelling" {
+    let tr = Transcript.from_words([
+        SpokenWord { start: 0.0, end: 0.3, speaker: "HostA", word: "we", turn: 0 },
+        SpokenWord { start: 0.3, end: 0.6, speaker: "HostA", word: "realized", turn: 0 },
+        SpokenWord { start: 0.6, end: 0.9, speaker: "HostA", word: "the", turn: 0 },
+        SpokenWord { start: 0.9, end: 1.2, speaker: "HostA", word: "color", turn: 0 },
+        SpokenWord { start: 1.2, end: 1.5, speaker: "HostA", word: "grading", turn: 0 },
+        SpokenWord { start: 1.5, end: 1.8, speaker: "HostA", word: "and", turn: 0 },
+        SpokenWord { start: 1.8, end: 2.0, speaker: "HostA", word: "hallu-", turn: 0 },
+        SpokenWord { start: 2.0, end: 2.4, speaker: "HostA", word: "hallucination", turn: 0 },
+        SpokenWord { start: 2.4, end: 2.7, speaker: "HostA", word: "rate", turn: 0 },
+        SpokenWord { start: 2.7, end: 3.0, speaker: "HostA", word: "from", turn: 0 },
+        SpokenWord { start: 3.0, end: 3.2, speaker: "HostA", word: "my", turn: 0 },
+        SpokenWord { start: 3.2, end: 3.4, speaker: "HostA", word: "wri—", turn: 0 },
+        SpokenWord { start: 3.4, end: 3.8, speaker: "HostA", word: "wrist", turn: 0 },
+        SpokenWord { start: 3.8, end: 4.1, speaker: "HostA", word: "really", turn: 0 },
+        SpokenWord { start: 4.1, end: 4.5, speaker: "HostA", word: "matters", turn: 0 },
+        SpokenWord { start: 4.5, end: 4.9, speaker: "HostA", word: "every", turn: 0 },
+        SpokenWord { start: 4.9, end: 5.3, speaker: "HostA", word: "single", turn: 0 },
+        SpokenWord { start: 5.3, end: 5.7, speaker: "HostA", word: "day.", turn: 0 },
+    ])
+    let cues = tr.generate_captions(CaptionOptions { spellings: british_spellings() })
+    assert cues.len() >= 2
+    let joined = format_srt(cues)
+    assert joined.contains("We realised")
+    assert joined.contains("colour")
+    assert !joined.contains("hallu-")
+    assert !joined.contains("wri—")
+    assert joined.contains("hallucination")
+    assert joined.contains("wrist")
+    // Second cue continues the same sentence, so its first character stays lowercase.
+    let second_first = cues[1].lines[0].byte(0)
+    assert second_first >= 97u8 && second_first <= 122u8
+}
+
+test "resolve: several rejects unsupported text, chart, and prompt items" {
+    provide { std.sys.Host } {
+        let tr = Transcript.from_words([
+            SpokenWord { start: 1.0, end: 1.4, speaker: "HostA", word: "hello", turn: 0 },
+        ])
+        let ep = Episode.new(Show.new(design.Look {}, 25u32), tr.clone(), EpisodeAssets {})
+        let res = try ep.when("HostA", "hello") { s =>
+            s.show(thing_several([thing_text("Heading")]))
+        }
+        assert res.is_err()
+        let ep2 = Episode.new(Show.new(design.Look {}, 25u32), tr.clone(), EpisodeAssets {})
+        let res2 = try ep2.when("HostA", "hello") { s =>
+            s.show(thing_several([thing_prompt("Do the thing")]))
+        }
+        assert res2.is_err()
+    }
 }

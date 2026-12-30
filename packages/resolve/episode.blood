@@ -44,7 +44,7 @@ pub enum UnderMode { Nothing, CameraSettings }
 
 @derive(Copy)
 pub struct Arrange {
-    pub as_layout: ArrangeAs = .Row
+    pub as: ArrangeAs = .Row
     pub spread: f64 = 0.5
     pub add: AddMode = .Together
     pub thin_outline: bool = false
@@ -122,6 +122,8 @@ pub struct EpisodeAssets {
     pub tweets: Map<str, str> = Map.new()
     pub pictures: Map<str, str> = Map.new()
     pub clips: Map<str, str> = Map.new()
+    /// Optional clip-name -> original camera file (or moov metadata stub) for `under: .CameraSettings`.
+    pub clip_meta_sources: Map<str, str> = Map.new()
     /// Optional clip-name -> graded flag map (`true` shows `Graded | Rec.709` under `under=camera_settings`).
     pub graded_clips: Map<str, bool> = Map.new()
     pub pages: Map<str, str> = Map.new()
@@ -645,7 +647,15 @@ priv fn validate_thing_assets(assets: EpisodeAssets, block_label: str, thing: Th
                 fail bloodshot.err(.InvalidInput, "[$block_label]: several() requires at least one item")
             }
             for child in things {
-                validate_thing_assets(assets, block_label, child)?
+                match child {
+                    .Tweet { .. } | .Picture { .. } | .Clip { .. } | .Page { .. } => {
+                        validate_thing_assets(assets, block_label, child)?
+                    }
+                    .Text { head, .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: several() does not support text('$head'); only tweet, picture, clip, and page items are supported")
+                    .Chart { name, .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: several() does not support chart('$name'); only tweet, picture, clip, and page items are supported")
+                    .Prompt { .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: several() does not support prompt(); only tweet, picture, clip, and page items are supported")
+                    .Several { .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: nested several() inside several() is not supported")
+                }
             }
         }
     }
@@ -746,7 +756,7 @@ priv fn drift_to_i32(d: Drift) -> i32 {
     match d { .Still => 0i32, .SlowPush => 1i32, .SlowPull => 2i32 }
 }
 
-priv fn thing_to_several_item(assets: EpisodeAssets, t: Thing) -> design.SeveralItemSpec {
+priv fn thing_to_several_item(assets: EpisodeAssets, block_label: str, t: Thing) -> design.SeveralItemSpec fails { bloodshot.Error } {
     match t {
         .Picture { name } => .Picture { path: assets.pictures.lookup(name) ?? name.clone() }
         .Clip { name } => .Clip { path: assets.clips.lookup(name) ?? name.clone(), start_s: 0.0 }
@@ -757,7 +767,10 @@ priv fn thing_to_several_item(assets: EpisodeAssets, t: Thing) -> design.Several
             counts: look.counts
         }
         .Page { name } => .Page { path: assets.pages.lookup(name) ?? name.clone() }
-        _ => .Picture { path: "" }
+        .Text { head, .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: several() does not support text('$head')")
+        .Chart { name, .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: several() does not support chart('$name')")
+        .Prompt { .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: several() does not support prompt()")
+        .Several { .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: nested several() inside several() is not supported")
     }
 }
 
@@ -809,8 +822,16 @@ priv fn Moment.place_thing(
     let id = m.stable_id(thing)
     let drift_i = drift_to_i32(put.drift)
 
+    let placed_dur_s = dur_s
+    let meta_name = id.clone()
+    let record_meta = true
+    let track_in_moment = put.over != .LastThing
+    let next_page_name = ""
+    let next_page_place: Option<tweet.PlaceSpec> = .None
+
     match thing {
         .Tweet { name, look } => {
+            meta_name = name.clone()
             let url = m.ep.assets.tweets.lookup(name) ?? name.clone()
             let (sc_target, sc_stops, hl_phrase, hl_stops, pi_target, pi_stops): (str, Vec<Cue>, str, Vec<Cue>, str, Vec<Cue>) = match compiled {
                 .Some(cm) => (cm.scroll_target.clone(), cm.scroll_stops.clone(), cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.push_in_target.clone(), cm.push_in_stops.clone())
@@ -846,21 +867,9 @@ priv fn Moment.place_thing(
                 transition
                 enforce_reading_pace: false
             })?
-            let dur_f = (dur_s * m.ep.show.fps.to_f64() + 0.5).to_i64()
-            m.ep.clip_meta.push(ClipTimingMeta {
-                id: id.clone(), name: name.clone(), track: target_track,
-                at_frame, duration_frames: dur_f, move_count, moves_end_s, block_label: m.label.clone()
-            })
-            if put.over != .LastThing {
-                m.placed_in_moment += 1
-                m.last_in_moment_id = id.clone()
-                m.last_in_moment_dur_s = dur_s
-                m.next_clip_s = clip_start_s + dur_s
-            }
-            m.ep.last_page_name = ""
-            m.ep.last_page_place = .None
         }
         .Picture { name } => {
+            meta_name = name.clone()
             let img = m.ep.assets.pictures.lookup(name) ?? fail bloodshot.err(.InvalidInput, "[${m.label}]: unknown picture '$name'")
             let (hl_phrase, hl_stops, pi_target, pi_stops): (str, Vec<Cue>, str, Vec<Cue>) = match compiled {
                 .Some(cm) => (cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.push_in_target.clone(), cm.push_in_stops.clone())
@@ -882,24 +891,12 @@ priv fn Moment.place_thing(
                 push_in_stops: pi_stops
                 drift: drift_i
             })?
-            let dur_f = (dur_s * m.ep.show.fps.to_f64() + 0.5).to_i64()
-            m.ep.clip_meta.push(ClipTimingMeta {
-                id: id.clone(), name: name.clone(), track: target_track,
-                at_frame, duration_frames: dur_f, move_count, moves_end_s, block_label: m.label.clone()
-            })
-            if put.over != .LastThing {
-                m.placed_in_moment += 1
-                m.last_in_moment_id = id.clone()
-                m.last_in_moment_dur_s = dur_s
-                m.next_clip_s = clip_start_s + dur_s
-            }
-            m.ep.last_page_name = ""
-            m.ep.last_page_place = .None
         }
         .Clip { name } => {
+            record_meta = false
             let path = m.ep.assets.clips.lookup(name) ?? fail bloodshot.err(.InvalidInput, "[${m.label}]: unknown clip '$name'")
-            if put.over == .Dots {
-                // Over the show dots: render as a rounded framed live video card (or full-bleed if pre-composited).
+            if put.over == .Dots && !put.full_bleed {
+                // Over the show dots: render as a rounded framed live video card.
                 m.ep.show.picture(PicturePlacement {
                     id: id.clone()
                     name: name.clone()
@@ -907,13 +904,14 @@ priv fn Moment.place_thing(
                     at
                     seconds: dur_s
                     track: target_track
-                    fit_mode: if put.full_bleed { 1i32 } else { 0i32 }
+                    fit_mode: 0i32
                     box_width: if put.box_width > 0.0 { put.box_width } else { 1500.0 }
                     max_height: 790.0
                     pos_y: .Some(-99.0)
                     drift: drift_i
                 })?
             } else {
+                // Full-bleed or over-camera video clips play directly via Resolve's native hardware decoder.
                 m.ep.show.media(MediaPlacement {
                     id: id.clone()
                     name: name.clone()
@@ -923,16 +921,9 @@ priv fn Moment.place_thing(
                     track: target_track
                 })?
             }
-            if put.over != .LastThing {
-                m.placed_in_moment += 1
-                m.last_in_moment_id = id.clone()
-                m.last_in_moment_dur_s = dur_s
-                m.next_clip_s = clip_start_s + dur_s
-            }
-            m.ep.last_page_name = ""
-            m.ep.last_page_place = .None
         }
         .Page { name } => {
+            meta_name = name.clone()
             let img = m.ep.assets.pages.lookup(name) ?? fail bloodshot.err(.InvalidInput, "[${m.label}]: unknown page '$name'")
             let (raw_places, hl_phrase, hl_stops): (Vec<tweet.PlaceSpec>, str, Vec<Cue>) = match compiled {
                 .Some(cm) => (cm.scroll_places.clone(), cm.highlight_phrase.clone(), cm.highlight_stops.clone())
@@ -982,34 +973,23 @@ priv fn Moment.place_thing(
                 highlight_stops: eff_hl_stops
                 drift: drift_i
             })?
-            let dur_f = (dur_s * m.ep.show.fps.to_f64() + 0.5).to_i64()
-            m.ep.clip_meta.push(ClipTimingMeta {
-                id: id.clone(), name: name.clone(), track: target_track,
-                at_frame, duration_frames: dur_f, move_count, moves_end_s, block_label: m.label.clone()
-            })
-            if put.over != .LastThing {
-                m.placed_in_moment += 1
-                m.last_in_moment_id = id.clone()
-                m.last_in_moment_dur_s = dur_s
-                m.next_clip_s = clip_start_s + dur_s
-            }
-            m.ep.last_page_name = name.clone()
-            m.ep.last_page_place = ending_place
+            next_page_name = name.clone()
+            next_page_place = ending_place
         }
         .Several { things, arrange } => {
             let items: Vec<design.SeveralItemSpec> = []
             for th in things {
-                items.push(thing_to_several_item(m.ep.assets, th))
+                items.push(thing_to_several_item(m.ep.assets, m.label, th)?)
             }
             let swap_items: Vec<design.SeveralItemSpec> = []
             let swap_stops: Vec<Cue> = []
             if compiled is .Some(cm) {
                 for th in cm.swap_things {
-                    swap_items.push(thing_to_several_item(m.ep.assets, th))
+                    swap_items.push(thing_to_several_item(m.ep.assets, m.label, th)?)
                 }
                 swap_stops = cm.swap_stops.clone()
             }
-            let is_pile = arrange.as_layout == .Pile
+            let is_pile = arrange.as == .Pile
             let is_cam_under = arrange.under == .CameraSettings
             let layout_mode = if is_pile { 1i32 } else { 0i32 }
             let add_mode = if arrange.add == .SlowThenFaster { 1i32 } else { 0i32 }
@@ -1030,6 +1010,7 @@ priv fn Moment.place_thing(
             } else {
                 dur_s
             }
+            placed_dur_s = eff_dur
             let reveal_cue: Option<Cue> = if is_pile && add_mode == 1i32 {
                 .Some(Cue.glide(0.0, pile_dur))
             } else {
@@ -1058,11 +1039,25 @@ priv fn Moment.place_thing(
             })?
             if is_cam_under {
                 let paths: Vec<str> = []
+                let cam_names: Vec<str> = []
+                let chips_lists: Vec<Vec<str>> = []
                 let graded: Vec<bool> = []
+                let any_probed = false
                 for th in things {
                     if th is .Clip { name } {
-                        paths.push(m.ep.assets.clips.lookup(name) ?? name.clone())
-                        graded.push(m.ep.assets.graded_clips.lookup(name) ?? false)
+                        let clip_p = m.ep.assets.clips.lookup(name) ?? name.clone()
+                        let meta_p = m.ep.assets.clip_meta_sources.lookup(name) ?? clip_p.clone()
+                        let is_g = m.ep.assets.graded_clips.lookup(name) ?? false
+                        paths.push(meta_p.clone())
+                        graded.push(is_g)
+                        if (try design.read_camera_metadata(meta_p)).ok() is .Some(meta) {
+                            any_probed = true
+                            cam_names.push(meta.camera_name.clone())
+                            chips_lists.push(meta.chips(is_g))
+                        } else {
+                            cam_names.push("")
+                            chips_lists.push([])
+                        }
                     }
                 }
                 let swap_chips_lists: Vec<Vec<str>> = []
@@ -1089,27 +1084,20 @@ priv fn Moment.place_thing(
                         seconds: eff_dur
                         track: cam_track
                         video_paths: paths
+                        camera_names: if any_probed { cam_names } else { [] }
+                        chips_lists: if any_probed { chips_lists } else { [] }
                         graded_flags: graded
                         swap_chips_lists
                         swap: cam_swap
                     })?
                 }
             }
-            let dur_f = (eff_dur * m.ep.show.fps.to_f64() + 0.5).to_i64()
-            m.ep.clip_meta.push(ClipTimingMeta {
-                id: id.clone(), name: id.clone(), track: target_track,
-                at_frame, duration_frames: dur_f, move_count, moves_end_s, block_label: m.label.clone()
-            })
-            if put.over != .LastThing {
-                m.placed_in_moment += 1
-                m.last_in_moment_id = id.clone()
-                m.last_in_moment_dur_s = eff_dur
-                m.next_clip_s = clip_start_s + eff_dur
-            }
-            m.ep.last_page_name = ""
-            m.ep.last_page_place = .None
         }
         .Text { head, rest } => {
+            record_meta = false
+            track_in_moment = put.over != .LastThing && put.over != .Camera
+            next_page_name = m.ep.last_page_name.clone()
+            next_page_place = m.ep.last_page_place.clone()
             let is_speaker_badge = put.on == .TornPaper && put.over == .Camera && put.at != .Top && rest.starts_with("@")
             let anchor: i32 = match put.at { .Left => 0i32, .Right => 1i32, .Top => 2i32, .Middle => 3i32 }
             let box_w: f32 = if is_speaker_badge {
@@ -1158,18 +1146,14 @@ priv fn Moment.place_thing(
                 tilt_deg: tilt
                 reveal: .Some(Cue.glide(0.0, 0.35))
             })?
-            if put.over != .LastThing && put.over != .Camera {
-                m.placed_in_moment += 1
-                m.last_in_moment_id = id.clone()
-                m.last_in_moment_dur_s = dur_s
-                m.next_clip_s = clip_start_s + dur_s
-            }
         }
         .Prompt { words } => {
+            meta_name = "Prompt"
             let pd = m.ep.assets.prompt_defaults
             let type_end = std.num.clamp<f64>(words.len().to_f64() * 0.045, 1.4, 3.0)
             let send_at = type_end + 0.5
             let clip_dur = std.num.max<f64>(dur_s, send_at + 2.4)
+            placed_dur_s = clip_dur
             m.ep.show.prompt(PromptPlacement {
                 id: id.clone()
                 name: "Prompt"
@@ -1186,22 +1170,10 @@ priv fn Moment.place_thing(
                 send_cue: .Some(Cue.glide(send_at, send_at + 0.65))
                 elapsed_cue: .Some(Cue.range(send_at, clip_dur, 1.0, std.num.max<f32>(2.0, (clip_dur - send_at).to_f32())))
             })?
-            let dur_f = (clip_dur * m.ep.show.fps.to_f64() + 0.5).to_i64()
-            m.ep.clip_meta.push(ClipTimingMeta {
-                id: id.clone(), name: "Prompt", track: target_track,
-                at_frame, duration_frames: dur_f, move_count, moves_end_s, block_label: m.label.clone()
-            })
-            if put.over != .LastThing {
-                m.placed_in_moment += 1
-                m.last_in_moment_id = id.clone()
-                m.last_in_moment_dur_s = clip_dur
-                m.next_clip_s = clip_start_s + clip_dur
-            }
-            m.ep.last_page_name = ""
-            m.ep.last_page_place = .None
         }
         .Chart { name, look } => {
             let ca = m.ep.assets.charts.lookup(name) ?? fail bloodshot.err(.InvalidInput, "[${m.label}]: unknown chart '$name'")
+            meta_name = ca.title.clone()
             let (rev_cue, hl_bars, foc_cue, kp_bars, kp_cue, arw_lbl, arw_tgt, arw_cue): (Option<Cue>, str, Option<Cue>, str, Option<Cue>, str, str, Option<Cue>) = match compiled {
                 .Some(cm) => (cm.grow, cm.chart_highlight_bars.clone(), cm.chart_focus, cm.keep_bars.clone(), cm.keep, cm.chart_arrow_label.clone(), cm.chart_arrow_target.clone(), cm.chart_arrow)
                 .None => (.None, "", .None, "", .None, "", "", .None)
@@ -1227,21 +1199,25 @@ priv fn Moment.place_thing(
                 reveal: rev_cue
                 focus: foc_cue
             })?
-            let dur_f = (dur_s * m.ep.show.fps.to_f64() + 0.5).to_i64()
-            m.ep.clip_meta.push(ClipTimingMeta {
-                id: id.clone(), name: ca.title.clone(), track: target_track,
-                at_frame, duration_frames: dur_f, move_count, moves_end_s, block_label: m.label.clone()
-            })
-            if put.over != .LastThing {
-                m.placed_in_moment += 1
-                m.last_in_moment_id = id.clone()
-                m.last_in_moment_dur_s = dur_s
-                m.next_clip_s = clip_start_s + dur_s
-            }
-            m.ep.last_page_name = ""
-            m.ep.last_page_place = .None
         }
     }
+
+    // Shared clip bookkeeping (done once for every kind of thing).
+    if record_meta {
+        let dur_f = (placed_dur_s * m.ep.show.fps.to_f64() + 0.5).to_i64()
+        m.ep.clip_meta.push(ClipTimingMeta {
+            id: id.clone(), name: meta_name, track: target_track,
+            at_frame, duration_frames: dur_f, move_count, moves_end_s, block_label: m.label.clone()
+        })
+    }
+    if track_in_moment {
+        m.placed_in_moment += 1
+        m.last_in_moment_id = id.clone()
+        m.last_in_moment_dur_s = placed_dur_s
+        m.next_clip_s = clip_start_s + placed_dur_s
+    }
+    m.ep.last_page_name = next_page_name
+    m.ep.last_page_place = next_page_place
 
     // Place any child overlay notes (`t.note(...)`, `p.note(...)`) and non-chart arrows (`p.arrow(...)`),
     // timed relative to THIS clip's timeline start (`tl_s`).

@@ -465,7 +465,8 @@ static OfxStatus bfDescribe(int idx, OfxImageEffectHandle effect) {
     gPropSuite->propSetInt(props, kOfxImageEffectPluginPropHostFrameThreading, 0, 0);
     gPropSuite->propSetInt(props, kOfxImageEffectPropSupportsMultiResolution, 0, 0);
     gPropSuite->propSetInt(props, kOfxImageEffectPropSupportsTiles, 0, 0);
-    gPropSuite->propSetInt(props, kOfxImageEffectPropTemporalClipAccess, 0, 0);
+    int isTemporal = [pdef[@"pass_time"] boolValue] ? 1 : 0;
+    gPropSuite->propSetInt(props, kOfxImageEffectPropTemporalClipAccess, 0, isTemporal);
     gPropSuite->propSetInt(props, kOfxImageEffectPluginPropFieldRenderTwiceAlways, 0, 0);
     gPropSuite->propSetInt(props, kOfxImageEffectPropSupportsMultipleClipPARs, 0, 0);
     gPropSuite->propSetString(props, kOfxImageEffectPropMetalRenderSupported, 0, "true");
@@ -477,7 +478,8 @@ static OfxStatus bfDescribeInContext(int idx, OfxImageEffectHandle effect) {
     OfxPropertySetHandle srcProps = NULL, dstProps = NULL;
     gEffectSuite->clipDefine(effect, kOfxImageEffectSimpleSourceClipName, &srcProps);
     gPropSuite->propSetString(srcProps, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA);
-    gPropSuite->propSetInt(srcProps, kOfxImageEffectPropTemporalClipAccess, 0, 0);
+    int isTemporal = [pdef[@"pass_time"] boolValue] ? 1 : 0;
+    gPropSuite->propSetInt(srcProps, kOfxImageEffectPropTemporalClipAccess, 0, isTemporal);
     gPropSuite->propSetInt(srcProps, kOfxImageEffectPropSupportsTiles, 0, 0);
     gPropSuite->propSetInt(srcProps, kOfxImageClipPropIsMask, 0, 0);
     gPropSuite->propSetInt(srcProps, kOfxImageClipPropOptional, 0, 1);

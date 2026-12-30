@@ -956,6 +956,10 @@ pub fn Show.picture(mut show: Show, pp: PicturePlacement) fails { bloodshot.Erro
     } else if pp.highlight is .Some(h) {
         if h.reveal is .Some(c) { splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cue_to_keys(c, show.fps, dur_f) }) }
     }
+    if design.is_video_path(pp.image) {
+        // Keep Fusion evaluating every frame when playing a live video clip (no-op visually when Drift = Still).
+        splines.push(PlannedSpline { input_name: "InputDriftProgress", keys: cue_to_keys(Cue.range(0.0, pp.seconds, 0.0, 1.0), show.fps, dur_f) })
+    }
 
     show.generators.push(PlannedGenerator {
         id: pp.id.clone()
@@ -1264,6 +1268,13 @@ pub fn Show.several(mut show: Show, sp: SeveralPlacement)
     }
     if !sp.swap_stops.is_empty() {
         splines.push(PlannedSpline { input_name: "InputSwap", keys: cues_to_keys(sp.swap_stops, show.fps, dur_f) })
+    }
+    let has_video_item = for it in sp.items {
+        if it is .Clip { .. } { break true }
+    } else { false }
+    if has_video_item {
+        // Keep Fusion evaluating every frame when playing live video clips inside BF Several.
+        splines.push(PlannedSpline { input_name: "InputDriftProgress", keys: cue_to_keys(Cue.range(0.0, sp.seconds, 0.0, 1.0), show.fps, dur_f) })
     }
 
     show.generators.push(PlannedGenerator {

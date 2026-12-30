@@ -230,17 +230,146 @@ priv fn is_word_char(b: u8) -> bool {
     (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8
 }
 
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn match_case(orig: str, rep: str) -> str {
+    if orig.is_empty() || rep.is_empty() { return rep.clone() }
+    let b0 = orig.byte(0)
+    if b0 >= 65u8 && b0 <= 90u8 {
+        return capitalize_first(rep)
+    }
+    rep.clone()
+}
+
 priv fn apply_spelling(word: str, spellings: Map<str, str>) -> str {
     if spellings.is_empty() || word.is_empty() { return word.clone() }
     let lo: u64 = 0
     while lo < word.len() && !is_word_char(word.byte(lo)) { lo += 1 }
     let hi: u64 = word.len()
     while hi > lo && !is_word_char(word.byte(hi - 1)) { hi -= 1 }
-    let core = word[lo..hi]
-    match spellings.lookup(core) {
-        .Some(rep) => "${word[0..lo]}$rep${word[hi..word.len()]}"
+    let core = word[lo..hi].clone()
+    if spellings.lookup(core) is .Some(rep) {
+        return "${word[0..lo]}$rep${word[hi..word.len()]}"
+    }
+    let low = ascii_lower_str(core)
+    match spellings.lookup(low) {
+        .Some(rep) => "${word[0..lo]}${match_case(core, rep)}${word[hi..word.len()]}"
         .None => word.clone()
     }
+}
+
+/// Standard British English spelling map for transcript captions (case-preserving).
+pub fn british_spellings() -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("color", "colour")
+    m.insert("colors", "colours")
+    m.insert("colored", "coloured")
+    m.insert("coloring", "colouring")
+    m.insert("favorite", "favourite")
+    m.insert("favorites", "favourites")
+    m.insert("behavior", "behaviour")
+    m.insert("behaviors", "behaviours")
+    m.insert("flavor", "flavour")
+    m.insert("flavors", "flavours")
+    m.insert("gray", "grey")
+    m.insert("realize", "realise")
+    m.insert("realized", "realised")
+    m.insert("realizing", "realising")
+    m.insert("realizes", "realises")
+    m.insert("optimize", "optimise")
+    m.insert("optimized", "optimised")
+    m.insert("optimizing", "optimising")
+    m.insert("optimization", "optimisation")
+    m.insert("summarize", "summarise")
+    m.insert("summarized", "summarised")
+    m.insert("summarizing", "summarising")
+    m.insert("analyze", "analyse")
+    m.insert("analyzed", "analysed")
+    m.insert("analyzing", "analysing")
+    m.insert("customize", "customise")
+    m.insert("customized", "customised")
+    m.insert("customizing", "customising")
+    m.insert("prioritize", "prioritise")
+    m.insert("prioritized", "prioritised")
+    m.insert("categorize", "categorise")
+    m.insert("categorized", "categorised")
+    m.insert("standardize", "standardise")
+    m.insert("standardized", "standardised")
+    m.insert("standardization", "standardisation")
+    m.insert("organize", "organise")
+    m.insert("organized", "organised")
+    m.insert("organizing", "organising")
+    m.insert("organization", "organisation")
+    m.insert("organizations", "organisations")
+    m.insert("recognize", "recognise")
+    m.insert("recognized", "recognised")
+    m.insert("memorize", "memorise")
+    m.insert("memorized", "memorised")
+    m.insert("utilize", "utilise")
+    m.insert("utilized", "utilised")
+    m.insert("visualize", "visualise")
+    m.insert("visualized", "visualised")
+    m.insert("specialized", "specialised")
+    m.insert("specialize", "specialise")
+    m.insert("centralized", "centralised")
+    m.insert("centralize", "centralise")
+    m.insert("criticizing", "criticising")
+    m.insert("criticize", "criticise")
+    m.insert("criticized", "criticised")
+    m.insert("apologize", "apologise")
+    m.insert("apologized", "apologised")
+    m.insert("modeling", "modelling")
+    m.insert("modeled", "modelled")
+    m.insert("leveled", "levelled")
+    m.insert("leveling", "levelling")
+    m.insert("canceled", "cancelled")
+    m.insert("canceling", "cancelling")
+    m.insert("traveled", "travelled")
+    m.insert("traveling", "travelling")
+    m.insert("labeled", "labelled")
+    m.insert("labeling", "labelling")
+    m.insert("center", "centre")
+    m.insert("centers", "centres")
+    m.insert("centered", "centred")
+    m.insert("defense", "defence")
+    m.insert("offense", "offence")
+    m.insert("skeptical", "sceptical")
+    m.insert("artifact", "artefact")
+    m.insert("artifacts", "artefacts")
+    m
+}
+
+/// True when `word` is a spoken cut-off false start (e.g. `"hallu-"` before `"hallucination"`,
+/// `"wri—"` before `"wrist"`, or any trailing ASCII hyphen fragment like `"im-"` / `"be-"`).
+priv fn is_false_start_token(word: str, next_word: str) -> bool {
+    let w = word.trim()
+    if w.is_empty() { return false }
+    if w.ends_with("-") { return true }
+    if w.ends_with("—") {
+        let stem = norm_word(w)
+        let next_n = norm_word(next_word)
+        if stem.is_empty() { return true }
+        if !next_n.is_empty() && next_n.starts_with(stem) { return true }
+    }
+    false
+}
+
+/// Filter false starts from a speaker's caption stream without affecting phrase search indices.
+priv fn clean_caption_stream(stream: Vec<SpokenWord>) -> Vec<SpokenWord> {
+    let out: Vec<SpokenWord> = []
+    for i in 0..stream.len() {
+        let next_w = if i + 1 < stream.len() { stream[i + 1].word } else { "" }
+        if is_false_start_token(stream[i].word, next_w) { continue }
+        out.push(stream[i].clone())
+    }
+    out
 }
 
 priv fn strip_trailing_comma(s: str) -> str {
@@ -326,13 +455,15 @@ priv fn capitalize_first(s: str) -> str {
 }
 
 /// Wrap one cue's words into at most `max_lines` visually balanced lines.
-priv fn wrap_one_cue_lines(words: Vec<SpokenWord>, opts: CaptionOptions) -> Vec<str> {
+/// Only capitalizes the first word when `capitalize_start` is true (sentence boundary), preserving
+/// natural mid-sentence lowercase continuations.
+priv fn wrap_one_cue_lines(words: Vec<SpokenWord>, opts: CaptionOptions, capitalize_start: bool) -> Vec<str> {
     if words.is_empty() { return [] }
     let shown: Vec<str> = []
     let total_chars: u64 = 0
     for i in 0..words.len() {
         let w = apply_spelling(words[i].word, opts.spellings)
-        let w2 = if i == 0 { capitalize_first(w) } else { w }
+        let w2 = if i == 0 && capitalize_start { capitalize_first(w) } else { w }
         if i > 0 { total_chars += 1 }
         total_chars += w2.len()
         shown.push(w2)
@@ -374,7 +505,7 @@ priv fn wrap_caption_segment(words: Vec<SpokenWord>, opts: CaptionOptions) -> Ve
     let cue_cap = std.num.max<u64>(opts.max_chars, opts.max_chars * opts.max_lines)
     let soft_cap = (cue_cap * 9) / 10
     if total_chars <= cue_cap {
-        let lines = wrap_one_cue_lines(words, opts)
+        let lines = wrap_one_cue_lines(words, opts, true)
         return [CaptionCue {
             start_s: words[0].start
             end_s: words[words.len() - 1].end
@@ -388,11 +519,12 @@ priv fn wrap_caption_segment(words: Vec<SpokenWord>, opts: CaptionOptions) -> Ve
     let cues: Vec<CaptionCue> = []
     let start_i: u64 = 0
     let rem_cues = n_cues
+    let next_starts_sentence = true
     while start_i < words.len() {
         if rem_cues <= 1 || words.len() - start_i <= 4 {
             let chunk: Vec<SpokenWord> = []
             for j in start_i..words.len() { chunk.push(words[j].clone()) }
-            let lines = wrap_one_cue_lines(chunk, opts)
+            let lines = wrap_one_cue_lines(chunk, opts, next_starts_sentence)
             cues.push(CaptionCue {
                 start_s: chunk[0].start
                 end_s: chunk[chunk.len() - 1].end
@@ -425,7 +557,8 @@ priv fn wrap_caption_segment(words: Vec<SpokenWord>, opts: CaptionOptions) -> Ve
         }
         let chunk: Vec<SpokenWord> = []
         for j in start_i..best_end { chunk.push(words[j].clone()) }
-        let lines = wrap_one_cue_lines(chunk, opts)
+        let lines = wrap_one_cue_lines(chunk, opts, next_starts_sentence)
+        next_starts_sentence = ends_sentence(chunk[chunk.len() - 1].word)
         cues.push(CaptionCue {
             start_s: chunk[0].start
             end_s: chunk[chunk.len() - 1].end
@@ -459,7 +592,7 @@ pub fn Transcript.generate_captions(t: Transcript, opts: CaptionOptions = Captio
     let speakers = distinct_speakers(t.words)
     let all_utts: Vec<Utterance> = []
     for sp in speakers {
-        let stream = t.speaker_stream(sp)
+        let stream = clean_caption_stream(t.speaker_stream(sp))
         for u in speaker_utterances(stream, opts.pause_gap_s) {
             all_utts.push(u.clone())
         }
