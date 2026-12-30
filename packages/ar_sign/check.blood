@@ -106,15 +106,18 @@ priv fn sample_slab_lin(bgra: [u8], sw: u64, sh: u64, u: f32, v: f32) -> [f32; 4
     acc
 }
 
-priv fn perceptual_luma_rgba(img: [u8], iw: i64, ih: i64, x: i64, y: i64) -> f32 {
+priv fn perceptual_rgb_rgba(img: [u8], iw: i64, ih: i64, x: i64, y: i64) -> [f32; 3] {
     let cx = std.num.max<i64>(0, std.num.min<i64>(iw - 1, x)).to_u64()
     let cy = std.num.max<i64>(0, std.num.min<i64>(ih - 1, y)).to_u64()
     let idx = (cy * iw.to_u64() + cx) * 4
     let r = srgb_u8_to_lin(img[idx + 0])
     let g = srgb_u8_to_lin(img[idx + 1])
     let b = srgb_u8_to_lin(img[idx + 2])
-    let lum = std.f32.max(0.0, 0.2126 * r + 0.7152 * g + 0.0722 * b)
-    std.f32.pow(std.f32.clamp(lum, 0.0, 2.0), 0.45)
+    [
+        std.f32.pow(std.f32.clamp(r, 0.0, 2.0), 0.45),
+        std.f32.pow(std.f32.clamp(g, 0.0, 2.0), 0.45),
+        std.f32.pow(std.f32.clamp(b, 0.0, 2.0), 0.45),
+    ]
 }
 
 /// Composite one real 4K frame PNG with a Bloodshot `SignSpec` + `.bsoc` v2 occlusion cache
@@ -268,46 +271,58 @@ pub fn check_ar_sign_frame(
                         if w_plane[my * rw.to_u64() + mx] < 204u8 { continue }
                     }
                 }
-                let lc = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i)
-                if lc > 0.94 { continue }
-                let lx_p4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i + 4, fy_i)
-                let lx_m4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i - 4, fy_i)
-                let ly_p4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i + 4)
-                let ly_m4 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i - 4)
-                if std.f32.max(std.f32.max(lx_p4, lx_m4), std.f32.max(ly_p4, ly_m4)) > 0.97 { continue }
-                let g4 = std.f32.sqrt((lx_p4 - lx_m4) * (lx_p4 - lx_m4) + (ly_p4 - ly_m4) * (ly_p4 - ly_m4))
-                if g4 > 0.14 {
-                    let lx_p1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i + 1, fy_i)
-                    let lx_m1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i - 1, fy_i)
-                    let ly_p1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i + 1)
-                    let ly_m1 = perceptual_luma_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i - 1)
-                    let g1 = std.f32.sqrt((lx_p1 - lx_m1) * (lx_p1 - lx_m1) + (ly_p1 - ly_m1) * (ly_p1 - ly_m1))
-                    if g1 > 0.12 * g4 {
-                        ratios.push(std.f32.min(1.0, g1 / g4))
+                let cc = perceptual_rgb_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i)
+                let cp4x = perceptual_rgb_rgba(src_img.pixels.view_of(), iw, ih, fx_i + 4, fy_i)
+                let cm4x = perceptual_rgb_rgba(src_img.pixels.view_of(), iw, ih, fx_i - 4, fy_i)
+                let cp4y = perceptual_rgb_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i + 4)
+                let cm4y = perceptual_rgb_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i - 4)
+                let best_ch = -1i32
+                let best_g4 = 0.14f32
+                for ch in 0..3u64 {
+                    let mx = std.f32.max(cc[ch], std.f32.max(std.f32.max(cp4x[ch], cm4x[ch]), std.f32.max(cp4y[ch], cm4y[ch])))
+                    if mx <= 0.96 {
+                        let dx = cp4x[ch] - cm4x[ch]
+                        let dy = cp4y[ch] - cm4y[ch]
+                        let g4 = std.f32.sqrt(dx * dx + dy * dy)
+                        if g4 > best_g4 {
+                            best_ch = ch.to_i32()
+                            best_g4 = g4
+                        }
+                    }
+                }
+                if best_ch >= 0i32 {
+                    let c = best_ch.to_u64()
+                    let cp1x = perceptual_rgb_rgba(src_img.pixels.view_of(), iw, ih, fx_i + 1, fy_i)[c]
+                    let cm1x = perceptual_rgb_rgba(src_img.pixels.view_of(), iw, ih, fx_i - 1, fy_i)[c]
+                    let cp1y = perceptual_rgb_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i + 1)[c]
+                    let cm1y = perceptual_rgb_rgba(src_img.pixels.view_of(), iw, ih, fx_i, fy_i - 1)[c]
+                    let g1 = std.f32.sqrt((cp1x - cm1x) * (cp1x - cm1x) + (cp1y - cm1y) * (cp1y - cm1y))
+                    if g1 > 0.10 * best_g4 {
+                        ratios.push(std.f32.min(1.0, g1 / best_g4))
                     }
                 }
             }
         }
         if ratios.len() >= 12 {
-            // Simple top-decile (p90) selection via 32-bin histogram (matches GPU BFArFocusKernel)
+            // 75th-percentile (p75) per-channel unclipped sharpness (matches GPU BFArFocusKernel)
             let hist = [0u32; 32]
             for r in ratios {
                 let bi = std.num.min<u64>(31u64, std.f32.floor(r * 32.0).to_u64())
                 hist[bi] += 1u32
             }
-            let target = (ratios.len() * 9) / 10
+            let target = (ratios.len() * 3) / 4
             let acc = 0u64
-            let p90 = 0.65f32
+            let p75 = 0.60f32
             for b in 0..32u64 {
                 acc += hist[b].to_u64()
                 if acc >= target {
-                    p90 = (b.to_f32() + 0.5) / 32.0
+                    p75 = (b.to_f32() + 0.5) / 32.0
                     break
                 }
             }
-            if p90 < 0.54 {
-                let ratio = 0.54 / std.f32.max(p90, 0.16)
-                blur_px = std.f32.min(5.2, 3.1 * std.f32.sqrt(std.f32.max(0.0, ratio * ratio - 1.0))) * focus_match * 0.5 * (scale_x + scale_y)
+            if p75 < 0.44 {
+                let ratio = 0.44 / std.f32.max(p75, 0.14)
+                blur_px = std.f32.min(5.2, 2.8 * std.f32.sqrt(std.f32.max(0.0, ratio * ratio - 1.0))) * focus_match * 0.5 * (scale_x + scale_y)
             }
         }
         // Subtle 4K camera lens MTF floor when FocusMatch is enabled (preserves 0.0 override)
