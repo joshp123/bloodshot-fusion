@@ -269,16 +269,24 @@ kernel void ar_sign_view(
         }
 
         // 3c. Ray-marched + bisected 3D extruded side wall
+        // First crossing `hit_t` sets depth shading along the wall; minimum signed distance `min_d`
+        // across the full extrusion segment gives exact solid interior (cov=1) + analytical AA silhouette!
         float side_cov = 0.0f;
         float side_t = 0.0f;
         if (eff_depth > 0.25f && face_cov < 0.995f) {
             const int STEPS = 18;
             float hit_t = -1.0f;
             float prev_t = 0.0f;
+            float min_d = 1e5f;
+            float min_t = 0.0f;
             for (int i = 1; i <= STEPS; i++) {
                 float t = (float(i) / float(STEPS)) * eff_depth;
                 float d = sample_sdf(model, sample_p - (ray_dir * t) / cur_scale, ref_w, ref_h, box_l, box_r, crown_px) * sdf_to_ref * cur_scale;
-                if (d <= 0.0f) {
+                if (d < min_d) {
+                    min_d = d;
+                    min_t = t;
+                }
+                if (hit_t < 0.0f && d <= 0.0f) {
                     float lo = prev_t, hi = t;
                     for (int b = 0; b < 4; b++) {
                         float mid = 0.5f * (lo + hi);
@@ -286,14 +294,13 @@ kernel void ar_sign_view(
                         if (dm <= 0.0f) hi = mid; else lo = mid;
                     }
                     hit_t = hi;
-                    break;
                 }
                 prev_t = t;
             }
-            if (hit_t >= 0.0f) {
-                side_t = hit_t / max(eff_depth, 1e-4f);
-                float d_edge = sample_sdf(model, sample_p - (ray_dir * hit_t) / cur_scale, ref_w, ref_h, box_l, box_r, crown_px) * sdf_to_ref * cur_scale;
-                side_cov = smoothstep(aa * 1.15f, -aa * 0.85f, d_edge);
+            if (min_d < aa) {
+                float use_t = (hit_t >= 0.0f) ? hit_t : min_t;
+                side_t = use_t / max(eff_depth, 1e-4f);
+                side_cov = smoothstep(aa, -aa, min_d);
             }
         }
 
