@@ -213,7 +213,8 @@ local existing_markers = tl:GetMarkers() or {}
 local function find_marker_frame(sid)
   for mf, m in pairs(existing_markers) do
     local note = m.note or ""
-    if note:match("^id=([^%s]+)") == sid then return mf end
+    local mid = note:match("^bf_ar=1%s+id=([^%s]+)") or note:match("^id=([^%s]+)%s+spec=")
+    if mid == sid then return mf end
   end
   return nil
 end
@@ -281,12 +282,15 @@ for _, cg in ipairs(plan_clips) do
     local want_mf = clip_offset_tl + sg.cue
     local old_mf = find_marker_frame(sg.id)
     if old_mf ~= want_mf then
-      if old_mf then
-        tl:DeleteMarkerAtFrame(old_mf)
-        existing_markers[old_mf] = nil
+      local new_note = "bf_ar=1 id=" .. sg.id .. " spec=" .. sg.spec
+      local added_ok = tl:AddMarker(want_mf, "Cyan", "AR: " .. sg.name, new_note, 1)
+      if added_ok then
+        if old_mf then
+          tl:DeleteMarkerAtFrame(old_mf)
+          existing_markers[old_mf] = nil
+        end
+        existing_markers[want_mf] = { note = new_note }
       end
-      tl:AddMarker(want_mf, "Cyan", "AR: " .. sg.name, "id=" .. sg.id .. " spec=" .. sg.spec, 1)
-      existing_markers[want_mf] = { note = "id=" .. sg.id }
     end
   end
   if placed_n > 0 then

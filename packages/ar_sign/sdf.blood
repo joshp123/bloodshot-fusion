@@ -207,18 +207,40 @@ pub fn build_text_sdf(
     if clean.trim().is_empty() {
         return Vec.filled<f32>(w * h, 64.0)
     }
-    let opts = bloodshot.TextRasterOptions {
-        size_px: 240.0
+    let base_size = 240.0f32
+    let probe_opts = bloodshot.TextRasterOptions {
+        size_px: base_size
         face: font_slot
         align: ui.TextAlign.Center
         tracking_em
         line_height_em
-        x_px: 1200.0
-        y_px: 120.0
+        x_px: 0.0
+        y_px: 0.0
         color: bloodshot.Rgba2D { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
         background: bloodshot.Rgba2D { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
     }
-    let rast = bloodshot.rasterize_text(2400u32, 1000u32, clean, opts)?
+    let m = bloodshot.measure_raster_text(clean, probe_opts)?
+    // Keep raster canvas bounded (<= 4096 x 2048) while never silently clipping long live text overrides!
+    let max_w = 3680.0f32
+    let max_h = 1680.0f32
+    let sw_scale = if m.width_px > max_w { max_w / m.width_px } else { 1.0f32 }
+    let sh_scale = if m.height_px > max_h { max_h / m.height_px } else { 1.0f32 }
+    let eff_scale = std.f32.min(sw_scale, sh_scale)
+    let eff_size = std.f32.max(24.0f32, base_size * eff_scale)
+    let rw = std.num.clamp<u32>((m.width_px * eff_scale + 360.0f32).ceil().to_u32(), 1024u32, 4096u32)
+    let rh = std.num.clamp<u32>((m.height_px * eff_scale + 320.0f32).ceil().to_u32(), 512u32, 2048u32)
+    let opts = bloodshot.TextRasterOptions {
+        size_px: eff_size
+        face: font_slot
+        align: ui.TextAlign.Center
+        tracking_em
+        line_height_em
+        x_px: rw.to_f32() * 0.5
+        y_px: 140.0
+        color: bloodshot.Rgba2D { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+        background: bloodshot.Rgba2D { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    }
+    let rast = bloodshot.rasterize_text(rw, rh, clean, opts)?
     let ink = measure_ink_box(rast)
     let cov = fit_coverage_to_bbox(rast, ink, w, h, box_l, box_t, box_r, box_b, skew_x)
     coverage_to_sdf(w, h, cov.view_of())
