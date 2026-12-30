@@ -12,6 +12,7 @@ pub struct ArScoutReport {
     pub crop_size: Vec<i32>
     pub grid_path: str
     pub strip_path: str
+    pub crop_strip_path: str
     pub suggested_from: i32
     pub suggested_to: i32
 }
@@ -168,29 +169,35 @@ pub fn ar_scout(
     run_ffmpeg(["-y", "-v", "error", "-i", raw_png.clone(), "-vf", vf, "-q:v", "2", grid_path.clone()], "scout grid")?
     std.sys.Fs.remove(raw_png) catch { _ => fail bloodshot.err(.Io, "failed removing temp $raw_png") }
 
-    // 5-frame temporal strip for spotting visible interval & foreground crossings
+    // 5-frame temporal strip (full-frame context + zoomed crop strip around --box to spot hairline crossings!)
     let half = std.num.max<i32>(10, span / 2)
     let offs = [-span, -half, 0i32, half, span]
     let strip_inputs: Vec<str> = ["-y", "-v", "error"]
+    let cstrip_inputs: Vec<str> = ["-y", "-v", "error"]
     let tmp_tiles: Vec<str> = []
+    let tmp_ctiles: Vec<str> = []
     for k in 0..5u64 {
         let fr = std.num.max<i32>(0, frame + offs[k])
         let tile = "$out_dir/_strip_${k}.jpg"
+        let ctile = "$out_dir/_cstrip_${k}.jpg"
         let sec = fr.to_f64() / std.f64.max(1.0, fps)
         let tvf = "scale=640:-1,drawtext=fontfile=${font}:text=f${fr}:x=12:y=12:fontsize=28:fontcolor=yellow:box=1:boxcolor=black@0.75"
         run_ffmpeg(["-y", "-v", "error", "-ss", "${sec}", "-i", video.clone(), "-frames:v", "1", "-vf", tvf, "-q:v", "3", tile.clone()], "strip f$fr")?
-        strip_inputs.push("-i")
-        strip_inputs.push(tile.clone())
-        tmp_tiles.push(tile)
+        let cvf = "crop=${cw}:${ch}:${cx0}:${cy0},scale=640:-1,drawtext=fontfile=${font}:text=f${fr}:x=12:y=12:fontsize=24:fontcolor=yellow:box=1:boxcolor=black@0.75"
+        run_ffmpeg(["-y", "-v", "error", "-ss", "${sec}", "-i", video.clone(), "-frames:v", "1", "-vf", cvf, "-q:v", "3", ctile.clone()], "crop strip f$fr")?
+        strip_inputs.push("-i"); strip_inputs.push(tile.clone()); tmp_tiles.push(tile)
+        cstrip_inputs.push("-i"); cstrip_inputs.push(ctile.clone()); tmp_ctiles.push(ctile)
     }
     let strip_path = "$out_dir/scout_strip.jpg"
-    strip_inputs.push("-filter_complex")
-    strip_inputs.push("hstack=inputs=5")
-    strip_inputs.push("-q:v")
-    strip_inputs.push("3")
-    strip_inputs.push(strip_path.clone())
+    strip_inputs.push("-filter_complex"); strip_inputs.push("hstack=inputs=5")
+    strip_inputs.push("-q:v"); strip_inputs.push("3"); strip_inputs.push(strip_path.clone())
     run_ffmpeg(strip_inputs, "scout strip stack")?
+    let crop_strip_path = "$out_dir/scout_crop_strip.jpg"
+    cstrip_inputs.push("-filter_complex"); cstrip_inputs.push("hstack=inputs=5")
+    cstrip_inputs.push("-q:v"); cstrip_inputs.push("3"); cstrip_inputs.push(crop_strip_path.clone())
+    run_ffmpeg(cstrip_inputs, "scout crop strip stack")?
     for t in tmp_tiles { std.sys.Fs.remove(t) catch { _ => fail bloodshot.err(.Io, "failed removing temp $t") } }
+    for t in tmp_ctiles { std.sys.Fs.remove(t) catch { _ => fail bloodshot.err(.Io, "failed removing temp $t") } }
 
     ArScoutReport {
         video: video.clone()
@@ -200,6 +207,7 @@ pub fn ar_scout(
         crop_size: [cw, ch]
         grid_path
         strip_path
+        crop_strip_path
         suggested_from: std.num.max<i32>(0, frame - span)
         suggested_to: frame + span
     }
@@ -449,19 +457,36 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
     let first_valid = -1i32
     let last_valid = -1i32
     let peak_occl_f = -1i32
-    let peak_occl_bytes = 0u32
+    let peak_occl_px = 0u64
     for i in 0..num_frames.to_u64() {
         let e = table_off + i * 64u64
         let valid = rd_u32_le(bsoc.view_of(), e) != 0u32
-        let clen = rd_u32_le(bsoc.view_of(), e + 56)
+        let rw_e = rd_u16_le(bsoc.view_of(), e + 44).to_u64()
+        let rh_e = rd_u16_le(bsoc.view_of(), e + 46).to_u64()
+        let doff = rd_u64_le(bsoc.view_of(), e + 48)
+        let clen = rd_u32_le(bsoc.view_of(), e + 56).to_u64()
         let f = frame_start + i.to_i32()
         if valid {
             if first_valid < 0 { first_valid = f }
             last_valid = f
         }
-        if clen > peak_occl_bytes {
-            peak_occl_bytes = clen
-            peak_occl_f = f
+        // Rank peak occlusion by actual decoded occluded pixel count (W < 128), not compressed byte size!
+        if clen > 0 && rw_e > 0 && rh_e > 0 && doff + clen <= bsoc.len() {
+            let w_len = rw_e * rh_e
+            let hw_e = (rw_e + 1) / 2
+            let hh_e = (rh_e + 1) / 2
+            let planar: Vec<u8> = Vec.filled<u8>(w_len + hw_e * hh_e * 3, 255u8)
+            let wrote = decode_bsoc_v2_tile(bsoc[doff..(doff + clen)], mut planar)
+            if wrote >= w_len {
+                let occ = 0u64
+                for p in 0..w_len {
+                    if planar[p] < 128u8 { occ += 1 }
+                }
+                if occ > peak_occl_px {
+                    peak_occl_px = occ
+                    peak_occl_f = f
+                }
+            }
         }
     }
     if first_valid < 0 { fail bloodshot.err(.InvalidInput, "bsoc has zero valid frames") }
