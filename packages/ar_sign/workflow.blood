@@ -21,6 +21,8 @@ pub struct ArScoutReport {
 pub struct ArInitReport {
     pub spec_path: str
     pub rect_ref_path: str
+    pub rect_ctx_path: str
+    pub rect_drift_path: str
     pub repair_path: str
     pub ref_w: u32
     pub ref_h: u32
@@ -38,6 +40,7 @@ pub struct ArCheckFrameItem {
     pub progress: f32
     pub focus_sigma: f32
     pub has_matte: bool
+    pub matte_fg_px: u64
     pub occluded_px: u64
     pub pair_path: str
     pub out_path: str
@@ -89,6 +92,67 @@ priv fn proj_uv(h: [f64; 9], u: f64, v: f64) -> (f64, f64) {
     let y = h[3] * u + h[4] * v + h[5]
     let w = h[6] * u + h[7] * v + h[8]
     if w.abs() < 1.0e-9 { (0.0, 0.0) } else { (x / w, y / w) }
+}
+
+priv fn count_bsoc_tile_fg_px(bsoc: [u8], e: u64) -> u64 {
+    let rw_e = rd_u16_le(bsoc, e + 44).to_u64()
+    let rh_e = rd_u16_le(bsoc, e + 46).to_u64()
+    let doff = rd_u64_le(bsoc, e + 48)
+    let clen = rd_u32_le(bsoc, e + 56).to_u64()
+    if clen == 0 || rw_e == 0 || rh_e == 0 || doff + clen > bsoc.len() { return 0u64 }
+    let w_len = rw_e * rh_e
+    let hw_e = (rw_e + 1) / 2
+    let hh_e = (rh_e + 1) / 2
+    let planar: Vec<u8> = Vec.filled<u8>(w_len + hw_e * hh_e * 3, 255u8)
+    let wrote = decode_bsoc_v2_tile(bsoc[doff..(doff + clen)], mut planar)
+    if wrote < w_len { return 0u64 }
+    let occ = 0u64
+    for p in 0..w_len {
+        if planar[p] < 128u8 { occ += 1 }
+    }
+    occ
+}
+
+priv fn unwarp_rect_rgba(
+    src: image.Image,
+    h_fwd: [f64; 9],
+    rw: u64,
+    rh: u64,
+    u0: f64,
+    u1: f64,
+    v0: f64,
+    v1: f64,
+) -> Vec<u8> {
+    let sw = src.w.to_i64()
+    let sh = src.h.to_i64()
+    let rect_px: Vec<u8> = Vec.filled<u8>(rw * rh * 4, 255u8)
+    for y in 0..rh {
+        let v = v0 + ((y.to_f64() + 0.5) / rh.to_f64()) * (v1 - v0)
+        for x in 0..rw {
+            let u = u0 + ((x.to_f64() + 0.5) / rw.to_f64()) * (u1 - u0)
+            let (sx, sy) = proj_uv(h_fwd, u, v)
+            let fx = sx - 0.5
+            let fy = sy - 0.5
+            let ix0 = std.num.clamp<i64>(fx.floor().to_i64(), 0, sw - 1)
+            let iy0 = std.num.clamp<i64>(fy.floor().to_i64(), 0, sh - 1)
+            let ix1 = std.num.min<i64>(sw - 1, ix0 + 1)
+            let iy1 = std.num.min<i64>(sh - 1, iy0 + 1)
+            let tx = std.f64.clamp(fx - ix0.to_f64(), 0.0, 1.0)
+            let ty = std.f64.clamp(fy - iy0.to_f64(), 0.0, 1.0)
+            let i00 = (iy0.to_u64() * src.w.to_u64() + ix0.to_u64()) * 4
+            let i10 = (iy0.to_u64() * src.w.to_u64() + ix1.to_u64()) * 4
+            let i01 = (iy1.to_u64() * src.w.to_u64() + ix0.to_u64()) * 4
+            let i11 = (iy1.to_u64() * src.w.to_u64() + ix1.to_u64()) * 4
+            let d = (y * rw + x) * 4
+            for c in 0..3u64 {
+                let c0 = src.pixels[i00 + c].to_f64() * (1.0 - tx) + src.pixels[i10 + c].to_f64() * tx
+                let c1 = src.pixels[i01 + c].to_f64() * (1.0 - tx) + src.pixels[i11 + c].to_f64() * tx
+                rect_px[d + c] = std.f64.clamp(c0 * (1.0 - ty) + c1 * ty + 0.5, 0.0, 255.0).to_u8()
+            }
+            rect_px[d + 3] = 255u8
+        }
+    }
+    rect_px
 }
 
 priv fn pick_macos_font() -> str {
@@ -239,7 +303,7 @@ pub fn ar_init(
     let last_valid = -1i32
     let occl_cnt = 0u32
     let peak_occl_f = -1i32
-    let peak_occl_bytes = 0u32
+    let peak_occl_px = 0u64
     for i in 0..num_frames.to_u64() {
         let e = table_off + i * 64u64
         let valid = rd_u32_le(bsoc.view_of(), e) != 0u32
@@ -251,8 +315,9 @@ pub fn ar_init(
         }
         if clen > 0u32 {
             occl_cnt += 1u32
-            if clen > peak_occl_bytes {
-                peak_occl_bytes = clen
+            let occ = count_bsoc_tile_fg_px(bsoc.view_of(), e)
+            if occ > peak_occl_px {
+                peak_occl_px = occ
                 peak_occl_f = f
             }
         }
@@ -285,49 +350,75 @@ pub fn ar_init(
     let render_w = 1536u32
     let render_h = std.num.clamp<u32>(((1536.0 * ref_h.to_f64() / 1024.0).round().to_u32()) & 0xFFFFFFFEu32, 336u32, 1536u32)
 
-    // Extract 4K reference frame and unwarp exact rectified upright reference sign PNG!
+    // Extract 4K reference frame and unwarp upright rectified sign (`_rect_ref.png`),
+    // +25% surrounding context (`_rect_ctx.png`), and 3-frame parallax/lighting drift (`_rect_drift.png`).
     let tmp_ref = "$out_dir/_init_ref4k.png"
     extract_frame_rgb24(video, fps, use_ref, tmp_ref)?
     let rb = std.sys.Fs.read(tmp_ref) catch { _ => fail bloodshot.err(.Io, "cannot read $tmp_ref") }
     let src = image.decode(rb.view_of(), image.Caps {}) catch { _ => fail bloodshot.err(.InvalidInput, "cannot decode $tmp_ref") }
     std.sys.Fs.remove(tmp_ref) catch { _ => fail bloodshot.err(.Io, "failed removing temp $tmp_ref") }
 
-    let sw = src.w.to_i64()
-    let sh = src.h.to_i64()
     let rw = ref_w.to_u64()
     let rh = ref_h.to_u64()
-    let rect_px: Vec<u8> = Vec.filled<u8>(rw * rh * 4, 255u8)
-    for y in 0..rh {
-        let v = (y.to_f64() + 0.5) / rh.to_f64()
-        for x in 0..rw {
-            let u = (x.to_f64() + 0.5) / rw.to_f64()
-            let (sx, sy) = proj_uv(h_fwd, u, v)
-            let fx = sx - 0.5
-            let fy = sy - 0.5
-            let ix0 = std.num.clamp<i64>(fx.floor().to_i64(), 0, sw - 1)
-            let iy0 = std.num.clamp<i64>(fy.floor().to_i64(), 0, sh - 1)
-            let ix1 = std.num.min<i64>(sw - 1, ix0 + 1)
-            let iy1 = std.num.min<i64>(sh - 1, iy0 + 1)
-            let tx = std.f64.clamp(fx - ix0.to_f64(), 0.0, 1.0)
-            let ty = std.f64.clamp(fy - iy0.to_f64(), 0.0, 1.0)
-            let i00 = (iy0.to_u64() * src.w.to_u64() + ix0.to_u64()) * 4
-            let i10 = (iy0.to_u64() * src.w.to_u64() + ix1.to_u64()) * 4
-            let i01 = (iy1.to_u64() * src.w.to_u64() + ix0.to_u64()) * 4
-            let i11 = (iy1.to_u64() * src.w.to_u64() + ix1.to_u64()) * 4
-            let d = (y * rw + x) * 4
-            for c in 0..3u64 {
-                let c0 = src.pixels[i00 + c].to_f64() * (1.0 - tx) + src.pixels[i10 + c].to_f64() * tx
-                let c1 = src.pixels[i01 + c].to_f64() * (1.0 - tx) + src.pixels[i11 + c].to_f64() * tx
-                rect_px[d + c] = std.f64.clamp(c0 * (1.0 - ty) + c1 * ty + 0.5, 0.0, 255.0).to_u8()
-            }
-            rect_px[d + 3] = 255u8
-        }
-    }
+    let rect_px = unwarp_rect_rgba(src, h_fwd, rw, rh, 0.0, 1.0, 0.0, 1.0)
     let rect_ref_path = "$out_dir/${id}_rect_ref.png"
     let rect_png = image.png_encode(image.Image { w: ref_w, h: ref_h, pixels: rect_px.clone() }) catch {
         _ => fail bloodshot.err(.Io, "png_encode failed for $rect_ref_path")
     }
     std.sys.Fs.write(rect_ref_path, rect_png) catch { _ => fail bloodshot.err(.Io, "failed writing $rect_ref_path") }
+
+    // +25% padded surrounding donor context in rectified coordinates (reveals frames, reflections, mullions, lamps)
+    let ctx_w = ((ref_w * 3u32) / 2u32) & 0xFFFFFFFEu32
+    let ctx_h = ((ref_h * 3u32) / 2u32) & 0xFFFFFFFEu32
+    let ctx_px = unwarp_rect_rgba(src, h_fwd, ctx_w.to_u64(), ctx_h.to_u64(), -0.25, 1.25, -0.25, 1.25)
+    let rect_ctx_path = "$out_dir/${id}_rect_ctx.png"
+    let ctx_png = image.png_encode(image.Image { w: ctx_w, h: ctx_h, pixels: move ctx_px }) catch {
+        _ => fail bloodshot.err(.Io, "png_encode failed for $rect_ctx_path")
+    }
+    std.sys.Fs.write(rect_ctx_path, ctx_png) catch { _ => fail bloodshot.err(.Io, "failed writing $rect_ctx_path") }
+
+    // 3-frame vertical drift stack [START | REF | END] so 3D parallax & lighting shifts are visible before designing!
+    let drift_frames = [first_valid, use_ref, last_valid]
+    let drift_tags = ["START", "REF", "END"]
+    let drift_inputs: Vec<str> = ["-y", "-v", "error"]
+    let drift_tmps: Vec<str> = []
+    let font = pick_macos_font()
+    for dk in 0..3u64 {
+        let df = drift_frames[dk]
+        let d_out = "$out_dir/_drift_${dk}.png"
+        let d_lbl = "$out_dir/_drift_lbl_${dk}.png"
+        if df == use_ref {
+            let tmp_p = image.png_encode(image.Image { w: ref_w, h: ref_h, pixels: rect_px.clone() }) catch {
+                _ => fail bloodshot.err(.Io, "png_encode drift ref failed")
+            }
+            std.sys.Fs.write(d_out, tmp_p) catch { _ => fail bloodshot.err(.Io, "failed writing $d_out") }
+        } else {
+            let tmp4k = "$out_dir/_drift4k_${dk}.png"
+            extract_frame_rgb24(video, fps, df, tmp4k)?
+            let db = std.sys.Fs.read(tmp4k) catch { _ => fail bloodshot.err(.Io, "cannot read $tmp4k") }
+            let dsrc = image.decode(db.view_of(), image.Caps {}) catch { _ => fail bloodshot.err(.InvalidInput, "cannot decode $tmp4k") }
+            std.sys.Fs.remove(tmp4k) catch { _ => fail bloodshot.err(.Io, "failed removing $tmp4k") }
+            let de = table_off + (df - frame_start).to_u64() * 64u64
+            let dh_inv = [0.0f32; 9]
+            for k in 0..9u64 { dh_inv[k] = rd_f32_le(bsoc.view_of(), de + 4 + k * 4) }
+            let dh_fwd = invert_h3x3(dh_inv) ?? h_fwd
+            let dpx = unwarp_rect_rgba(dsrc, dh_fwd, rw, rh, 0.0, 1.0, 0.0, 1.0)
+            let dpng = image.png_encode(image.Image { w: ref_w, h: ref_h, pixels: move dpx }) catch {
+                _ => fail bloodshot.err(.Io, "png_encode drift failed")
+            }
+            std.sys.Fs.write(d_out, dpng) catch { _ => fail bloodshot.err(.Io, "failed writing $d_out") }
+        }
+        let dvf = "drawtext=fontfile=${font}:text=${drift_tags[dk]} f${df}:x=12:y=10:fontsize=22:fontcolor=yellow:box=1:boxcolor=black@0.75"
+        run_ffmpeg(["-y", "-v", "error", "-i", d_out.clone(), "-vf", dvf, d_lbl.clone()], "label drift $dk")?
+        std.sys.Fs.remove(d_out) catch { _ => fail bloodshot.err(.Io, "failed removing $d_out") }
+        drift_inputs.push("-i"); drift_inputs.push(d_lbl.clone())
+        drift_tmps.push(d_lbl)
+    }
+    let rect_drift_path = "$out_dir/${id}_rect_drift.png"
+    drift_inputs.push("-filter_complex"); drift_inputs.push("vstack=inputs=3")
+    drift_inputs.push(rect_drift_path.clone())
+    run_ffmpeg(drift_inputs, "stack rect drift")?
+    for dt in drift_tmps { std.sys.Fs.remove(dt) catch { _ => fail bloodshot.err(.Io, "failed removing $dt") } }
 
     // Build clean feathered starter repair board using vertical-only top/bottom fascia strip interpolation
     // (smoothed horizontally with a 9-tap box filter along the top/bottom margins to suppress edge noise
@@ -411,6 +502,8 @@ pub fn ar_init(
     ArInitReport {
         spec_path
         rect_ref_path
+        rect_ctx_path
+        rect_drift_path
         repair_path
         ref_w
         ref_h
@@ -445,6 +538,17 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
     let focus_match = a.focus_match
     let out_dir = a.out_dir
     try { std.sys.Fs.make_dir_all(out_dir)? } catch { _ => fail bloodshot.err(.Io, "cannot create $out_dir") }
+    // Remove stale pair_*.png and check_*.png from prior runs so reviewers never inspect leftover frames
+    if (try std.sys.Fs.list(out_dir)) is .Ok(entries) {
+        for ent in entries {
+            let nm = ent.name
+            if (nm.starts_with("pair_") || nm.starts_with("check_")) && nm.ends_with(".png") {
+                std.sys.Fs.remove("$out_dir/$nm") catch {
+                    e => fail bloodshot.err(.Io, "failed removing stale $out_dir/$nm (${e.kind})")
+                }
+            }
+        }
+    }
     let spec = load_sign_spec(spec_path)?
     let bsoc = std.sys.Fs.read(bsoc_path) catch { _ => fail bloodshot.err(.Io, "cannot read bsoc $bsoc_path") }
     if bsoc.len() < 64 || bsoc[0] != 66u8 || bsoc[1] != 83u8 || bsoc[2] != 79u8 || bsoc[3] != 67u8 {
@@ -456,42 +560,34 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
 
     let first_valid = -1i32
     let last_valid = -1i32
-    let peak_occl_f = -1i32
-    let peak_occl_px = 0u64
+    let peak_occl_any_f = -1i32
+    let peak_occl_any_px = 0u64
+    let peak_occl_vis_f = -1i32
+    let peak_occl_vis_px = 0u64
+    let vis_min_f = spec.cue_frame.to_i32() + (spec.cue_duration * 0.25).to_i32()
     for i in 0..num_frames.to_u64() {
         let e = table_off + i * 64u64
         let valid = rd_u32_le(bsoc.view_of(), e) != 0u32
-        let rw_e = rd_u16_le(bsoc.view_of(), e + 44).to_u64()
-        let rh_e = rd_u16_le(bsoc.view_of(), e + 46).to_u64()
-        let doff = rd_u64_le(bsoc.view_of(), e + 48)
-        let clen = rd_u32_le(bsoc.view_of(), e + 56).to_u64()
         let f = frame_start + i.to_i32()
         if valid {
             if first_valid < 0 { first_valid = f }
             last_valid = f
         }
-        // Rank peak occlusion by actual decoded occluded pixel count (W < 128), not compressed byte size!
-        if clen > 0 && rw_e > 0 && rh_e > 0 && doff + clen <= bsoc.len() {
-            let w_len = rw_e * rh_e
-            let hw_e = (rw_e + 1) / 2
-            let hh_e = (rh_e + 1) / 2
-            let planar: Vec<u8> = Vec.filled<u8>(w_len + hw_e * hh_e * 3, 255u8)
-            let wrote = decode_bsoc_v2_tile(bsoc[doff..(doff + clen)], mut planar)
-            if wrote >= w_len {
-                let occ = 0u64
-                for p in 0..w_len {
-                    if planar[p] < 128u8 { occ += 1 }
-                }
-                if occ > peak_occl_px {
-                    peak_occl_px = occ
-                    peak_occl_f = f
-                }
-            }
+        // Rank peak occlusion by actual decoded occluded pixel count (W < 128), preferring visible artwork frames!
+        let occ = count_bsoc_tile_fg_px(bsoc.view_of(), e)
+        if occ > peak_occl_any_px {
+            peak_occl_any_px = occ
+            peak_occl_any_f = f
+        }
+        if f >= vis_min_f && occ > peak_occl_vis_px {
+            peak_occl_vis_px = occ
+            peak_occl_vis_f = f
         }
     }
+    let peak_occl_f = if peak_occl_vis_f >= 0 { peak_occl_vis_f } else { peak_occl_any_f }
     if first_valid < 0 { fail bloodshot.err(.InvalidInput, "bsoc has zero valid frames") }
 
-    // Shift-left preflight warnings
+    // Shift-left preflight warnings (all 4 repair borders checked!)
     let warnings: Vec<str> = []
     if !spec.font_file.is_empty() && !(std.sys.Fs.exists(spec.font_file) ?? false) {
         warnings.push("missing font_file: ${spec.font_file}")
@@ -503,13 +599,17 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
             if (try image.decode(rbytes.view_of(), image.Caps {})) is .Ok(rim) {
                 let rw = rim.w.to_u64()
                 let rh = rim.h.to_u64()
-                let hard_border = 0u64
+                let hard_top = 0u64; let hard_bot = 0u64; let hard_lft = 0u64; let hard_rgt = 0u64
                 for x in 0..rw {
-                    if rim.pixels[x * 4 + 3] > 240u8 { hard_border += 1 }
-                    if rim.pixels[((rh - 1) * rw + x) * 4 + 3] > 240u8 { hard_border += 1 }
+                    if rim.pixels[x * 4 + 3] > 240u8 { hard_top += 1 }
+                    if rim.pixels[((rh - 1) * rw + x) * 4 + 3] > 240u8 { hard_bot += 1 }
                 }
-                if hard_border > rw / 2 {
-                    warnings.push("repair_png top/bottom border has opaque alpha >240 (may cause hard rectangular seam; feather outer edges)")
+                for y in 0..rh {
+                    if rim.pixels[(y * rw) * 4 + 3] > 240u8 { hard_lft += 1 }
+                    if rim.pixels[(y * rw + (rw - 1)) * 4 + 3] > 240u8 { hard_rgt += 1 }
+                }
+                if hard_top > rw / 4 || hard_bot > rw / 4 || hard_lft > rh / 4 || hard_rgt > rh / 4 {
+                    warnings.push("repair_png outer border has opaque alpha >240 (top=$hard_top/$rw bot=$hard_bot/$rw left=$hard_lft/$rh right=$hard_rgt/$rh; feather edges to prevent rectangular seams)")
                 }
             }
         }
@@ -523,7 +623,7 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
         warnings.push("cue_frame ${spec.cue_frame.to_i32()} outside valid bsoc span [$first_valid..$last_valid]")
     }
 
-    // Resolve target diagnostic frames (always include exact start, reveal_mid, settled, peak_occl, and exact end!)
+    // Resolve target diagnostic frames (never silently drop peak_occl when occluded!)
     let targets: Vec<(str, i32)> = []
     if frames_arg.is_empty() || frames_arg == "auto" {
         let rev_mid = std.num.clamp<i32>(spec.cue_frame.to_i32() + (spec.cue_duration * 0.5).to_i32(), first_valid, last_valid)
@@ -531,8 +631,18 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
         targets.push(("start", first_valid))
         if rev_mid != first_valid { targets.push(("reveal_mid", rev_mid)) }
         if settled != first_valid && settled != rev_mid { targets.push(("settled", settled)) }
-        if peak_occl_f >= first_valid && peak_occl_f != first_valid && peak_occl_f != rev_mid && peak_occl_f != settled && peak_occl_f != last_valid {
-            targets.push(("peak_occl", peak_occl_f))
+        if peak_occl_f >= first_valid {
+            if peak_occl_f != first_valid && peak_occl_f != rev_mid && peak_occl_f != settled && peak_occl_f != last_valid {
+                targets.push(("peak_occl", peak_occl_f))
+            } else {
+                // Keep peak_occl visible even when coincident with another role by nudging ±1 frame if distinct, else labelling it explicitly
+                let alt = if peak_occl_f > first_valid { peak_occl_f - 1 } else if peak_occl_f < last_valid { peak_occl_f + 1 } else { peak_occl_f }
+                if alt != first_valid && alt != rev_mid && alt != settled && alt != last_valid {
+                    targets.push(("peak_occl", alt))
+                } else {
+                    targets.push(("peak_occl", peak_occl_f))
+                }
+            }
         }
         if last_valid != first_valid && last_valid != settled && last_valid != rev_mid {
             targets.push(("end", last_valid))
@@ -566,6 +676,7 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
             progress: rep.progress
             focus_sigma: rep.focus_sigma
             has_matte: rep.has_matte
+            matte_fg_px: rep.matte_fg_px
             occluded_px: rep.occluded_px
             pair_path: rep.pair_path.clone()
             out_path: rep.out_path.clone()
@@ -574,9 +685,9 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
             let k = row_labels.len()
             stack_args.push("-i")
             stack_args.push(rep.pair_path.clone())
-            let mode_s = if rep.has_matte { "RAW | COMP | MATTE" } else { "RAW | COMP" }
+            let mode_s = if rep.has_matte { "RAW+COMP / REPAIR+MATTE" } else { "RAW+COMP / REPAIR+4xDIFF" }
             let lbl = "${role} f${f} (${mode_s})"
-            fc.push("[${k}:v]scale=2200:-1:force_original_aspect_ratio=decrease,pad=2200:ih:(ow-iw)/2:0:color=0x141418,drawtext=fontfile=${font}:text=${lbl}:x=16:y=12:fontsize=24:fontcolor=yellow:box=1:boxcolor=black@0.75[r${k}];")
+            fc.push("[${k}:v]scale=2400:-1:force_original_aspect_ratio=decrease,pad=2400:ih:(ow-iw)/2:0:color=0x141418,drawtext=fontfile=${font}:text=${lbl}:x=16:y=12:fontsize=22:fontcolor=yellow:box=1:boxcolor=black@0.75[r${k}];")
             row_labels.push("[r${k}]")
         }
     }

@@ -10,6 +10,7 @@ pub struct ArCheckReport {
     pub progress: f32
     pub focus_sigma: f32
     pub has_matte: bool
+    pub matte_fg_px: u64 = 0
     pub occluded_px: u64
     pub out_path: str
     pub crop_path: str
@@ -200,6 +201,7 @@ pub fn check_ar_sign_frame_with_pair(
     let comp_len = rd_u32_le(bsoc_bytes.view_of(), e_off + 56).to_u64()
 
     let has_matte = false
+    let matte_fg_px = 0u64
     let w_plane: Vec<u8> = []
     let f_plane: Vec<u8> = []
     let hw = ((rw + 1) / 2).to_u64()
@@ -214,6 +216,9 @@ pub fn check_ar_sign_frame_with_pair(
         }
         w_plane = planar[0..w_len].to_vec()
         f_plane = planar[w_len..(w_len + f_len)].to_vec()
+        for p in 0..w_len {
+            if w_plane[p] < 128u8 { matte_fg_px += 1 }
+        }
         has_matte = true
     }
 
@@ -230,7 +235,9 @@ pub fn check_ar_sign_frame_with_pair(
     } else {
         1.0
     }
+    let need_pair = !pair_out_path.is_empty()
     let bgra = Vec.filled<u8>(canvas_spec.frame_bytes(), 0u8)
+    let bgra_rep = if need_pair { Vec.filled<u8>(canvas_spec.frame_bytes(), 0u8) } else { [] }
     let render_res: Result<(), bloodshot.Error> = try {
         let (fields, fid) = build_sign_field_table(sdf_w, sdf_h, move cached_sdf, move cached_view_input)?
         let scene = bloodshot.Scene<ArSignRig> {
@@ -253,6 +260,28 @@ pub fn check_ar_sign_frame_with_pair(
             }
         }
         reader.read_bgra(scene, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, mut bgra)?
+        if need_pair {
+            let scene_rep = bloodshot.Scene<ArSignRig> {
+                title: "BF AR Check Repair Only"
+                duration_ns: bloodshot.sec(1.0)
+                tl: tl.clone()
+                spec: canvas_spec
+                auto_glide: false
+                audio: []
+                images: images.clone()
+                fonts: fonts.clone()
+                fields: scene.fields
+                rig: ArSignRig {
+                    spec: sign_spec.clone()
+                    ov: ArSignOverrides { progress: prog, hide_text: true }
+                    field: fid
+                    canvas_w: canvas_spec.width_px.to_f32()
+                    canvas_h: canvas_spec.height_px.to_f32()
+                    layer_slots: layer_slots.clone()
+                }
+            }
+            reader.read_bgra(scene_rep, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, mut bgra_rep)?
+        }
         .Ok(())
     } catch { e => .Err(e) }
     reader.close()
@@ -355,6 +384,8 @@ pub fn check_ar_sign_frame_with_pair(
     }
 
     let out_px = src_img.pixels.clone()
+    let rep_out_px = if need_pair { src_img.pixels.clone() } else { [] }
+    let rep_alpha_map: Vec<u8> = if need_pair { Vec.filled<u8>(iw.to_u64() * ih.to_u64(), 0u8) } else { [] }
     let sw = canvas_spec.width_px.to_u64()
     let sh = canvas_spec.height_px.to_u64()
     let pad = 24i64
@@ -406,8 +437,10 @@ pub fn check_ar_sign_frame_with_pair(
                 }
                 res
             }
+            let sr = if need_pair { sample_slab_lin(bgra_rep.view_of(), sw, sh, su, sv) } else { [0.0f32; 4] }
             let a = std.f32.clamp(s[3], 0.0, 1.0)
-            if a <= 1.0e-5 { continue }
+            let ar = std.f32.clamp(sr[3], 0.0, 1.0)
+            if a <= 1.0e-5 && ar <= 1.0e-5 { continue }
 
             let vis = 1.0f32
             let has_f = false
@@ -435,7 +468,7 @@ pub fn check_ar_sign_frame_with_pair(
                     let w01 = w_plane[wy1 * rw_u + wx0].to_f32() / 255.0
                     let w11 = w_plane[wy1 * rw_u + wx1].to_f32() / 255.0
                     vis = (w00 * (1.0 - wtx) + w10 * wtx) * (1.0 - wty) + (w01 * (1.0 - wtx) + w11 * wtx) * wty
-                    if vis < 0.5 { occl_px += 1 }
+                    if a > 1.0e-5 && vis < 0.5 { occl_px += 1 }
                     if vis > 0.01 && vis < 0.99 {
                         let fxf = std.f32.clamp(muv_x * hw.to_f32() - 0.5, 0.0, (hw - 1).to_f32())
                         let fyf = std.f32.clamp(muv_y * hh.to_f32() - 0.5, 0.0, (hh - 1).to_f32())
@@ -469,29 +502,43 @@ pub fn check_ar_sign_frame_with_pair(
                     }
                 }
             }
-            let idx = (py.to_u64() * iw.to_u64() + px.to_u64()) * 4
-            let bgr = srgb_u8_to_lin(out_px[idx + 0])
-            let bgg = srgb_u8_to_lin(out_px[idx + 1])
-            let bgb = srgb_u8_to_lin(out_px[idx + 2])
-            let eff_a = a * vis
-            let out_r = if has_f { bgr * (1.0 - a) + fr * (a * (1.0 - vis)) + s[0] * vis } else { s[0] * vis + bgr * (1.0 - eff_a) }
-            let out_g = if has_f { bgg * (1.0 - a) + fg * (a * (1.0 - vis)) + s[1] * vis } else { s[1] * vis + bgg * (1.0 - eff_a) }
-            let out_b = if has_f { bgb * (1.0 - a) + fb * (a * (1.0 - vis)) + s[2] * vis } else { s[2] * vis + bgb * (1.0 - eff_a) }
-            if eff_a > 0.02 {
-                let fxu = std.num.max<i64>(0, fx.to_i64()).to_u32()
-                let fyu = std.num.max<i64>(0, fy.to_i64()).to_u32()
-                let salt = (h_inv[2] * 1024.0).to_i32().to_u32()
-                let tri = grain_tri(fxu, fyu, salt)
-                let lum = std.f32.max(0.0, 0.2126 * out_r + 0.7152 * out_g + 0.0722 * out_b)
-                let amp = 0.0085 * (0.04 + 0.14 * std.f32.sqrt(std.f32.min(lum, 1.0))) * eff_a
-                out_r = std.f32.max(0.0, out_r + tri * amp)
-                out_g = std.f32.max(0.0, out_g + tri * amp)
-                out_b = std.f32.max(0.0, out_b + tri * amp)
+            let pidx = py.to_u64() * iw.to_u64() + px.to_u64()
+            let idx = pidx * 4
+            let bgr = srgb_u8_to_lin(src_img.pixels[idx + 0])
+            let bgg = srgb_u8_to_lin(src_img.pixels[idx + 1])
+            let bgb = srgb_u8_to_lin(src_img.pixels[idx + 2])
+            if a > 1.0e-5 {
+                let eff_a = a * vis
+                let out_r = if has_f { bgr * (1.0 - a) + fr * (a * (1.0 - vis)) + s[0] * vis } else { s[0] * vis + bgr * (1.0 - eff_a) }
+                let out_g = if has_f { bgg * (1.0 - a) + fg * (a * (1.0 - vis)) + s[1] * vis } else { s[1] * vis + bgg * (1.0 - eff_a) }
+                let out_b = if has_f { bgb * (1.0 - a) + fb * (a * (1.0 - vis)) + s[2] * vis } else { s[2] * vis + bgb * (1.0 - eff_a) }
+                if eff_a > 0.02 {
+                    let fxu = std.num.max<i64>(0, fx.to_i64()).to_u32()
+                    let fyu = std.num.max<i64>(0, fy.to_i64()).to_u32()
+                    let salt = (h_inv[2] * 1024.0).to_i32().to_u32()
+                    let tri = grain_tri(fxu, fyu, salt)
+                    let lum = std.f32.max(0.0, 0.2126 * out_r + 0.7152 * out_g + 0.0722 * out_b)
+                    let amp = 0.0085 * (0.04 + 0.14 * std.f32.sqrt(std.f32.min(lum, 1.0))) * eff_a
+                    out_r = std.f32.max(0.0, out_r + tri * amp)
+                    out_g = std.f32.max(0.0, out_g + tri * amp)
+                    out_b = std.f32.max(0.0, out_b + tri * amp)
+                }
+                out_px[idx + 0] = lin_to_srgb_u8(out_r)
+                out_px[idx + 1] = lin_to_srgb_u8(out_g)
+                out_px[idx + 2] = lin_to_srgb_u8(out_b)
+                out_px[idx + 3] = 255u8
             }
-            out_px[idx + 0] = lin_to_srgb_u8(out_r)
-            out_px[idx + 1] = lin_to_srgb_u8(out_g)
-            out_px[idx + 2] = lin_to_srgb_u8(out_b)
-            out_px[idx + 3] = 255u8
+            if need_pair && ar > 1.0e-5 {
+                let eff_ar = ar * vis
+                let rr = if has_f { bgr * (1.0 - ar) + fr * (ar * (1.0 - vis)) + sr[0] * vis } else { sr[0] * vis + bgr * (1.0 - eff_ar) }
+                let rg = if has_f { bgg * (1.0 - ar) + fg * (ar * (1.0 - vis)) + sr[1] * vis } else { sr[1] * vis + bgg * (1.0 - eff_ar) }
+                let rb = if has_f { bgb * (1.0 - ar) + fb * (ar * (1.0 - vis)) + sr[2] * vis } else { sr[2] * vis + bgb * (1.0 - eff_ar) }
+                rep_out_px[idx + 0] = lin_to_srgb_u8(rr)
+                rep_out_px[idx + 1] = lin_to_srgb_u8(rg)
+                rep_out_px[idx + 2] = lin_to_srgb_u8(rb)
+                rep_out_px[idx + 3] = 255u8
+                rep_alpha_map[pidx] = std.f32.clamp(ar * 255.0 + 0.5, 0.0, 255.0).to_u8()
+            }
         }
     }
 
@@ -532,34 +579,45 @@ pub fn check_ar_sign_frame_with_pair(
             }
         }
         if !pair_out_path.is_empty() {
+            // Native 1:1 2x2 diagnostic grid (never horizontally crushed!):
+            //   Top-Left: RAW 4K   | Top-Right: COMPOSITE 4K
+            //   Bot-Left: REPAIR   | Bot-Right: MATTE OVERLAY (if occluded) or 4x REPAIR SEAM DIFF
             let gap = 8u64
-            let panels = if has_matte { 3u64 } else { 2u64 }
-            let pw = cw * panels + gap * (panels - 1)
-            let pair_px: Vec<u8> = Vec.filled<u8>(pw * ch * 4, 24u8)
+            let pw = cw * 2 + gap
+            let ph = ch * 2 + gap
+            let pair_px: Vec<u8> = Vec.filled<u8>(pw * ph * 4, 24u8)
             for y in 0..ch {
                 let py_src = cy0 + y.to_i64()
                 let sy = py_src.to_u64() * iw.to_u64() + cx0.to_u64()
+                let y_bot = y + ch + gap
                 for x in 0..cw {
                     let px_src = cx0 + x.to_i64()
-                    let sidx = (sy + x) * 4
-                    // Panel 0: RAW source crop
+                    let pidx = sy + x
+                    let sidx = pidx * 4
+                    // TL: RAW
                     let d0 = (y * pw + x) * 4
                     pair_px[d0 + 0] = src_img.pixels[sidx + 0]
                     pair_px[d0 + 1] = src_img.pixels[sidx + 1]
                     pair_px[d0 + 2] = src_img.pixels[sidx + 2]
                     pair_px[d0 + 3] = 255u8
-                    // Panel 1: COMPOSITE crop
+                    // TR: COMPOSITE
                     let d1 = (y * pw + (cw + gap) + x) * 4
                     pair_px[d1 + 0] = out_px[sidx + 0]
                     pair_px[d1 + 1] = out_px[sidx + 1]
                     pair_px[d1 + 2] = out_px[sidx + 2]
                     pair_px[d1 + 3] = 255u8
-                    // Panel 2 (when occluded): MATTE OVERLAY (magenta = foreground W<255)
+                    // BL: REPAIR ONLY (no lettering or layers — exposes hidden remnants & background seams!)
+                    let d2 = (y_bot * pw + x) * 4
+                    pair_px[d2 + 0] = rep_out_px[sidx + 0]
+                    pair_px[d2 + 1] = rep_out_px[sidx + 1]
+                    pair_px[d2 + 2] = rep_out_px[sidx + 2]
+                    pair_px[d2 + 3] = 255u8
+                    // BR: MATTE OVERLAY over COMPOSITE (when occluded) OR 4x REPAIR-SEAM DIFF (when clear)
+                    let d3 = (y_bot * pw + (cw + gap) + x) * 4
                     if has_matte {
-                        let d2 = (y * pw + (cw + gap) * 2 + x) * 4
-                        let r0 = src_img.pixels[sidx + 0].to_f32()
-                        let g0 = src_img.pixels[sidx + 1].to_f32()
-                        let b0 = src_img.pixels[sidx + 2].to_f32()
+                        let r0 = out_px[sidx + 0].to_f32()
+                        let g0 = out_px[sidx + 1].to_f32()
+                        let b0 = out_px[sidx + 2].to_f32()
                         let fx = (px_src.to_f32() + 0.5) * scale_x
                         let fy = (py_src.to_f32() + 0.5) * scale_y
                         let mx = (fx - rx.to_f32()).to_i64()
@@ -567,16 +625,32 @@ pub fn check_ar_sign_frame_with_pair(
                         let tint = 0.0f32
                         if mx >= 0 && mx < rw.to_i64() && my >= 0 && my < rh.to_i64() {
                             let wv = w_plane[my.to_u64() * rw.to_u64() + mx.to_u64()].to_f32() / 255.0
-                            tint = (1.0 - wv) * 0.65
+                            tint = (1.0 - wv) * 0.58
                         }
-                        pair_px[d2 + 0] = std.f32.clamp(r0 * (1.0 - tint) + 255.0 * tint, 0.0, 255.0).to_u8()
-                        pair_px[d2 + 1] = std.f32.clamp(g0 * (1.0 - tint) + 32.0 * tint, 0.0, 255.0).to_u8()
-                        pair_px[d2 + 2] = std.f32.clamp(b0 * (1.0 - tint) + 210.0 * tint, 0.0, 255.0).to_u8()
-                        pair_px[d2 + 3] = 255u8
+                        pair_px[d3 + 0] = std.f32.clamp(r0 * (1.0 - tint) + 255.0 * tint, 0.0, 255.0).to_u8()
+                        pair_px[d3 + 1] = std.f32.clamp(g0 * (1.0 - tint) + 24.0 * tint, 0.0, 255.0).to_u8()
+                        pair_px[d3 + 2] = std.f32.clamp(b0 * (1.0 - tint) + 210.0 * tint, 0.0, 255.0).to_u8()
+                        pair_px[d3 + 3] = 255u8
+                    } else {
+                        let dr = std.f32.abs(rep_out_px[sidx + 0].to_f32() - src_img.pixels[sidx + 0].to_f32()) * 4.0
+                        let dg = std.f32.abs(rep_out_px[sidx + 1].to_f32() - src_img.pixels[sidx + 1].to_f32()) * 4.0
+                        let db = std.f32.abs(rep_out_px[sidx + 2].to_f32() - src_img.pixels[sidx + 2].to_f32()) * 4.0
+                        let ra = rep_alpha_map[pidx]
+                        let is_rim = ra >= 8u8 && ra <= 42u8
+                        if is_rim {
+                            pair_px[d3 + 0] = 0u8
+                            pair_px[d3 + 1] = 225u8
+                            pair_px[d3 + 2] = 240u8
+                        } else {
+                            pair_px[d3 + 0] = std.f32.clamp(dr, 0.0, 255.0).to_u8()
+                            pair_px[d3 + 1] = std.f32.clamp(dg, 0.0, 255.0).to_u8()
+                            pair_px[d3 + 2] = std.f32.clamp(db, 0.0, 255.0).to_u8()
+                        }
+                        pair_px[d3 + 3] = 255u8
                     }
                 }
             }
-            let ppng = image.png_encode(image.Image { w: pw.to_u32(), h: ch.to_u32(), pixels: move pair_px }) catch {
+            let ppng = image.png_encode(image.Image { w: pw.to_u32(), h: ph.to_u32(), pixels: move pair_px }) catch {
                 _ => fail bloodshot.err(.Io, "png_encode failed for $pair_out_path")
             }
             std.sys.Fs.write(pair_out_path, ppng) catch {
@@ -590,6 +664,7 @@ pub fn check_ar_sign_frame_with_pair(
         progress: prog
         focus_sigma: blur_px
         has_matte
+        matte_fg_px
         occluded_px: occl_px
         out_path: out_path.clone()
         crop_path: crop_out_path.clone()

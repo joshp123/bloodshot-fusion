@@ -14,6 +14,7 @@ pub struct ArSignOverrides {
     pub glow_scale: f32 = 1.0
     pub shadow_scale: f32 = 1.0
     pub repair_alpha: f32 = 1.0
+    pub hide_text: bool = false
 }
 
 pub fn parse_ar_sign_overrides(mut p: bloodshot.FilmParams) -> ArSignOverrides fails { bloodshot.Error } {
@@ -188,6 +189,7 @@ kernel void ar_sign_view(
     float shadow_op    = u.params[6];
     float repair_alpha = u.params[7];
     float crown_px     = u.params[8];
+    float hide_text    = clamp(u.params[9], 0.0f, 1.0f);
 
     float2 uv = (float2(gx, gy) + 0.5f) / float2(float(u.w), float(u.h));
     float2 ref_p = uv * float2(ref_w, ref_h);
@@ -226,7 +228,7 @@ kernel void ar_sign_view(
     }
 
     // 3. Hero text choreography (independent fade-in & cubic ease-out rise/enlarge transform)
-    float letter_a = sstep_range(txt_f0, txt_f1, local_prog);
+    float letter_a = sstep_range(txt_f0, txt_f1, local_prog) * (1.0f - hide_text);
     if (letter_a > 1e-4f) {
         float m_raw = (txt_m1 > txt_m0) ? clamp((local_prog - txt_m0) / (txt_m1 - txt_m0), 0.0f, 1.0f) : 1.0f;
         float m_ease = 1.0f - pow(1.0f - m_raw, 3.0f);
@@ -385,19 +387,21 @@ impl bloodshot.Painter for ArSignRig {
         let uniforms = bloodshot.gpu.CustomParams.zero()
             .vec4(0, ov.progress, m.depth * ov.depth_scale, m.bevel, m.rim)
             .vec4(4, m.emission * ov.emission_scale, m.glow_str * ov.glow_scale, m.shadow_op * ov.shadow_scale, s.repair_alpha * ov.repair_alpha)
-            .vec4(8, s.crown_px, 0.0, 0.0, 0.0)
+            .vec4(8, s.crown_px, if ov.hide_text { 1.0 } else { 0.0 }, 0.0, 0.0)
         stage.shader(rect, rig.field.stamp(uniforms), (sample.t_ns.to_f64() * 1.0e-9).to_f32(), 1.0)
 
         // Draw every declarative `Stage.image` layer in spec order (cutouts, plaques, delayed ornaments).
         // Bloodshot renders `Stage.image` into the overlay buffer BEFORE `ar_sign_view` runs, so `ar_sign_view`
         // composites them cleanly BETWEEN the repair board and the 3D hero letters!
-        for i in 0..s.layers.len() {
-            if i >= rig.layer_slots.len() { break }
-            let slot = rig.layer_slots[i]
-            if slot == 0u32 { continue }
-            let (op, lrect) = eval_layer(s.layers[i].clone(), ov.progress, s.ref_w, s.ref_h, rig.canvas_w, rig.canvas_h)
-            if op > 0.004 && lrect.w > 1.0 && lrect.h > 1.0 {
-                stage.image(slot, lrect, op)
+        if !ov.hide_text {
+            for i in 0..s.layers.len() {
+                if i >= rig.layer_slots.len() { break }
+                let slot = rig.layer_slots[i]
+                if slot == 0u32 { continue }
+                let (op, lrect) = eval_layer(s.layers[i].clone(), ov.progress, s.ref_w, s.ref_h, rig.canvas_w, rig.canvas_h)
+                if op > 0.004 && lrect.w > 1.0 && lrect.h > 1.0 {
+                    stage.image(slot, lrect, op)
+                }
             }
         }
         let root = v.style(ui.Style { bg: .None })

@@ -225,7 +225,13 @@ priv fn cmd_ar(args: Vec<str>) needs {
     }
     let verb = args[1]
     let complaints = arg_value(args, "--complaints", "")
-    if !complaints.is_empty() { ar_sign.log_ar_complaint(verb, complaints) }
+    if !complaints.is_empty() {
+        ar_sign.log_ar_complaint(verb, complaints)
+        if args.len() <= 4 {
+            say("Logged complaint for bf ar $verb")
+            return
+        }
+    }
     let fps = std.num.parse_f64(arg_value(args, "--fps", "50")) ?? 50.0
     if verb == "scout" {
         let video = arg_value(args, "--video", "")
