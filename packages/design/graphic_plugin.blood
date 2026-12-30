@@ -1,14 +1,16 @@
-/// Library-only cached generic graphic session for `picture | chart | passage | speaker | note`.
+/// Library-only cached generic graphic session for `picture | chart | passage | speaker | note | page | several`.
 /// Contains NO `@export` roots and NO `provide` blocks so stock (`packages/ofx_host`) and private
 /// show hosts can compose stock + custom generators into one unified OpenFX dylib.
 namespace design
 
 pub enum GraphicRig {
-    Picture { ready: ReadyPicture }
+    Picture { ready: ReadyPicture, clock: HostClock }
     Chart { ready: ReadyChart }
     Passage { ready: ReadyPassage }
     Speaker { ready: ReadySpeaker }
     Note { ready: ReadyNote }
+    Page { ready: ReadyPage, clock: HostClock }
+    Several { ready: ReadySeveral, clock: HostClock }
 }
 
 impl bloodshot.Painter for GraphicRig {
@@ -16,11 +18,13 @@ impl bloodshot.Painter for GraphicRig {
         let root = v.style(ui.Style { bg: .None })
         v.stack("frame", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
             match rig {
-                .Picture { ready } => ready.draw(mut stage, mut v)
+                .Picture { ready, clock } => ready.draw_at(clock, mut stage, mut v)
                 .Chart { ready } => ready.draw(mut stage, mut v)
                 .Passage { ready } => ready.draw(mut stage, mut v)
                 .Speaker { ready } => ready.draw(mut stage, mut v)
                 .Note { ready } => ready.draw(mut stage, mut v)
+                .Page { ready, clock } => ready.draw(clock, mut stage, mut v)
+                .Several { ready, clock } => ready.draw(clock, mut stage, mut v)
             }
         }
     }
@@ -34,6 +38,131 @@ priv linear struct GraphicSession {
     fonts: Vec<bloodshot.FontSpec>
     images: Vec<bloodshot.ImageSpec>
     mips: tweet.MipSet
+    mips_by_path: Map<str, tweet.MipSet>
+    videos: Vec<bloodshot.VideoSource>
+    live_videos: Map<str, LiveVideo>
+    posts_cache: Map<str, tweet.Post>
+    icons_dir: str
+    icons: Option<tweet.Icons>
+}
+
+priv fn ensure_image_mip(
+    path: str,
+    mut shelf: tweet.PictureShelf,
+    mut mips_by_path: Map<str, tweet.MipSet>,
+) -> tweet.MipSet needs { std.sys.Fs, tweet.MipHost } fails { bloodshot.Error } {
+    if path.is_empty() {
+        return tweet.MipSet { full: 0u32, half: 0u32, quarter: 0u32, native_w: 1920.0, native_h: 1080.0 }
+    }
+    if mips_by_path.lookup(path) is .Some(m) {
+        return m
+    }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        fail bloodshot.err(.Io, "missing asset image: $path")
+    }
+    let m = shelf.mip_slot(path)
+    mips_by_path.insert(path.clone(), m)
+    m
+}
+
+priv fn ensure_open_video(
+    path: str,
+    mut videos: Vec<bloodshot.VideoSource>,
+    mut live_videos: Map<str, LiveVideo>,
+) -> LiveVideo needs { bloodshot.Host } fails { bloodshot.Error } {
+    if live_videos.lookup(path) is .Some(lv) {
+        return lv
+    }
+    let vs = bloodshot.VideoSource.open(path)?
+    let plate = (try vs.oriented_plate()).ok() ?? vs.plate()
+    let info = vs.info
+    let dw = if info.display_width > 0u32 { info.display_width.to_f32() } else { std.num.max<u32>(1u32, info.width).to_f32() }
+    let dh = if info.display_height > 0u32 { info.display_height.to_f32() } else { std.num.max<u32>(1u32, info.height).to_f32() }
+    let lv = LiveVideo {
+        plate
+        display_w: dw
+        display_h: dh
+        duration_ns: info.duration_ns
+    }
+    videos.push_linear(move vs)
+    live_videos.insert(path.clone(), lv)
+    lv
+}
+
+priv fn resolve_several_list(
+    specs: Vec<SeveralItemSpec>,
+    posts_dir: str,
+    mut shelf: tweet.PictureShelf,
+    mut mips_by_path: Map<str, tweet.MipSet>,
+    mut videos: Vec<bloodshot.VideoSource>,
+    mut live_videos: Map<str, LiveVideo>,
+    mut posts_cache: Map<str, tweet.Post>,
+) -> Vec<ResolvedItem> needs { std.sys.Fs, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
+    let out: Vec<ResolvedItem> = []
+    for sp in specs {
+        match sp {
+            .Picture { path } => {
+                let m = ensure_image_mip(path, mut shelf, mut mips_by_path)?
+                out.push(.Picture { mips: m })
+            }
+            .Clip { path, start_s } => {
+                let lv = ensure_open_video(path, mut videos, mut live_videos)?
+                out.push(.Clip { video: lv, start_s })
+            }
+            .Page { path } => {
+                let m = ensure_image_mip(path, mut shelf, mut mips_by_path)?
+                out.push(.Page { mips: m })
+            }
+            .Tweet { url, quoted_tweet, picture, counts } => {
+                let cache_key = "$posts_dir|$url"
+                let post = match posts_cache.lookup(cache_key) {
+                    .Some(p) => p
+                    .None => {
+                        let loaded = tweet.saved(posts_dir, url)?
+                        posts_cache.insert(cache_key, loaded.clone())
+                        loaded
+                    }
+                }
+                let card = TweetCard {
+                    url: url.clone()
+                    box_width: 900.0
+                    text_size: 40.0
+                    max_height: 1060.0
+                    pos_x: 0.0
+                    pos_y: 0.0
+                    include_quoted_tweet: quoted_tweet
+                    full_quote: false
+                    include_picture: picture
+                    fit_photo: true
+                    include_community_note: false
+                    show_view_metrics: counts
+                }
+                let rc = card.layout(post, mut shelf)
+                out.push(.Tweet {
+                    laid: rc.laid
+                    base_scale: rc.scale
+                    nat_w: rc.paper.w
+                    nat_h: rc.paper.h
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn ensure_icons_loaded(
+    posts_dir: str,
+    mut icons_dir: str,
+    mut icons: Option<tweet.Icons>,
+) -> tweet.Icons needs { std.sys.Fs } fails { bloodshot.Error } {
+    if icons is .Some(ic) && icons_dir == posts_dir {
+        return ic.clone()
+    }
+    let dir = if posts_dir.is_empty() { "" } else { "$posts_dir/icons" }
+    let loaded = tweet.Icons.load(dir)?
+    icons_dir = posts_dir.clone()
+    icons = .Some(loaded.clone())
+    loaded
 }
 
 priv fn open_graphic_session(
@@ -44,23 +173,40 @@ priv fn open_graphic_session(
     width_px: u32,
     height_px: u32,
 ) -> GraphicSession needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error } {
-    let fonts = register_design_fonts(fonts_dir, display_font)?
-    let shelf = tweet.PictureShelf { images: [] }
-    let mips = if (kind == "picture" || kind == "speaker") && !asset_path.is_empty() {
-        if !(std.sys.Fs.exists(asset_path) ?? false) {
-            fail bloodshot.err(.Io, "missing asset image: $asset_path")
-        }
-        shelf.mip_slot(asset_path)
-    } else {
-        tweet.MipSet { full: 0u32, half: 0u32, quarter: 0u32, native_w: 1920.0, native_h: 1080.0 }
-    }
     let spec = make_host_spec(width_px, height_px)?
     let seq = bloodshot.Seq.new()
     seq.seek(bloodshot.sec(1.0))
     let tl = seq.compile_timeline()?
+
+    let fonts = register_design_fonts(fonts_dir, display_font)?
+    let shelf = tweet.PictureShelf { images: [] }
+    let mips_by_path: Map<str, tweet.MipSet> = Map.new()
+    let live_videos: Map<str, LiveVideo> = Map.new()
+    let posts_cache: Map<str, tweet.Post> = Map.new()
+    let default_mips = tweet.MipSet { full: 0u32, half: 0u32, quarter: 0u32, native_w: 1920.0, native_h: 1080.0 }
+
+    let mips = default_mips
+    if (kind == "picture" && !asset_path.is_empty() && !is_video_path(asset_path))
+        || ((kind == "speaker" || kind == "page") && !asset_path.is_empty())
+    {
+        mips = ensure_image_mip(asset_path, mut shelf, mut mips_by_path)?
+    }
+
     let images = shelf.images.clone()
+    let videos: Vec<bloodshot.VideoSource> = Vec.new_linear<bloodshot.VideoSource>()
+    let init_video: Option<LiveVideo> = .None
+    if kind == "picture" && !asset_path.is_empty() && is_video_path(asset_path) {
+        let lv = try { ensure_open_video(asset_path, mut videos, mut live_videos)? } catch {
+            e => {
+                videos.drain_with { move s => s.close() }
+                fail e
+            }
+        }
+        init_video = .Some(lv)
+    }
+
     let seed_rig: GraphicRig = if kind == "picture" {
-        .Picture { ready: (PictureCard { image_path: asset_path.clone() }).layout(mips) }
+        .Picture { ready: (PictureCard { image_path: asset_path.clone() }).layout_media(mips, init_video), clock: HostClock {} }
     } else if kind == "chart" {
         .Chart { ready: (ChartCard {}).layout() }
     } else if kind == "passage" {
@@ -69,7 +215,18 @@ priv fn open_graphic_session(
         .Speaker { ready: (SpeakerBadge { badge_image: asset_path.clone() }).layout(mips) }
     } else if kind == "note" {
         .Note { ready: (NoteOverlay {}).layout() }
+    } else if kind == "page" {
+        .Page { ready: (PageCard { page_image: asset_path.clone() }).layout(mips), clock: HostClock {} }
+    } else if kind == "several" {
+        let icons = try { tweet.Icons.load("")? } catch {
+            e => {
+                videos.drain_with { move s => s.close() }
+                fail e
+            }
+        }
+        .Several { ready: (SeveralCard {}).build_ready([], [], icons), clock: HostClock {} }
     } else {
+        videos.drain_with { move s => s.close() }
         fail bloodshot.err(.InvalidInput, "unknown graphic kind: $kind")
     }
     let scene = bloodshot.Scene<GraphicRig> {
@@ -83,7 +240,12 @@ priv fn open_graphic_session(
         fonts: fonts.clone()
         rig: seed_rig
     }
-    let reader = bloodshot.SceneReader.open(scene, spec)?
+    let reader = try { bloodshot.SceneReader.open(scene, spec)? } catch {
+        e => {
+            videos.drain_with { move s => s.close() }
+            fail e
+        }
+    }
     GraphicSession {
         reader: move reader
         kind: kind.clone()
@@ -92,6 +254,12 @@ priv fn open_graphic_session(
         fonts
         images
         mips
+        mips_by_path
+        videos: move videos
+        live_videos
+        posts_cache
+        icons_dir: ""
+        icons: .None
     }
 }
 
@@ -118,8 +286,9 @@ pub fn stock_graphic_open(
     match std.hot.try_box_new_shared(move opened) {
         .Ok(h) => h
         .Err(s) => {
-            let GraphicSession { reader, .. } = move s
+            let GraphicSession { reader, videos, .. } = move s
             reader.close()
+            videos.drain_with { move v => v.close() }
             0u64
         }
     }
@@ -131,7 +300,7 @@ priv fn render_graphic_inner(
     gpu_mode: bool,
     dst_mtl_tex: u64,
     mut pixels: [u8],
-) -> i32 needs { std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } {
+) -> i32 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } {
     let taken = match std.hot.try_box_take<GraphicSession>(handle) {
         .Some(s) => move s
         .None => {
@@ -139,40 +308,147 @@ priv fn render_graphic_inner(
             return 1i32
         }
     }
-    let GraphicSession { reader, kind, spec, tl, fonts, images, mips } = move taken
+    let GraphicSession {
+        reader, kind, spec, tl, fonts, images, mips, mips_by_path, videos, live_videos, posts_cache, icons_dir, icons,
+    } = move taken
+
+    let mut_reader = move reader
+    let mut_images = move images
+    let mut_mips = mips
+    let mut_mips_map = move mips_by_path
+    let mut_videos = move videos
+    let mut_live = move live_videos
+    let mut_posts = move posts_cache
+    let mut_icons_dir = move icons_dir
+    let mut_icons = move icons
 
     let status: i32 = try {
         let txt = std.text.from_utf8_slice(controls) catch { _ => fail bloodshot.err(.InvalidInput, "bad controls UTF-8") }
         let p = parse_kv_params(txt)?
+        let clock = parse_host_clock(mut p)?
+        let pdef = stock_plugin_by_kind(kind)?
+        let prev_imgs = mut_images.len()
+        let shelf = tweet.PictureShelf { images: mut_images.clone() }
+        let cam_drift_s: f32 = 1.0
+        let cam_ax: f32 = FRAME_W * 0.5
+        let cam_ay: f32 = 441.0
+
         let rig: GraphicRig = if kind == "picture" {
-            .Picture { ready: parse_picture_controls(mut p)?.layout(mips) }
+            let pc = parse_picture_controls(mut p)?
+            let use_mips = mut_mips
+            let use_vid: Option<LiveVideo> = .None
+            if !pc.image_path.is_empty() {
+                if is_video_path(pc.image_path) {
+                    use_vid = .Some(ensure_open_video(pc.image_path, mut mut_videos, mut mut_live)?)
+                } else {
+                    use_mips = ensure_image_mip(pc.image_path, mut shelf, mut mut_mips_map)?
+                    mut_mips = use_mips
+                }
+            }
+            .Picture { ready: pc.layout_media(use_mips, use_vid), clock }
         } else if kind == "chart" {
-            .Chart { ready: parse_chart_controls(mut p)?.layout() }
+            let cc = parse_chart_controls(mut p)?
+            let dr = parse_drift_controls(pdef, mut p)?
+            cam_drift_s = dr.scale(clock)
+            cam_ax = FRAME_W * 0.5 + cc.pos_x
+            cam_ay = FRAME_H * 0.5 + cc.pos_y
+            .Chart { ready: cc.layout() }
         } else if kind == "passage" {
-            .Passage { ready: parse_passage_controls(mut p)?.layout() }
+            let pc = parse_passage_controls(mut p)?
+            let dr = parse_drift_controls(pdef, mut p)?
+            cam_drift_s = dr.scale(clock)
+            cam_ax = FRAME_W * 0.5 + pc.pos_x
+            cam_ay = FRAME_H * 0.5 + pc.pos_y
+            .Passage { ready: pc.layout() }
         } else if kind == "speaker" {
-            .Speaker { ready: parse_speaker_controls(mut p)?.layout(mips) }
+            let sb = parse_speaker_controls(mut p)?
+            let dr = parse_drift_controls(pdef, mut p)?
+            cam_drift_s = dr.scale(clock)
+            cam_ax = FRAME_W * 0.5 + sb.pos_x
+            cam_ay = FRAME_H * 0.5 + sb.pos_y
+            let use_mips = if !sb.badge_image.is_empty() {
+                ensure_image_mip(sb.badge_image, mut shelf, mut mut_mips_map)?
+            } else {
+                mut_mips
+            }
+            .Speaker { ready: sb.layout(use_mips) }
         } else if kind == "note" {
-            .Note { ready: parse_note_controls(mut p)?.layout() }
+            let no = parse_note_controls(mut p)?
+            let dr = parse_drift_controls(pdef, mut p)?
+            cam_drift_s = dr.scale(clock)
+            cam_ax = FRAME_W * 0.5 + no.pos_x
+            cam_ay = FRAME_H * 0.5 + no.pos_y
+            .Note { ready: no.layout() }
+        } else if kind == "page" {
+            let pc = parse_page_controls(mut p)?
+            let use_mips = if !pc.page_image.is_empty() {
+                ensure_image_mip(pc.page_image, mut shelf, mut mut_mips_map)?
+            } else {
+                mut_mips
+            }
+            mut_mips = use_mips
+            .Page { ready: pc.layout(use_mips), clock }
+        } else if kind == "several" {
+            let sc = parse_several_controls(mut p)?
+            let item_specs = parse_several_items(sc.items)
+            let swap_specs = if sc.swap > 0.001 && !sc.swap_items.is_empty() {
+                parse_several_items(sc.swap_items)
+            } else {
+                []
+            }
+            let ic = ensure_icons_loaded(sc.posts_dir, mut mut_icons_dir, mut mut_icons)?
+            let resolved = resolve_several_list(
+                item_specs, sc.posts_dir, mut shelf, mut mut_mips_map, mut mut_videos, mut mut_live, mut mut_posts,
+            )?
+            let resolved_swap = if !swap_specs.is_empty() {
+                resolve_several_list(
+                    swap_specs, sc.posts_dir, mut shelf, mut mut_mips_map, mut mut_videos, mut mut_live, mut mut_posts,
+                )?
+            } else {
+                []
+            }
+            if sc.layout_mode == 1i32 {
+                cam_drift_s = sc.drift.scale(clock)
+                cam_ax = FRAME_W * 0.5 + sc.pos_x
+                cam_ay = FRAME_H * 0.5 + sc.pos_y
+            }
+            .Several { ready: sc.build_ready(resolved, resolved_swap, ic), clock }
         } else {
             fail bloodshot.err(.InvalidInput, "unknown graphic kind: $kind")
+        }
+
+        let need_reopen = shelf.images.len() > prev_imgs
+        if need_reopen {
+            mut_images = shelf.images.clone()
+        }
+        let (eff_tl, eff_cam): (bloodshot.CompiledTimeline, Option<bloodshot.CameraRig>) = if cam_drift_s > 1.0001 {
+            make_drift_camera(spec, cam_drift_s, cam_ax, cam_ay)?
+        } else {
+            (tl.clone(), .None)
         }
         let scene = bloodshot.Scene<GraphicRig> {
             title: "BF Graphic"
             duration_ns: bloodshot.sec(1.0)
-            tl: tl.clone()
+            tl: eff_tl
             spec
             auto_glide: true
             audio: []
-            images: images.clone()
+            images: mut_images.clone()
             fonts: fonts.clone()
+            camera: eff_cam
             rig
+        }
+        if need_reopen {
+            let nr = bloodshot.SceneReader.open(scene.clone(), spec)?
+            let old_r = move mut_reader
+            old_r.close()
+            mut_reader = move nr
         }
         let blur = bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }
         if gpu_mode {
-            reader.render_mtl_texture(scene, 0u64, blur, dst_mtl_tex)?
+            mut_reader.render_mtl_texture(scene, 0u64, blur, dst_mtl_tex)?
         } else {
-            reader.read_bgra(scene, 0u64, blur, mut pixels)?
+            mut_reader.read_bgra(scene, 0u64, blur, mut pixels)?
         }
         0i32
     } catch {
@@ -182,12 +458,27 @@ priv fn render_graphic_inner(
         }
     }
 
-    let put_back = GraphicSession { reader: move reader, kind, spec, tl, fonts, images, mips }
+    let put_back = GraphicSession {
+        reader: move mut_reader
+        kind
+        spec
+        tl
+        fonts
+        images: move mut_images
+        mips: mut_mips
+        mips_by_path: move mut_mips_map
+        videos: move mut_videos
+        live_videos: move mut_live
+        posts_cache: move mut_posts
+        icons_dir: move mut_icons_dir
+        icons: move mut_icons
+    }
     match std.hot.try_box_put(handle, move put_back) {
         .None => status
         .Some(s) => {
-            let GraphicSession { reader: r, .. } = move s
+            let GraphicSession { reader: r, videos: vs, .. } = move s
             r.close()
+            vs.drain_with { move v => v.close() }
             3i32
         }
     }
@@ -209,8 +500,9 @@ pub fn stock_graphic_render_gpu(handle: u64, controls: [u8], dst_mtl_tex: u64) -
 pub fn stock_graphic_close(handle: u64) -> i32 needs { ui.WindowHost, bloodshot.Host } {
     match std.hot.try_box_into_inner<GraphicSession>(handle) {
         .Some(s) => {
-            let GraphicSession { reader, .. } = move s
+            let GraphicSession { reader, videos, .. } = move s
             reader.close()
+            videos.drain_with { move v => v.close() }
             0i32
         }
         .None => 1i32

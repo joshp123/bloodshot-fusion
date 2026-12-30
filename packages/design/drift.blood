@@ -1,0 +1,216 @@
+/// Shared gentle movement (`Drift`), OpenFX host clock parsing, video extension detection, and
+/// zero-white-corner rounded media box helper used across all graphics.
+namespace design
+
+/// Host playback clock forwarded by OpenFX when `pass_time: true`.
+@derive(Copy)
+pub struct HostClock {
+    pub time_f: f64 = 0.0
+    pub fps: f64 = 25.0
+    pub clip_start_f: f64 = 0.0
+    pub clip_end_f: f64 = 0.0
+}
+
+pub fn HostClock.elapsed_s(c: HostClock) -> f64 {
+    let fps = std.num.max<f64>(1.0, c.fps)
+    std.num.max<f64>(0.0, (c.time_f - c.clip_start_f) / fps)
+}
+
+pub fn HostClock.elapsed_ns(c: HostClock, offset_s: f64 = 0.0) -> u64 {
+    let s = std.num.max<f64>(0.0, c.elapsed_s() + offset_s)
+    (s * 1_000_000_000.0 + 0.5).to_u64()
+}
+
+pub fn HostClock.clip_progress(c: HostClock, fallback_duration_s: f64 = 6.0) -> f32 {
+    if c.clip_end_f > c.clip_start_f + 0.5 {
+        let u = (c.time_f - c.clip_start_f) / (c.clip_end_f - c.clip_start_f)
+        std.num.clamp<f32>(u.to_f32(), 0.0, 1.0)
+    } else {
+        let dur = std.num.max<f64>(0.25, fallback_duration_s)
+        std.num.clamp<f32>((c.elapsed_s() / dur).to_f32(), 0.0, 1.0)
+    }
+}
+
+pub fn parse_host_clock(mut p: bloodshot.FilmParams) -> HostClock fails { bloodshot.Error } {
+    let time_f = p.float(bloodshot.FloatParam {
+        name: "host_time_f", domain: .Edit, initial: 0.0, min: -10000000.0, max: 10000000.0
+    })?
+    let fps = p.float(bloodshot.FloatParam {
+        name: "host_fps", domain: .Edit, initial: 25.0, min: 1.0, max: 240.0
+    })?
+    let clip_start_f = p.float(bloodshot.FloatParam {
+        name: "host_clip_start_f", domain: .Edit, initial: 0.0, min: -10000000.0, max: 10000000.0
+    })?
+    let clip_end_f = p.float(bloodshot.FloatParam {
+        name: "host_clip_end_f", domain: .Edit, initial: 0.0, min: -10000000.0, max: 10000000.0
+    })?
+    HostClock { time_f, fps, clip_start_f, clip_end_f }
+}
+
+/// Gentle movement for any graphic (`0 = Still`, `1 = Slow Push`, `2 = Slow Pull`).
+/// Off by default; when enabled in Resolve Inspector, drifts automatically across the clip length
+/// (`progress < 0.0`) or follows manual/keyframed `progress` in `0.0..1.0`.
+@derive(Copy)
+pub struct DriftControls {
+    /// 0 = Still, 1 = Slow Push, 2 = Slow Pull
+    pub mode: i32 = 0i32
+    /// Total zoom excursion across the clip (default 0.07 = 7%).
+    pub amount: f32 = 0.07
+    /// `< 0.0` = Auto from clip time; `0.0..1.0` = manual/keyframed override.
+    pub progress: f32 = -1.0
+}
+
+pub fn DriftControls.scale(dc: DriftControls, clock: HostClock) -> f32 {
+    if dc.mode == 0i32 || dc.amount <= 0.0001 { return 1.0 }
+    let u = if dc.progress >= 0.0 {
+        std.num.clamp<f32>(dc.progress, 0.0, 1.0)
+    } else {
+        clock.clip_progress(6.0)
+    }
+    let amt = std.num.clamp<f32>(dc.amount, 0.0, 0.35)
+    if dc.mode == 2i32 {
+        1.0 + amt * (1.0 - u)
+    } else {
+        1.0 + amt * u
+    }
+}
+
+pub fn parse_drift_controls(pdef: OfxPluginDef, mut p: bloodshot.FilmParams) -> DriftControls fails { bloodshot.Error } {
+    DriftControls {
+        mode: param_choice_i32(pdef, mut p, "drift")?
+        amount: param_f32(pdef, mut p, "drift_amount")?
+        progress: param_f32(pdef, mut p, "drift_progress")?
+    }
+}
+
+/// Build a 2.5D Bloodshot `CameraRig` + `CompiledTimeline` that applies gentle `scale` zoom
+/// anchored at `(anchor_x, anchor_y)` (keeping that point stationary in frame) for any graphic.
+pub fn make_drift_camera(
+    spec: bloodshot.CanvasSpec,
+    scale: f32,
+    anchor_x: f32,
+    anchor_y: f32,
+) -> (bloodshot.CompiledTimeline, Option<bloodshot.CameraRig>) fails { bloodshot.Error } {
+    if scale <= 1.0001 {
+        let seq = bloodshot.Seq.new()
+        seq.seek(bloodshot.sec(1.0))
+        return (seq.compile_timeline()?, .None)
+    }
+    let vw = spec.logical_w()
+    let vh = spec.logical_h()
+    let cx = vw * 0.5
+    let cy = vh * 0.5
+    // Keep `(anchor_x, anchor_y)` stationary on screen: screen = (world - cam) * z + center.
+    let cam_x = anchor_x + (cx - anchor_x) / scale
+    let cam_y = anchor_y + (cy - anchor_y) / scale
+    let tl = bloodshot.Timeline.new()
+    let cam = bloodshot.CameraRig {
+        x: tl.track("cam.x", cam_x)
+        y: tl.track("cam.y", cam_y)
+        zoom: tl.track("cam.zoom", scale)
+        vignette: tl.track("cam.vignette", 0.0)
+        shake_trauma: tl.track("cam.shake", 0.0)
+        vw_pt: vw
+        vh_pt: vh
+    }
+    let compiled = tl.compile()?
+    (compiled, .Some(cam))
+}
+
+/// True when `path` ends with a common video container extension (case-insensitive).
+pub fn is_video_path(path: str) -> bool {
+    let p = path.trim()
+    if p.len() < 4 { return false }
+    let tail = p[(p.len() - 4)..p.len()].clone()
+    let l4 = ascii_lower_str(tail)
+    if l4 == ".mov" || l4 == ".mp4" || l4 == ".m4v" || l4 == ".mkv" || l4 == ".avi" {
+        return true
+    }
+    if p.len() >= 5 {
+        let l5 = ascii_lower_str(p[(p.len() - 5)..p.len()].clone())
+        if l5 == ".webm" { return true }
+    }
+    false
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+/// Non-owning video handle + display aspect dimensions passed into rigs for one frame.
+@derive(Copy)
+pub struct LiveVideo {
+    pub plate: bloodshot.VideoPlate
+    pub display_w: f32
+    pub display_h: f32
+    pub duration_ns: u64
+}
+
+pub fn LiveVideo.sample_time_ns(lv: LiveVideo, elapsed_s: f64, offset_s: f64, loop_video: bool) -> u64 {
+    let raw_s = std.num.max<f64>(0.0, elapsed_s + offset_s)
+    let t_ns = (raw_s * 1_000_000_000.0 + 0.5).to_u64()
+    if loop_video && lv.duration_ns > 0 {
+        t_ns % lv.duration_ns
+    } else if lv.duration_ns > 0 && t_ns >= lv.duration_ns {
+        lv.duration_ns - 1
+    } else {
+        t_ns
+    }
+}
+
+/// Paint any rounded picture, video, or card cleanly inside ONE flat layer:
+/// 1. Analytic `MaskShape.RoundedBox` clips the content directly (zero white backing / squircle mismatch).
+/// 2. Optional crisp `thin_outline` (`DropShadow` with 0 blur and 3 pt spread).
+/// 3. Optional soft `DropShadow` cast from the exact rounded-box silhouette.
+/// 4. `LayerTransform` carries rotation, scale, translation, and opacity for the whole item.
+pub fn paint_rounded_media_box(
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    box_rect: ui.Rect,
+    corners: f32,
+    shadow_radius: f32,
+    thin_outline: bool,
+    outline_color: ui.Color,
+    transform: bloodshot.gpu.LayerTransform,
+    content: (mut bloodshot.Stage, mut ui.View<bloodshot.PreviewMsg>) -> (),
+) {
+    let px = stage.output.scale.factor().to_f32()
+    stage.layer_begin(v, transform)
+    stage.bleed_begin(v)
+    content(mut stage, mut v)
+    stage.bleed_end(v)
+    if corners > 0.01 {
+        stage.layer_effect(bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+            shape: .RoundedBox
+            corner_radius_px: corners * px
+            center_x_px: (box_rect.x + box_rect.w * 0.5) * px
+            center_y_px: (box_rect.y + box_rect.h * 0.5) * px
+            half_width_px: box_rect.w * 0.5 * px
+            half_height_px: box_rect.h * 0.5 * px
+        }))
+    }
+    if thin_outline {
+        stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+            radius_px: 0.0
+            spread_px: 3.0 * px
+            dx_px: 0.0
+            dy_px: 0.0
+            tint: outline_color
+        }))
+    }
+    if shadow_radius > 0.01 {
+        stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+            radius_px: shadow_radius * px
+            spread_px: 0.0
+            dx_px: 0.0
+            dy_px: 8.0 * px
+            tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.34)
+        }))
+    }
+    stage.layer_end(v)
+}

@@ -1,0 +1,275 @@
+/// Layer 2 Real Web Page primitive (`BF Page`).
+/// Displays a captured full-page web screenshot inside the shared rounded card with:
+/// - Linear-light Lanczos5 mipmaps (crisp at 4K)
+/// - Optional horizontal edge trim (`crop_x`) for clean margin framing
+/// - Smooth vertical scroll (`scroll` + `scroll_vel` directional blur) and named `scroll_target`
+///   sections/words/passages via macOS Vision OCR (single target holds fixed; `A || B` glides
+///   seamlessly from A to B so stretching one clip never reveals the next section!)
+/// - Unified Multiply whole-section / passage / phrase highlighter (`highlight_phrase`, `highlight_progress`)
+/// - Optional gentle `drift` (off by default, adjustable in Resolve Inspector).
+namespace design
+
+pub struct PageCard {
+    pub page_image: str = ""
+    pub box_width: f32 = 1360.0
+    pub max_height: f32 = 810.0
+    pub pos_x: f32 = 0.0
+    pub pos_y: f32 = -99.0
+    pub corners: f32 = 18.0
+    pub shadow_radius: f32 = 18.0
+    /// Horizontal trim in source pixels on each side (e.g. browser gutter crop).
+    pub crop_x: f32 = 0.0
+    /// Normalized scroll `0.0..1.0` (or progress along `scroll_target` stops).
+    pub scroll: f32 = 0.0
+    pub scroll_vel: f32 = 0.0
+    /// Named place(s): e.g. `section:Adults` (holds fixed) or `section:SREs || section:Adults` (glides A -> B).
+    pub scroll_target: str = ""
+    /// Whole section, passage, or words to highlight via Vision OCR + unified Multiply highlighter.
+    pub highlight_phrase: str = ""
+    pub highlight_progress: f32 = 1.0
+    pub highlight_color: str = ""
+    pub drift: DriftControls = DriftControls {}
+    pub theme: i32 = 0i32
+    pub paper_color: str = ""
+}
+
+pub fn parse_page_controls(mut p: bloodshot.FilmParams) -> PageCard fails { bloodshot.Error } {
+    let pdef = stock_plugin_by_kind("page")?
+    PageCard {
+        page_image: param_str(pdef, mut p, "page_image")?
+        box_width: param_f32(pdef, mut p, "box_width")?
+        max_height: param_f32(pdef, mut p, "max_height")?
+        pos_x: param_f32(pdef, mut p, "pos_x")?
+        pos_y: param_f32(pdef, mut p, "pos_y")?
+        corners: param_f32(pdef, mut p, "corners")?
+        shadow_radius: param_f32(pdef, mut p, "shadow_radius")?
+        crop_x: param_f32(pdef, mut p, "crop_x")?
+        scroll: param_f32(pdef, mut p, "scroll")?
+        scroll_vel: param_vel_f32(mut p, "scroll")?
+        scroll_target: param_str(pdef, mut p, "scroll_target")?
+        highlight_phrase: param_str(pdef, mut p, "highlight_phrase")?
+        highlight_progress: param_f32(pdef, mut p, "highlight_progress")?
+        highlight_color: param_str(pdef, mut p, "highlight_color")?
+        drift: parse_drift_controls(pdef, mut p)?
+        theme: param_choice_i32(pdef, mut p, "theme")?
+        paper_color: param_str(pdef, mut p, "paper_color")?
+    }
+}
+
+@derive(Copy)
+pub struct PageOcrHighlight {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub line_idx: u32
+    pub line_count: u32
+    pub group: u32
+}
+
+pub struct ReadyPage {
+    pub card: PageCard
+    pub mips: tweet.MipSet
+    pub card_rect: ui.Rect
+    pub img_draw_w: f32
+    pub img_draw_h: f32
+    pub crop_offset_x: f32
+    pub scroll_range_pt: f32
+    pub scroll_stops: Vec<f32> = []
+    pub ocr_highlights: Vec<PageOcrHighlight> = []
+    pub ocr_group_count: u32 = 0u32
+}
+
+priv fn locate_page_place(doc: tweet.OcrDoc, pl: tweet.PlaceSpec) -> Vec<tweet.OcrBox> {
+    match pl {
+        .Words { text } => doc.locate_words(text)
+        .Passage { first, last } => doc.locate_passage(first, last)
+        .Section { name } => doc.locate_section(name)
+        _ => []
+    }
+}
+
+pub fn PageCard.layout(pc: PageCard, mips: tweet.MipSet) -> ReadyPage needs { tweet.MipHost } {
+    let nat_w = std.num.max<f32>(1.0, mips.native_w)
+    let nat_h = std.num.max<f32>(1.0, mips.native_h)
+    let crop_px = std.num.clamp<f32>(pc.crop_x, 0.0, nat_w * 0.35)
+    let eff_src_w = std.num.max<f32>(64.0, nat_w - 2.0 * crop_px)
+    let k = pc.box_width / eff_src_w
+    let img_draw_w = nat_w * k
+    let img_draw_h = nat_h * k
+    let crop_offset_x = crop_px * k
+
+    let card_h = std.num.min<f32>(img_draw_h, std.num.max<f32>(180.0, pc.max_height))
+    let cx = FRAME_W * 0.5 + pc.pos_x
+    let cy = FRAME_H * 0.5 + pc.pos_y
+    let card_rect = ui.Rect.new(cx - pc.box_width * 0.5, cy - card_h * 0.5, pc.box_width, card_h)
+    let scroll_range_pt = std.num.max<f32>(0.0, img_draw_h - card_h)
+
+    let sc_places = tweet.parse_place_list(pc.scroll_target)
+    let hl_places = tweet.parse_place_list(pc.highlight_phrase)
+    let scroll_stops: Vec<f32> = []
+    let ocr_highlights: Vec<PageOcrHighlight> = []
+
+    if (!sc_places.is_empty() || !hl_places.is_empty()) && !pc.page_image.is_empty() {
+        let doc = (try tweet.ocr_image(pc.page_image)).ok() ?? tweet.OcrDoc { lines: [] }
+
+        for pl in sc_places {
+            if scroll_range_pt <= 0.5 {
+                scroll_stops.push(0.0)
+                continue
+            }
+            match pl {
+                .Top | .Undecided => scroll_stops.push(0.0)
+                .Bottom => scroll_stops.push(1.0)
+                _ => {
+                    let boxes = locate_page_place(doc, pl)
+                    if tweet.ocr_union_box(boxes) is .Some(u) {
+                        // Vertically center the target section/passage inside the page card window.
+                        let target_cy_pt = (u.y + u.h * 0.5) * img_draw_h
+                        let top_pt = std.num.clamp<f32>(target_cy_pt - card_h * 0.5, 0.0, scroll_range_pt)
+                        scroll_stops.push(top_pt / scroll_range_pt)
+                    } else {
+                        scroll_stops.push(0.0)
+                    }
+                }
+            }
+        }
+
+        for g in 0..hl_places.len() {
+            let boxes = locate_page_place(doc, hl_places[g])
+            if boxes.is_empty() { continue }
+            let pitch = doc.line_pitch(boxes)
+            let n_lines = boxes.len().to_u32()
+            for i in 0..boxes.len() {
+                let b = boxes[i]
+                let cy_n = b.y + b.h * 0.5
+                let hh = if pitch > 0.0 { pitch * 0.92 } else { b.h * 1.18 }
+                ocr_highlights.push(PageOcrHighlight {
+                    x: std.num.max<f32>(0.0, b.x - 0.0035)
+                    y: std.num.max<f32>(0.0, cy_n - hh * 0.5)
+                    w: std.num.min<f32>(1.0, b.w + 0.007)
+                    h: hh
+                    line_idx: i.to_u32()
+                    line_count: n_lines
+                    group: g.to_u32()
+                })
+            }
+        }
+    }
+
+    ReadyPage {
+        card: pc.clone()
+        mips
+        card_rect
+        img_draw_w
+        img_draw_h
+        crop_offset_x
+        scroll_range_pt
+        scroll_stops
+        ocr_highlights
+        ocr_group_count: hl_places.len().to_u32()
+    }
+}
+
+pub fn ReadyPage.draw(
+    rp: ReadyPage,
+    clock: HostClock,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    let pc = rp.card
+    let pal = resolve_palette(pc.theme, pc.paper_color, "", "", pc.highlight_color)
+    let card = rp.card_rect
+    let (resolved_scroll, vel_slope) = eval_place_stops(rp.scroll_stops, pc.scroll)
+    let scroll_pt = rp.scroll_range_pt * std.num.clamp<f32>(resolved_scroll, 0.0, 1.0)
+
+    let drift_s = pc.drift.scale(clock)
+    let draw_w = rp.img_draw_w * drift_s
+    let draw_h = rp.img_draw_h * drift_s
+    let base_x = card.x - rp.crop_offset_x
+    let base_y = card.y - scroll_pt
+    let card_cx = card.x + card.w * 0.5
+    let card_cy = card.y + card.h * 0.5
+    let img_x = card_cx + (base_x - card_cx) * drift_s
+    let img_y = card_cy + (base_y - card_cy) * drift_s
+    let img_rect = ui.Rect.new(img_x, img_y, draw_w, draw_h)
+
+    let px_scale = stage.output.scale.factor().to_f32()
+    let raw_blur = -(pc.scroll_vel * vel_slope) * rp.scroll_range_pt * px_scale * 0.28
+    let blur_px = std.num.clamp<f32>(raw_blur, -26.0, 26.0)
+
+    // Layer 1: Rounded page image + exact RoundedBox mask + optional scroll blur + soft drop shadow (zero white corners).
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+    stage.bleed_begin(v)
+    if rp.mips.full > 0u32 {
+        let slot = select_mip(rp.mips, img_rect.w, px_scale)
+        stage.image(slot, img_rect, 1.0)
+    } else {
+        let _ = bloodshot.draw_panel(mut v, "page-fallback", card, bloodshot.PanelSpec { fill: pal.paper })
+    }
+    stage.bleed_end(v)
+    if blur_px.abs() >= 0.5 {
+        stage.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(
+            bloodshot.gpu.DirectionalBlur.from_velocity(0.0, blur_px, 1.0)
+        ))
+    }
+    if pc.corners > 0.01 {
+        stage.layer_effect(bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+            shape: .RoundedBox
+            corner_radius_px: pc.corners * px_scale
+            center_x_px: (card.x + card.w * 0.5) * px_scale
+            center_y_px: (card.y + card.h * 0.5) * px_scale
+            half_width_px: card.w * 0.5 * px_scale
+            half_height_px: card.h * 0.5 * px_scale
+        }))
+    }
+    if pc.shadow_radius > 0.01 {
+        stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+            radius_px: pc.shadow_radius * px_scale
+            spread_px: 0.0
+            dx_px: 0.0
+            dy_px: 8.0 * px_scale
+            tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.30)
+        }))
+    }
+    stage.layer_end(v)
+
+    // Layer 2: Unified Multiply highlighter wiped line-by-line across the whole section.
+    if !rp.ocr_highlights.is_empty() && pc.highlight_progress > 0.005 {
+        let hl_col = resolve_tweet_highlight(pc.highlight_color, pal)
+        let mul_col = multiply_highlight_color(hl_col)
+        let n_groups = std.num.max<u32>(1u32, rp.ocr_group_count).to_f32()
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0, blend: .Multiply })
+        stage.bleed_begin(v)
+        for i in 0..rp.ocr_highlights.len() {
+            let oh = rp.ocr_highlights[i]
+            let raw_g = std.num.clamp<f32>(pc.highlight_progress * n_groups - oh.group.to_f32(), 0.0, 1.0)
+            if raw_g <= 0.005 { continue }
+            // Line-by-line sweep matching the approved section highlight (`clamp(q * n - i, 0, 1)`).
+            let line_p = std.num.clamp<f32>(raw_g * oh.line_count.to_f32() - oh.line_idx.to_f32(), 0.0, 1.0)
+            if line_p <= 0.005 { continue }
+            let r = ui.Rect.new(
+                img_rect.x + oh.x * img_rect.w,
+                img_rect.y + oh.y * img_rect.h,
+                oh.w * img_rect.w * line_p,
+                oh.h * img_rect.h,
+            )
+            if r.y + r.h < card.y - 20.0 || r.y > card.y + card.h + 20.0 { continue }
+            tweet.draw_signed_panel(mut stage, mut v, "page-ocr-hl-$i", r, bloodshot.PanelSpec {
+                radius: 4.0, fill: mul_col
+            })
+        }
+        stage.bleed_end(v)
+        if pc.corners > 0.01 {
+            stage.layer_effect(bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+                shape: .RoundedBox
+                corner_radius_px: pc.corners * px_scale
+                center_x_px: (card.x + card.w * 0.5) * px_scale
+                center_y_px: (card.y + card.h * 0.5) * px_scale
+                half_width_px: card.w * 0.5 * px_scale
+                half_height_px: card.h * 0.5 * px_scale
+            }))
+        }
+        stage.layer_end(v)
+    }
+}

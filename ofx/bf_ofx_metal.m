@@ -673,7 +673,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 gPropSuite->propGetDouble(clipProps, kOfxImageEffectPropFrameRate, 0, &fps);
                 gPropSuite->propGetDoubleN(clipProps, kOfxImageEffectPropFrameRange, 2, frameRange);
             }
-            [kv appendFormat:@"host_time_f=%.6f\nhost_fps=%.6f\nhost_clip_start_f=%.6f\n", time, fps, frameRange[0]];
+            [kv appendFormat:@"host_time_f=%.6f\nhost_fps=%.6f\nhost_clip_start_f=%.6f\nhost_clip_end_f=%.6f\n", time, fps, frameRange[0], frameRange[1]];
         }
 
         CFAbsoluteTime tStart = bfPerfLogPath() ? CFAbsoluteTimeGetCurrent() : 0.0;

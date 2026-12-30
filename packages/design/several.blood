@@ -1,0 +1,481 @@
+/// Layer 2 Multi-Item Layout primitive (`BF Several`).
+/// Arranges any number of any things (pictures, moving video clips, tweets, pages) in ONE Resolve clip:
+/// - `as=row`: equal-height centered row with gap, rounded corners, drop shadow, zero white corners,
+///   in-card gentle `drift` (`Slow Push` / `Slow Pull`), and in-place `swap_to` (`swap_items` + `swap 0..1`).
+/// - `as=pile`: left-to-right overlapping stack with `spread` (0 = stacked, 1 = edge-to-edge),
+///   `add=slow_then_faster` exponential drop-in cadence, deterministic subtle tilts, and optional
+///   crisp `thin_outline` (`#0B0B1D`, 3 pt) + soft drop shadow.
+namespace design
+
+/// Parsed item specification inside `SeveralCard.items` / `swap_items`.
+/// Inspector syntax (`;` or newline separated):
+///   `picture:/abs/path.jpg`
+///   `clip:/abs/path.mov@1.5`      (optional `@start_seconds`)
+///   `tweet:<id_or_url>[|quote=0][|pic=0][|counts=0]`
+///   `page:/abs/path.png`
+///   or a bare file path (`.mov`/`.mp4`/`.m4v`/`.mkv`/`.webm` -> `clip`, otherwise -> `picture`).
+pub enum SeveralItemSpec {
+    Picture { path: str }
+    Clip { path: str, start_s: f64 = 0.0 }
+    Tweet { url: str, quoted_tweet: bool = false, picture: bool = true, counts: bool = true }
+    Page { path: str }
+}
+
+priv fn split_at_last_at(raw: str) -> (str, f64) {
+    let s = raw.trim()
+    let last_at: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == 64u8 { last_at = .Some(i) }
+    }
+    let .Some(idx) = last_at else { return (s.clone(), 0.0) }
+    if idx + 1 >= s.len() { return (s.clone(), 0.0) }
+    let tail = s[(idx + 1)..s.len()].trim()
+    if (try std.num.parse_f64(tail)).ok() is .Some(v) {
+        (s[0..idx].trim().clone(), std.num.max<f64>(0.0, v))
+    } else {
+        (s.clone(), 0.0)
+    }
+}
+
+pub fn parse_several_items(spec: str) -> Vec<SeveralItemSpec> {
+    let out: Vec<SeveralItemSpec> = []
+    let normalized = spec.replace("\\n", "\n")
+    for line in normalized.lines() {
+        for raw_seg in line.split(";") {
+            let s = raw_seg.trim()
+            if s.is_empty() { continue }
+            if s.starts_with("tweet:") {
+                let rest = s[6..s.len()].trim()
+                let parts = rest.split("|")
+                let url = parts[0].trim().clone()
+                if url.is_empty() { continue }
+                let qt = false
+                let pic = true
+                let cnt = true
+                for i in 1..parts.len() {
+                    let kv = parts[i].trim()
+                    if kv == "quote=1" || kv == "quote=true" { qt = true }
+                    else if kv == "quote=0" || kv == "quote=false" { qt = false }
+                    else if kv == "pic=0" || kv == "pic=false" { pic = false }
+                    else if kv == "pic=1" || kv == "pic=true" { pic = true }
+                    else if kv == "counts=0" || kv == "counts=false" { cnt = false }
+                    else if kv == "counts=1" || kv == "counts=true" { cnt = true }
+                }
+                out.push(.Tweet { url, quoted_tweet: qt, picture: pic, counts: cnt })
+            } else if s.starts_with("clip:") {
+                let (path, start_s) = split_at_last_at(s[5..s.len()])
+                if !path.is_empty() { out.push(.Clip { path, start_s }) }
+            } else if s.starts_with("picture:") {
+                let path = s[8..s.len()].trim().clone()
+                if !path.is_empty() { out.push(.Picture { path }) }
+            } else if s.starts_with("page:") {
+                let path = s[5..s.len()].trim().clone()
+                if !path.is_empty() { out.push(.Page { path }) }
+            } else {
+                let (path, start_s) = split_at_last_at(s)
+                if is_video_path(path) {
+                    out.push(.Clip { path, start_s })
+                } else {
+                    out.push(.Picture { path: s.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn encode_several_item(item: SeveralItemSpec) -> str {
+    match item {
+        .Picture { path } => "picture:$path"
+        .Clip { path, start_s } => if start_s > 0.0001 { "clip:$path@$start_s" } else { "clip:$path" }
+        .Tweet { url, quoted_tweet, picture, counts } => {
+            let s = "tweet:$url"
+            if quoted_tweet { s.push("|quote=1") }
+            if !picture { s.push("|pic=0") }
+            if !counts { s.push("|counts=0") }
+            s
+        }
+        .Page { path } => "page:$path"
+    }
+}
+
+pub fn encode_several_items(items: Vec<SeveralItemSpec>) -> str {
+    let parts: Vec<str> = []
+    for it in items { parts.push(encode_several_item(it)) }
+    std.text.join(parts, ";")
+}
+
+pub struct SeveralCard {
+    pub items: str = ""
+    pub swap_items: str = ""
+    pub posts_dir: str = ""
+    /// 0 = Row, 1 = Pile
+    pub layout_mode: i32 = 0i32
+    /// Pile spread: 0.0 = stacked, 0.5 = readable spread, 1.0 = edge-to-edge.
+    pub spread: f32 = 0.5
+    /// 0 = Together, 1 = Slow Then Faster
+    pub add_mode: i32 = 0i32
+    pub thin_outline: bool = false
+    pub outline_color: str = "#0B0B1D"
+    pub box_width: f32 = 1800.0
+    pub max_height: f32 = 760.0
+    pub pos_x: f32 = 0.0
+    pub pos_y: f32 = -99.0
+    pub gap: f32 = 36.0
+    pub corners: f32 = 18.0
+    pub shadow_radius: f32 = 18.0
+    /// 0..1 reveal animation progress (for `add=slow_then_faster` pile drop-in).
+    pub reveal: f32 = 1.0
+    /// 0..1 in-place transition from `items` to `swap_items`.
+    pub swap: f32 = 0.0
+    pub loop_videos: bool = true
+    pub drift: DriftControls = DriftControls {}
+    pub theme: i32 = 0i32
+    pub paper_color: str = ""
+}
+
+pub fn parse_several_controls(mut p: bloodshot.FilmParams) -> SeveralCard fails { bloodshot.Error } {
+    let pdef = stock_plugin_by_kind("several")?
+    SeveralCard {
+        items: param_str(pdef, mut p, "items")?
+        swap_items: param_str(pdef, mut p, "swap_items")?
+        posts_dir: param_str(pdef, mut p, "posts_dir")?
+        layout_mode: param_choice_i32(pdef, mut p, "layout_mode")?
+        spread: param_f32(pdef, mut p, "spread")?
+        add_mode: param_choice_i32(pdef, mut p, "add_mode")?
+        thin_outline: param_bool(pdef, mut p, "thin_outline")?
+        outline_color: param_str(pdef, mut p, "outline_color")?
+        box_width: param_f32(pdef, mut p, "box_width")?
+        max_height: param_f32(pdef, mut p, "max_height")?
+        pos_x: param_f32(pdef, mut p, "pos_x")?
+        pos_y: param_f32(pdef, mut p, "pos_y")?
+        gap: param_f32(pdef, mut p, "gap")?
+        corners: param_f32(pdef, mut p, "corners")?
+        shadow_radius: param_f32(pdef, mut p, "shadow_radius")?
+        reveal: param_f32(pdef, mut p, "reveal")?
+        swap: param_f32(pdef, mut p, "swap")?
+        loop_videos: param_bool(pdef, mut p, "loop_videos")?
+        drift: parse_drift_controls(pdef, mut p)?
+        theme: param_choice_i32(pdef, mut p, "theme")?
+        paper_color: param_str(pdef, mut p, "paper_color")?
+    }
+}
+
+/// Resolved media payload for one item inside `ReadySeveral`.
+pub enum ResolvedItem {
+    Picture { mips: tweet.MipSet }
+    Clip { video: LiveVideo, start_s: f64 }
+    Tweet { laid: tweet.Tweet, base_scale: f32, nat_w: f32, nat_h: f32 }
+    Page { mips: tweet.MipSet }
+    Missing
+}
+
+pub fn ResolvedItem.natural_size(it: ResolvedItem) -> (f32, f32) {
+    match it {
+        .Picture { mips } => (std.num.max<f32>(1.0, mips.native_w), std.num.max<f32>(1.0, mips.native_h))
+        .Clip { video, .. } => (std.num.max<f32>(1.0, video.display_w), std.num.max<f32>(1.0, video.display_h))
+        .Tweet { nat_w, nat_h, .. } => (std.num.max<f32>(1.0, nat_w), std.num.max<f32>(1.0, nat_h))
+        .Page { mips } => (1360.0, std.num.min<f32>(810.0, 1360.0 * std.num.max<f32>(1.0, mips.native_h) / std.num.max<f32>(1.0, mips.native_w)))
+        .Missing => (1600.0, 900.0)
+    }
+}
+
+/// Exponentially accelerating drop-in start timestamps (in seconds) for `add=slow_then_faster`.
+/// Matches the approved pile cadence (`first = 0.95s`, `last = 0.16s`, initial offset `0.25s`).
+pub fn pile_drop_times(n: u64, first: f32 = 0.95, last: f32 = 0.16) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if n == 0 { return out }
+    out.push(0.25)
+    let denom = std.num.max<u64>(1, if n > 2 { n - 2 } else { 1 }).to_f32()
+    for i in 1..n {
+        let prev = out[i - 1]
+        let frac = (i - 1).to_f32() / denom
+        let step = first * std.f32.pow(last / first, frac)
+        out.push(prev + step)
+    }
+    out
+}
+
+/// Total duration (in seconds) for all `n` cards to finish landing in a `slow_then_faster` pile.
+pub fn pile_total_duration_s(n: u64) -> f64 {
+    if n == 0 { return 1.0 }
+    let ts = pile_drop_times(n)
+    (ts[n - 1] + 0.30).to_f64()
+}
+
+@derive(Copy)
+pub struct SlotPlacement {
+    pub rect: ui.Rect
+    pub rot_deg: f32
+}
+
+/// Compute row slot rectangles (equal height fitted within `box_width x max_height`, centered at `(pos_x, pos_y)`).
+pub fn compute_row_slots(
+    sizes: Vec<(f32, f32)>,
+    box_width: f32,
+    max_height: f32,
+    pos_x: f32,
+    pos_y: f32,
+    gap: f32,
+) -> Vec<SlotPlacement> {
+    let n = sizes.len()
+    let out: Vec<SlotPlacement> = []
+    if n == 0 { return out }
+    let tot_w: f32 = 0.0
+    for (w, h) in sizes {
+        tot_w += max_height * (std.num.max<f32>(1.0, w) / std.num.max<f32>(1.0, h))
+    }
+    tot_w += gap * (n - 1).to_f32()
+    let k = if tot_w > 0.01 { std.num.min<f32>(1.0, box_width / tot_w) } else { 1.0 }
+    let eff_h = max_height * k
+    let eff_gap = gap * k
+    let cx = FRAME_W * 0.5 + pos_x
+    let cy = FRAME_H * 0.5 + pos_y
+    let x = cx - (tot_w * k) * 0.5
+    let y = cy - eff_h * 0.5
+    for (w, h) in sizes {
+        let ew = eff_h * (std.num.max<f32>(1.0, w) / std.num.max<f32>(1.0, h))
+        out.push(SlotPlacement { rect: ui.Rect.new(x, y, ew, eff_h), rot_deg: 0.0 })
+        x += ew + eff_gap
+    }
+    out
+}
+
+/// Compute pile slot rectangles and deterministic subtle tilts, left-to-right across `spread` (`0..1`).
+pub fn compute_pile_slots(
+    sizes: Vec<(f32, f32)>,
+    spread: f32,
+    box_width: f32,
+    max_height: f32,
+    pos_x: f32,
+    pos_y: f32,
+) -> Vec<SlotPlacement> {
+    let n = sizes.len()
+    let out: Vec<SlotPlacement> = []
+    if n == 0 { return out }
+    let sp = std.num.clamp<f32>(spread, 0.0, 1.0)
+    let h_scale = std.num.max<f32>(200.0, max_height) / 760.0
+    let max_h = (700.0 - 90.0 * sp) * h_scale
+    let max_w = 620.0 * h_scale
+
+    let dws: Vec<f32> = []
+    let dhs: Vec<f32> = []
+    let w_peak: f32 = 1.0
+    for (w, h) in sizes {
+        let nw = std.num.max<f32>(1.0, w)
+        let nh = std.num.max<f32>(1.0, h)
+        let s = std.num.min<f32>(max_h / nh, max_w / nw)
+        let dw = nw * s
+        let dh = nh * s
+        dws.push(dw)
+        dhs.push(dh)
+        w_peak = std.num.max<f32>(w_peak, dw)
+    }
+
+    let run = if n <= 1 {
+        0.0
+    } else {
+        std.num.min<f32>(w_peak * 0.95 * sp * (n - 1).to_f32(), std.num.max<f32>(0.0, box_width - w_peak))
+    }
+    let rots: [f32; 10] = [-3.0, 2.2, -1.8, 3.0, -2.4, 1.6, -3.0, 2.4, -1.6, 2.6]
+    let dys: [f32; 10] = [-34.0, 40.0, -48.0, 26.0, -20.0, 46.0, -40.0, 30.0, -46.0, 22.0]
+    let cx0 = FRAME_W * 0.5 + pos_x
+    let cy0 = FRAME_H * 0.5 + pos_y
+    let top_bound: f32 = 16.0
+    let bot_bound: f32 = 856.0
+
+    for i in 0..n {
+        let dw = dws[i]
+        let dh = dhs[i]
+        let frac = if n > 1 { i.to_f32() / (n - 1).to_f32() } else { 0.5 }
+        let x = cx0 - run * 0.5 + run * frac
+        let raw_y = cy0 + dys[i % 10] * (0.35 + sp)
+        let y_lo = dh * 0.5 + top_bound
+        let y_hi = std.num.max<f32>(y_lo, bot_bound - dh * 0.5)
+        let y = std.num.clamp<f32>(raw_y, y_lo, y_hi)
+        out.push(SlotPlacement {
+            rect: ui.Rect.new(x - dw * 0.5, y - dh * 0.5, dw, dh)
+            rot_deg: rots[i % 10]
+        })
+    }
+    out
+}
+
+pub struct ReadySeveral {
+    pub card: SeveralCard
+    pub items: Vec<ResolvedItem>
+    pub swap_items: Vec<ResolvedItem>
+    pub slots: Vec<SlotPlacement>
+    pub icons: tweet.Icons
+}
+
+pub fn SeveralCard.build_ready(
+    sc: SeveralCard,
+    items: Vec<ResolvedItem>,
+    swap_items: Vec<ResolvedItem>,
+    icons: tweet.Icons,
+) -> ReadySeveral {
+    let sizes: Vec<(f32, f32)> = []
+    for it in items { sizes.push(it.natural_size()) }
+    let slots = if sc.layout_mode == 1i32 {
+        compute_pile_slots(sizes, sc.spread, sc.box_width, sc.max_height, sc.pos_x, sc.pos_y)
+    } else {
+        compute_row_slots(sizes, sc.box_width, sc.max_height, sc.pos_x, sc.pos_y, sc.gap)
+    }
+    ReadySeveral {
+        card: sc.clone()
+        items: items.clone()
+        swap_items: swap_items.clone()
+        slots
+        icons: icons.clone()
+    }
+}
+
+priv fn draw_resolved_item(
+    item: ResolvedItem,
+    icons: tweet.Icons,
+    slot_rect: ui.Rect,
+    drift_s: f32,
+    clock: HostClock,
+    loop_videos: bool,
+    pal: Palette,
+    key_prefix: str,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    let px_scale = stage.output.scale.factor().to_f32()
+    let media_w = slot_rect.w * drift_s
+    let media_h = slot_rect.h * drift_s
+    let media_rect = ui.Rect.new(
+        slot_rect.x - (media_w - slot_rect.w) * 0.5,
+        slot_rect.y - (media_h - slot_rect.h) * 0.5,
+        media_w,
+        media_h,
+    )
+    match item {
+        .Picture { mips } => {
+            if mips.full > 0u32 {
+                let slot = select_mip(mips, media_rect.w, px_scale)
+                stage.image(slot, media_rect, 1.0)
+            }
+        }
+        .Clip { video, start_s } => {
+            let t_ns = video.sample_time_ns(clock.elapsed_s(), start_s, loop_videos)
+            stage.video(video.plate, t_ns, media_rect, 1.0)
+        }
+        .Tweet { laid, nat_w, .. } => {
+            let _ = bloodshot.draw_panel(mut v, "$key_prefix-paper", slot_rect, bloodshot.PanelSpec {
+                radius: 0.0
+                fill: pal.paper
+            })
+            let draw_scale = slot_rect.w / std.num.max<f32>(1.0, laid.width)
+            let _ = nat_w
+            laid.draw(mut stage, mut v, icons, key_prefix, slot_rect, 0.0, draw_scale, 0.0, pal.highlight)
+        }
+        .Page { mips } => {
+            if mips.full > 0u32 {
+                let nw = std.num.max<f32>(1.0, mips.native_w)
+                let nh = std.num.max<f32>(1.0, mips.native_h)
+                let full_h = media_rect.w * (nh / nw)
+                let pg_rect = ui.Rect.new(media_rect.x, media_rect.y, media_rect.w, full_h)
+                let slot = select_mip(mips, pg_rect.w, px_scale)
+                stage.image(slot, pg_rect, 1.0)
+            }
+        }
+        .Missing => {
+            let _ = bloodshot.draw_panel(mut v, "$key_prefix-miss", slot_rect, bloodshot.PanelSpec {
+                radius: 0.0
+                fill: pal.rule
+            })
+        }
+    }
+}
+
+pub fn ReadySeveral.draw(
+    rs: ReadySeveral,
+    clock: HostClock,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+) {
+    let sc = rs.card
+    let n = rs.items.len()
+    if n == 0 || rs.slots.len() < n { return }
+
+    let pal = resolve_palette(sc.theme, sc.paper_color, "", "", "")
+    let outline_col = parse_hex_color(sc.outline_color) ?? ui.Color.srgb(11u8, 11u8, 29u8, 1.0)
+    let is_pile = sc.layout_mode == 1i32
+    let eff_corners = if is_pile && sc.corners == 18.0 { 14.0 } else { sc.corners }
+    let in_card_drift = if is_pile { 1.0 } else { sc.drift.scale(clock) }
+
+    let drop_ts = pile_drop_times(n)
+    let total_drop_s = if n > 0 { drop_ts[n - 1] + 0.30 } else { 1.0 }
+    let swap_u = std.num.clamp<f32>(sc.swap, 0.0, 1.0)
+    let swap_ease = swap_u * swap_u * (3.0 - 2.0 * swap_u)
+
+    for i in 0..n {
+        let slot = rs.slots[i]
+        let r = slot.rect
+        let cx = r.x + r.w * 0.5
+        let cy = r.y + r.h * 0.5
+
+        let (op, ty, land_s, rot): (f32, f32, f32, f32) = if is_pile && sc.add_mode == 1i32 {
+            let t_sim = std.num.clamp<f32>(sc.reveal, 0.0, 1.0) * total_drop_s
+            let raw = std.num.clamp<f32>((t_sim - drop_ts[i]) / 0.30, 0.0, 1.0)
+            let inv = 1.0 - raw
+            let e = 1.0 - inv * inv * inv
+            if e <= 0.001 { continue }
+            (
+                std.num.min<f32>(1.0, e * 2.2),
+                (1.0 - e) * -90.0,
+                1.0 + (1.0 - e) * 0.16,
+                slot.rot_deg * e,
+            )
+        } else if is_pile {
+            let raw = std.num.clamp<f32>(sc.reveal, 0.0, 1.0)
+            let inv = 1.0 - raw
+            let e = 1.0 - inv * inv * inv
+            if e <= 0.001 { continue }
+            (
+                std.num.min<f32>(1.0, e * 2.2),
+                (1.0 - e) * -90.0,
+                1.0 + (1.0 - e) * 0.16,
+                slot.rot_deg * e,
+            )
+        } else {
+            let raw = std.num.clamp<f32>(sc.reveal, 0.0, 1.0)
+            if raw <= 0.001 { continue }
+            (raw, 0.0, 1.0, 0.0)
+        }
+
+        let xform = bloodshot.gpu.LayerTransform {
+            tx: 0.0
+            ty
+            sx: land_s
+            sy: land_s
+            rotate_deg: rot
+            anchor_x: cx
+            anchor_y: cy
+            opacity: op
+        }
+
+        let has_swap = i < rs.swap_items.len()
+        if has_swap && swap_ease >= 0.999 {
+            paint_rounded_media_box(mut stage, mut v, r, eff_corners, sc.shadow_radius, sc.thin_outline, outline_col, xform) { mut stage, mut v =>
+                draw_resolved_item(rs.swap_items[i], rs.icons, r, in_card_drift, clock, sc.loop_videos, pal, "svs-$i", mut stage, mut v)
+            }
+        } else if has_swap && swap_ease > 0.001 {
+            // Base outgoing item at full opacity + incoming swap item fading cleanly on top (zero alpha dip).
+            paint_rounded_media_box(mut stage, mut v, r, eff_corners, sc.shadow_radius, sc.thin_outline, outline_col, xform) { mut stage, mut v =>
+                draw_resolved_item(rs.items[i], rs.icons, r, in_card_drift, clock, sc.loop_videos, pal, "sv-$i", mut stage, mut v)
+            }
+            let swap_xform = bloodshot.gpu.LayerTransform { opacity: op * swap_ease, ..xform }
+            paint_rounded_media_box(mut stage, mut v, r, eff_corners, 0.0, false, outline_col, swap_xform) { mut stage, mut v =>
+                draw_resolved_item(rs.swap_items[i], rs.icons, r, in_card_drift, clock, sc.loop_videos, pal, "svs-$i", mut stage, mut v)
+            }
+        } else {
+            paint_rounded_media_box(mut stage, mut v, r, eff_corners, sc.shadow_radius, sc.thin_outline, outline_col, xform) { mut stage, mut v =>
+                draw_resolved_item(rs.items[i], rs.icons, r, in_card_drift, clock, sc.loop_videos, pal, "sv-$i", mut stage, mut v)
+            }
+        }
+    }
+}
