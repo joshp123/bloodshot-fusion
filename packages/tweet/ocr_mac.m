@@ -76,6 +76,11 @@ static NSData *ocr_run_vision(NSString *srcPath) {
                                                                             options:@{}];
     NSError *err = nil;
     BOOL ok = [handler performRequests:@[ req ] error:&err];
+    if (!ok) {
+        req.usesCPUOnly = YES;
+        err = nil;
+        ok = [handler performRequests:@[ req ] error:&err];
+    }
     CGImageRelease(cg);
     if (!ok) return nil;
 
