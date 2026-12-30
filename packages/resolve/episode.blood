@@ -74,6 +74,7 @@ pub struct Put {
     pub offset_y: f32 = 0.0
     pub box_width: f32 = 0.0
     pub full_bleed: bool = false
+    pub min_seconds: f64 = 0.0
 }
 
 pub enum Thing {
@@ -792,7 +793,7 @@ priv fn Moment.place_thing(
         .LastThing => .Some(.Clear)
         .Dots => .None
     }
-    let dur_s = match compiled {
+    let raw_dur_s = match compiled {
         .Some(cm) => cm.min_duration_s
         .None => if put.over == .LastThing && m.last_in_moment_dur_s > 0.0 {
             m.last_in_moment_dur_s
@@ -800,6 +801,7 @@ priv fn Moment.place_thing(
             m.ep.timing.default_clip_s
         }
     }
+    let dur_s = std.num.max<f64>(raw_dur_s, put.min_seconds)
     let (move_count, moves_end_s): (u64, f64) = match compiled {
         .Some(cm) => (cm.move_count, cm.moves_end_s)
         .None => (0, 0.0)
