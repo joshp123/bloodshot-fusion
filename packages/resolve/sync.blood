@@ -104,7 +104,7 @@ local function find_by_sync_id(tl, target)
           for _, tool in pairs(comp:GetToolList(false) or {}) do
             local meta = tool:GetData("BF_SYNC")
             if type(meta) == "table" and (meta.id == target or uid == target) then
-              return it, comp, tool, meta
+              return it, comp, tool, meta, tr
             end
             local cmt = tostring(tool:GetInput("Comments") or "")
             local pos = cmt:find("BF_SYNC:", 1, true)
@@ -112,7 +112,7 @@ local function find_by_sync_id(tl, target)
               local raw = cmt:sub(pos + 8)
               local ok_dec, leg = pcall(from_json, raw)
               if ok_dec and type(leg) == "table" and (leg.id == target or uid == target) then
-                return it, comp, tool, leg
+                return it, comp, tool, leg, tr
               end
             end
           end
@@ -120,7 +120,7 @@ local function find_by_sync_id(tl, target)
       end
     end
   end
-  return nil, nil, nil, nil
+  return nil, nil, nil, nil, nil
 end
 
 local function same_val(a, b)
@@ -278,29 +278,31 @@ local ntracks = tl:GetTrackCount("video") or 0
 for tr = 1, ntracks do
   occupied[tr] = {}
   for _, it in ipairs(tl:GetItemListInTrack("video", tr) or {}) do
-    local s0, s1 = it:GetStart(), it:GetEnd()
-    local nm = it:GetName() or ""
-    local mpi = it:GetMediaPoolItem()
-    local fp = (mpi and mpi:GetClipProperty("File Path")) or ""
-    occupied[tr][#occupied[tr] + 1] = { start = s0, end_f = s1, name = nm, path = fp, uid = tostring(it:GetUniqueId() or "") }
-    for ci = 1, (it:GetFusionCompCount() or 0) do
-      local comp = it:GetFusionCompByIndex(ci)
-      if comp then
-        for _, tool in pairs(comp:GetToolList(false) or {}) do
-          local meta = tool:GetData("BF_SYNC")
-          if type(meta) ~= "table" then
-            local cmt = tostring(tool:GetInput("Comments") or "")
-            local pos = cmt:find("BF_SYNC:", 1, true)
-            if pos then
-              local ok_d, leg = pcall(from_json, cmt:sub(pos + 8))
-              if ok_d and type(leg) == "table" then meta = leg end
+    if it:GetType() ~= "transition" then
+      local s0, s1 = it:GetStart(), it:GetEnd()
+      local nm = it:GetName() or ""
+      local mpi = it:GetMediaPoolItem()
+      local fp = (mpi and mpi:GetClipProperty("File Path")) or ""
+      occupied[tr][#occupied[tr] + 1] = { start = s0, end_f = s1, name = nm, path = fp, uid = tostring(it:GetUniqueId() or "") }
+      for ci = 1, (it:GetFusionCompCount() or 0) do
+        local comp = it:GetFusionCompByIndex(ci)
+        if comp then
+          for _, tool in pairs(comp:GetToolList(false) or {}) do
+            local meta = tool:GetData("BF_SYNC")
+            if type(meta) ~= "table" then
+              local cmt = tostring(tool:GetInput("Comments") or "")
+              local pos = cmt:find("BF_SYNC:", 1, true)
+              if pos then
+                local ok_d, leg = pcall(from_json, cmt:sub(pos + 8))
+                if ok_d and type(leg) == "table" then meta = leg end
+              end
             end
-          end
-          if type(meta) == "table" and type(meta.id) == "string" and meta.id ~= "" then
-            if by_id[meta.id] then
-              duplicates[#duplicates + 1] = meta.id
-            else
-              by_id[meta.id] = { item = it, comp = comp, node = tool, meta = meta, track = tr, start = s0, end_f = s1 }
+            if type(meta) == "table" and type(meta.id) == "string" and meta.id ~= "" then
+              if by_id[meta.id] then
+                duplicates[#duplicates + 1] = meta.id
+              else
+                by_id[meta.id] = { item = it, comp = comp, node = tool, meta = meta, track = tr, start = s0, end_f = s1 }
+              end
             end
           end
         end
@@ -718,7 +720,7 @@ local function clear_one_spline(node, inp_name, fallback_val)
   node:SetInput(inp_name, fallback_val or 0.0)
 end
 
-local existing, ecomp, enode, emeta = find_by_sync_id(tl, stable_id)
+local existing, ecomp, enode, emeta, etrack = find_by_sync_id(tl, stable_id)
 if existing then
   local last_synced = (type(emeta.last) == "table") and emeta.last or {}
   local last_splines = (type(emeta.splines) == "table") and emeta.splines or {}
@@ -757,9 +759,18 @@ if existing then
   for k, v in pairs(last_specs) do new_specs[k] = v end
 
   ecomp:Lock()
-  -- Frame 0 of the comp may no longer be the clip's start (head trims move it). A transition into the
-  -- clip adds half its length before the start.
-  local lead_in = (emeta.transition or "") ~= "" and math.floor(tr_frames / 2) or 0
+  -- Frame 0 of the comp may no longer be the clip's start (head trims move it). Any live incoming
+  -- transition straddling clip start extends COMPN_GlobalStart backward by its pre-cut handle.
+  local lead_in = 0
+  if etrack then
+    local c_start = existing:GetStart()
+    for _, it in ipairs(tl:GetItemListInTrack("video", etrack) or {}) do
+      if it:GetType() == "transition" and it:GetStart() < c_start and it:GetEnd() >= c_start then
+        lead_in = c_start - it:GetStart()
+        break
+      end
+    end
+  end
   local comp0 = existing:GetStart() - ((ecomp:GetAttrs() or {}).COMPN_GlobalStart or 0) - lead_in
   local key_shift = math.floor(start0 + ${g.at_frame} - comp0 + 0.5)
   local ok, err = pcall(function()
@@ -852,14 +863,18 @@ if existing then
   ecomp:Unlock()
   if not ok then error(err) end
 
-  -- 3. Idempotent transition check (never double-add via AddTransition when already applied;
-  --    Resolve's Scripting API exposes AddTransition for creation only, not in-place lookup).
+  -- 3. Idempotent transition reconciliation:
+  --    - Add a planned transition when we haven't applied it yet (recording `transition_uid`).
+  --    - Remove ONLY a `BF Scroll Reveal` that sync itself placed (`emeta.transition == "BF Scroll Reveal"`)
+  --      when the plan no longer wants a transition (`tr_name == ""`). Never touch any transition the editor
+  --      added manually or replaced ours with.
   local tr_applied = emeta.transition or ""
   if tr_name ~= "" and tr_applied ~= tr_name then
     local tr = existing:AddTransition({ type = tr_name, category = "fusion", position = "start", alignment = "center", duration = tr_frames })
     if tr then
       ecomp:Lock()
       emeta.transition = tr_name
+      emeta.transition_uid = (type(tr) == "userdata" and tr.GetUniqueId) and tr:GetUniqueId() or ""
       enode:SetData("BF_SYNC", emeta)
       if type(tr) == "userdata" and tr.GetFusionCompByIndex then
         local tc = tr:GetFusionCompByIndex(1)
@@ -876,7 +891,40 @@ if existing then
         end
       end
       ecomp:Unlock()
+      updated[#updated + 1] = "transition:added"
     end
+  elseif tr_name == "" and tr_applied == "BF Scroll Reveal" then
+    local tr_item = nil
+    local saved_uid = emeta.transition_uid
+    local has_saved_uid = (type(saved_uid) == "string" and saved_uid ~= "")
+    if has_saved_uid and tl.GetItemsByUniqueIds then
+      local hits = tl:GetItemsByUniqueIds({ saved_uid })
+      local cand = hits and hits[1] or nil
+      if cand and cand:GetType() == "transition" and cand:GetProperty("TransitionType") == "BF Scroll Reveal" then
+        tr_item = cand
+      end
+    elseif not has_saved_uid and etrack then
+      -- Legacy synced clips (before `transition_uid` existed): match the BF Scroll Reveal straddling clip start.
+      local c_start = existing:GetStart()
+      for _, it in ipairs(tl:GetItemListInTrack("video", etrack) or {}) do
+        if it:GetType() == "transition"
+           and it:GetProperty("TransitionType") == "BF Scroll Reveal"
+           and it:GetStart() <= c_start and it:GetEnd() >= c_start then
+          tr_item = it
+          break
+        end
+      end
+    end
+    if tr_item then
+      if tl:DeleteClips({ tr_item }, false) then
+        updated[#updated + 1] = "transition:removed"
+      end
+    end
+    ecomp:Lock()
+    emeta.transition = ""
+    emeta.transition_uid = ""
+    enode:SetData("BF_SYNC", emeta)
+    ecomp:Unlock()
   end
 
   result = {
@@ -962,6 +1010,7 @@ else
       if node then
         local m = node:GetData("BF_SYNC")
         m.transition = tr_name
+        m.transition_uid = (type(tr) == "userdata" and tr.GetUniqueId) and tr:GetUniqueId() or ""
         node:SetData("BF_SYNC", m)
       end
       -- Also configure BF Scroll Reveal card geometry/paper if transition comp is accessible.
