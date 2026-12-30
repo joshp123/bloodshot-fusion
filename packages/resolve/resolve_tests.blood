@@ -285,6 +285,8 @@ test "resolve: chained page clips stay trim-isolated and several compiles row, s
         assets.clips.insert("cam_b_raw", "/tmp/b_raw.mov")
         assets.clips.insert("cam_a_graded", "/tmp/a_graded.mov")
         assets.clips.insert("cam_b_graded", "/tmp/b_graded.mov")
+        // Filmed from 24.0s on the transcript clock, so a row starting at 25.0s plays it from 1.0s in.
+        assets.filmed_at_s.insert("cam_b_raw", 24.0)
         assets.pictures.insert("p1", "/tmp/p1.png")
         assets.pictures.insert("p2", "/tmp/p2.png")
         assets.pictures.insert("p3", "/tmp/p3.png")
@@ -337,6 +339,8 @@ test "resolve: chained page clips stay trim-isolated and several compiles row, s
         assert plan.generators[3].generator == "BF Several"
         assert plan.generators[3].inputs_json.contains("InputSwapItems")
         assert plan.generators[3].inputs_json.contains("/tmp/a_graded.mov")
+        assert plan.generators[3].inputs_json.contains("/tmp/b_raw.mov@1")
+        assert !plan.generators[3].inputs_json.contains("/tmp/a_raw.mov@")
         assert plan.generators[3].inputs_json.contains("\"InputDrift\":1")
         assert plan.generators[3].splines_json.contains("InputSwap")
         assert plan.generators[4].generator == "BF Camera Settings"

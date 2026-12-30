@@ -688,21 +688,29 @@ local after_id = ${lua_quote(g.after_id)}
 local tr_name = ${lua_quote(tr_name)}
 local tr_frames = $tr_frames
 
-local function apply_one_spline(comp, node, inp_name, kf_list)
+-- `shift` moves the keys when the clip on the timeline no longer starts where the plan does.
+local function apply_one_spline(comp, node, inp_name, kf_list, shift)
   local attrs = comp:GetAttrs() or {}
   comp.CurrentTime = attrs.COMPN_GlobalStart or 0
   local sp = comp:BezierSpline()
   node[inp_name] = sp
   local kfs = {}
   for _, pt in ipairs(kf_list) do
-    local f_idx = math.floor(tonumber(pt[1]) or 0)
+    local f_idx = math.floor(tonumber(pt[1]) or 0) + (shift or 0)
     local val = tonumber(pt[2]) or 0.0
     local entry = { val }
     if pt[3] ~= nil and pt[3] ~= _NULL then entry.RH = { tonumber(pt[3]), 0.0 } end
     if pt[4] ~= nil and pt[4] ~= _NULL then entry.LH = { tonumber(pt[4]), 0.0 } end
     kfs[f_idx] = entry
   end
+  -- A new spline already has a key at the current frame, and the first call that sets that frame again
+  -- drops it. Clear, then set.
+  sp:SetKeyFrames(kfs, true)
   sp:SetKeyFrames(kfs)
+  local live = sp:GetKeyFrames() or {}
+  for f_idx, _ in pairs(kfs) do
+    assert(live[f_idx], inp_name .. ": key at " .. f_idx .. " did not stick")
+  end
 end
 
 local function clear_one_spline(node, inp_name, fallback_val)
@@ -749,6 +757,11 @@ if existing then
   for k, v in pairs(last_specs) do new_specs[k] = v end
 
   ecomp:Lock()
+  -- Frame 0 of the comp may no longer be the clip's start (head trims move it). A transition into the
+  -- clip adds half its length before the start.
+  local lead_in = (emeta.transition or "") ~= "" and math.floor(tr_frames / 2) or 0
+  local comp0 = existing:GetStart() - ((ecomp:GetAttrs() or {}).COMPN_GlobalStart or 0) - lead_in
+  local key_shift = math.floor(start0 + ${g.at_frame} - comp0 + 0.5)
   local ok, err = pcall(function()
     -- 1. 3-way diff on scalar/string inputs
     for k, new_v in pairs(desired) do
@@ -802,7 +815,7 @@ if existing then
       else
         if old_live == "" then
           if force_sync or live_sig == "" then
-            apply_one_spline(ecomp, enode, sp_k, new_list)
+            apply_one_spline(ecomp, enode, sp_k, new_list, key_shift)
             updated[#updated + 1] = sp_k .. ":spline"
             new_splines[sp_k] = read_live_spline_sig(enode, sp_k)
             new_specs[sp_k] = new_spec
@@ -811,7 +824,7 @@ if existing then
           end
         elseif force_sync or cmp_live == old_live then
           if force_sync or old_spec ~= cmp_new then
-            apply_one_spline(ecomp, enode, sp_k, new_list)
+            apply_one_spline(ecomp, enode, sp_k, new_list, key_shift)
             updated[#updated + 1] = sp_k .. ":spline"
             new_splines[sp_k] = read_live_spline_sig(enode, sp_k)
             new_specs[sp_k] = new_spec

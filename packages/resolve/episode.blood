@@ -128,6 +128,9 @@ pub struct EpisodeAssets {
     pub graded_clips: Map<str, bool> = Map.new()
     /// Optional clip-name -> loop flag (`true` loops a clip; default `false` holds its last frame).
     pub loop_clips: Map<str, bool> = Map.new()
+    /// Optional clip-name -> transcript-clock second its first frame was filmed at. Such a clip plays
+    /// in sync with the conversation, wherever the graphic starts.
+    pub filmed_at_s: Map<str, f64> = Map.new()
     pub pages: Map<str, str> = Map.new()
     pub charts: Map<str, ChartAsset> = Map.new()
     pub prompt_defaults: PromptDefaults = PromptDefaults {}
@@ -926,10 +929,21 @@ priv fn drift_to_i32(d: Drift) -> i32 {
     match d { .Still => 0i32, .SlowPush => 1i32, .SlowPull => 2i32 }
 }
 
-priv fn thing_to_several_item(assets: EpisodeAssets, block_label: str, t: Thing) -> design.SeveralItemSpec fails { bloodshot.Error } {
+priv fn thing_to_several_item(assets: EpisodeAssets, block_label: str, t: Thing, at_s: f64) -> design.SeveralItemSpec fails { bloodshot.Error } {
     match t {
         .Picture { name } => .Picture { path: assets.pictures.lookup(name) ?? name.clone() }
-        .Clip { name } => .Clip { path: assets.clips.lookup(name) ?? name.clone(), start_s: 0.0 }
+        .Clip { name } => {
+            let start_s = match assets.filmed_at_s.lookup(name) {
+                .Some(filmed) => {
+                    if at_s < filmed - 0.001 {
+                        fail bloodshot.err(.InvalidInput, "[$block_label]: clip '$name' was filmed from ${filmed}s, after this graphic starts at ${at_s}s")
+                    }
+                    std.num.max<f64>(0.0, at_s - filmed)
+                }
+                .None => 0.0
+            }
+            .Clip { path: assets.clips.lookup(name) ?? name.clone(), start_s }
+        }
         .Tweet { name, look } => .Tweet {
             url: assets.tweets.lookup(name) ?? name.clone()
             quoted_tweet: look.quoted_tweet
@@ -1155,13 +1169,13 @@ priv fn Moment.place_thing(
         .Several { things, arrange } => {
             let items: Vec<design.SeveralItemSpec> = []
             for th in things {
-                items.push(thing_to_several_item(m.ep.assets, m.label, th)?)
+                items.push(thing_to_several_item(m.ep.assets, m.label, th, clip_start_s)?)
             }
             let swap_items: Vec<design.SeveralItemSpec> = []
             let swap_stops: Vec<Cue> = []
             if compiled is .Some(cm) {
                 for th in cm.swap_things {
-                    swap_items.push(thing_to_several_item(m.ep.assets, m.label, th)?)
+                    swap_items.push(thing_to_several_item(m.ep.assets, m.label, th, clip_start_s)?)
                 }
                 swap_stops = cm.swap_stops.clone()
             }
@@ -1282,7 +1296,9 @@ priv fn Moment.place_thing(
             next_page_place = m.ep.last_page_place.clone()
             let is_speaker_badge = put.on == .TornPaper && put.over == .Camera && put.at != .Top && rest.starts_with("@")
             let anchor: i32 = match put.at { .Left => 0i32, .Right => 1i32, .Top => 2i32, .Middle => 3i32 }
-            let box_w: f32 = if is_speaker_badge {
+            let box_w: f32 = if put.box_width > 0.0 {
+                put.box_width
+            } else if is_speaker_badge {
                 940.0
             } else if put.at == .Top {
                 1500.0
