@@ -147,7 +147,10 @@ pub struct TweetPlacement {
     pub full_quote: bool = true
     pub pin_author: bool = false
     pub include_picture: bool = true
+    /// Picture placement: 0 = Below, 1 = Beside, 2 = Off.
+    pub picture_layout: i32 = 0i32
     pub fit_photo: bool = false
+    pub fit_whole: bool = false
     pub include_community_note: bool = true
     pub show_view_metrics: bool = true
     pub scroll: Option<Cue> = .None
@@ -199,7 +202,10 @@ pub struct TweetExchange {
     pub include_quoted_tweet: bool = true
     pub full_quote: bool = true
     pub include_picture: bool = true
+    /// Picture placement: 0 = Below, 1 = Beside, 2 = Off.
+    pub picture_layout: i32 = 0i32
     pub fit_photo: bool = false
+    pub fit_whole: bool = false
     pub include_community_note: bool = true
     pub show_view_metrics: bool = true
     pub transition_frames: i64 = 20
@@ -657,7 +663,9 @@ pub fn Show.tweet(mut show: Show, tp: TweetPlacement)
         j_bool("InputFullQuote", tp.full_quote),
         j_bool("InputPinAuthor", tp.pin_author),
         j_bool("InputIncludePicture", tp.include_picture),
+        j_int("InputPictureLayout", tp.picture_layout),
         j_bool("InputFitPhoto", tp.fit_photo),
+        j_bool("InputFitWhole", tp.fit_whole),
         j_bool("InputIncludeNote", tp.include_community_note),
         j_bool("InputShowViews", tp.show_view_metrics),
         j_str("InputScrollTarget", tp.scroll_target),

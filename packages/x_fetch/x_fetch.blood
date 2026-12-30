@@ -23,6 +23,7 @@ pub struct Picture {
     pub width: f32
     pub height: f32
     pub thumb: str = ""
+    pub is_video: bool = false
 }
 
 /// Wire-compatible with `tweet.Post` JSON schema.
@@ -33,6 +34,8 @@ pub struct Post {
     pub avatar: str
     pub verified: bool = true
     pub government: bool = false
+    pub business: bool = false
+    pub affiliate_badge: str = ""
     pub pair_photos: bool = false
     pub text: str
     pub day: str = ""
@@ -43,8 +46,38 @@ pub struct Post {
     pub likes: str = ""
     pub bookmarks: str = ""
     pub community_note: str = ""
+    /// Legacy alias preserved if present in older saved post JSONs.
+    pub note: str = ""
     pub pictures: Vec<Picture> = []
     pub quoted: Vec<Post> = []
+}
+
+/// Normalize X's Unicode line/paragraph separators (U+2028, U+2029) and CRLF/CR into `\n`
+/// so lines never run together when wrapped or rendered.
+pub fn normalize_line_breaks(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 13u8 {
+            out.push_byte(10u8)
+            if i + 1 < s.len() && s.byte(i + 1) == 10u8 { i += 2 } else { i += 1 }
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            let cp = dec.c
+            if cp == 0x2028u32 || cp == 0x2029u32 {
+                out.push_byte(10u8)
+            } else {
+                let end = std.num.min<u64>(s.len(), i + std.num.max<u64>(1, dec.len))
+                for k in i..end { out.push_byte(s.byte(k)) }
+            }
+            i += std.num.max<u64>(1, dec.len)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
 }
 
 priv fn is_all_digits(s: str) -> bool {
@@ -165,11 +198,107 @@ priv fn cursor_opt_bool(c: std.json.Cursor, key: str, def: bool) -> bool {
     }
 }
 
-priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Post
+priv const X_PUBLIC_WEB_BEARER: str = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+priv const X_TWEET_RESULT_GQL: str = "https://api.x.com/graphql/I9GDzyCGZL2wSoYFFrrTVw/TweetResultByRestId"
+priv const X_GQL_FEATURES: str = "{\"creator_subscriptions_tweet_preview_api_enabled\":true,\"communities_web_enable_tweet_community_results_fetch\":true,\"c9s_tweet_anatomy_moderator_badge_enabled\":true,\"articles_preview_enabled\":true,\"responsive_web_edit_tweet_api_enabled\":true,\"graphql_is_translatable_rweb_tweet_is_translatable_enabled\":true,\"view_counts_everywhere_api_enabled\":true,\"longform_notetweets_consumption_enabled\":true,\"responsive_web_twitter_article_tweet_consumption_enabled\":true,\"tweet_awards_web_tipping_enabled\":false,\"creator_subscriptions_quote_tweet_preview_api_enabled\":false,\"freedom_of_speech_not_reach_fetch_enabled\":true,\"standardized_nudges_misinfo\":true,\"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled\":true,\"rweb_video_timestamps_enabled\":true,\"longform_notetweets_rich_text_read_enabled\":true,\"longform_notetweets_inline_media_enabled\":true,\"responsive_web_enhance_cards_enabled\":false,\"responsive_web_graphql_exclude_directive_enabled\":true,\"verified_phone_label_enabled\":false,\"responsive_web_graphql_skip_user_profile_image_extensions_enabled\":false,\"responsive_web_graphql_timeline_navigation_enabled\":true,\"tweetypie_unmention_optimization_enabled\":true}"
+
+priv struct GuestBadgeInfo {
+    badge_url: str = ""
+    business: bool = false
+    government: bool = false
+}
+
+priv fn activate_x_guest_token() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = [
+        "-fsSL", "--max-time", "10", "-X", "POST",
+        "-H", "Authorization: Bearer $X_PUBLIC_WEB_BEARER",
+        "https://api.x.com/1.1/guest/activate.json",
+    ]
+    let out = (try { std.sys.Process.run_status(cmd)? }).ok() ?? return ""
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) { return "" }
+    let root = std.json.Cursor.new(out.stdout)
+    cursor_opt_str(root, "guest_token")
+}
+
+priv fn extract_user_badge_info(tweet_node: std.json.Cursor) -> GuestBadgeInfo {
+    let node = match (try { tweet_node.field("tweet")? }) {
+        .Ok(inner) => inner
+        .Err(_) => tweet_node
+    }
+    let user = match (try { node.field("core")?.field("user_results")?.field("result")? }) {
+        .Ok(u) => u
+        .Err(_) => return GuestBadgeInfo {}
+    }
+    let badge_url = match (try { user.field("affiliates_highlighted_label")?.field("label")?.field("badge")?.field("url")?.as_str()? }) {
+        .Ok(u) => u
+        .Err(_) => ""
+    }
+    let vtype = match (try { user.field("legacy")?.field("verified_type")?.as_str()? }) {
+        .Ok(v) => v
+        .Err(_) => ""
+    }
+    GuestBadgeInfo {
+        badge_url
+        business: vtype == "Business"
+        government: vtype == "Government"
+    }
+}
+
+/// Probe X's public guest GraphQL `TweetResultByRestId` for affiliate/company badges and
+/// official verification type (Business/Government), which fxtwitter omits. Fails open cleanly.
+priv fn fetch_x_guest_badges(status_id: str, guest_token: str) -> (GuestBadgeInfo, GuestBadgeInfo)
+    needs { std.sys.Process }
+{
+    if status_id.is_empty() || guest_token.is_empty() {
+        return (GuestBadgeInfo {}, GuestBadgeInfo {})
+    }
+    let vars = "{\"tweetId\":\"$status_id\",\"withCommunity\":false,\"includePromotedContent\":false,\"withVoice\":false}"
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = [
+        "-fsSL", "--max-time", "12", "-G",
+        "-H", "Authorization: Bearer $X_PUBLIC_WEB_BEARER",
+        "-H", "x-guest-token: $guest_token",
+        "-H", "User-Agent: Mozilla/5.0",
+        "--data-urlencode", "variables=$vars",
+        "--data-urlencode", "features=$X_GQL_FEATURES",
+        X_TWEET_RESULT_GQL.clone(),
+    ]
+    let out = (try { std.sys.Process.run_status(cmd)? }).ok() ?? return (GuestBadgeInfo {}, GuestBadgeInfo {})
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        return (GuestBadgeInfo {}, GuestBadgeInfo {})
+    }
+    let root = std.json.Cursor.new(out.stdout)
+    let result = match (try { root.field("data")?.field("tweetResult")?.field("result")? }) {
+        .Ok(r) => r
+        .Err(_) => return (GuestBadgeInfo {}, GuestBadgeInfo {})
+    }
+    let main_info = extract_user_badge_info(result)
+    let unwrapped = match (try { result.field("tweet")? }) {
+        .Ok(inner) => inner
+        .Err(_) => result
+    }
+    let quoted_info = match (try { unwrapped.field("quoted_status_result")?.field("result")? }) {
+        .Ok(qr) => extract_user_badge_info(qr)
+        .Err(_) => GuestBadgeInfo {}
+    }
+    (main_info, quoted_info)
+}
+
+priv fn download_badge_file(posts_dir: str, id: str, badge_url: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+{
+    if badge_url.is_empty() || id.is_empty() { return "" }
+    let ext = media_ext(badge_url)
+    let fname = "${id}-badge.$ext"
+    (try { download_file(badge_url, "$posts_dir/$fname")?; fname }).ok() ?? ""
+}
+
+priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64, guest_token: str, fallback_badge: GuestBadgeInfo) -> Post
     needs { std.sys.Fs, std.sys.Process } fails { Error }
 {
     let id = cursor_opt_str(cur, "id")
-    let text = cursor_opt_str(cur, "text")
+    let text = normalize_line_breaks(cursor_opt_str(cur, "text"))
     let created = cursor_opt_str(cur, "created_at")
     let (time_s, day_s) = format_created_at(created)
 
@@ -178,6 +307,7 @@ priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Pos
     let avatar_url = ""
     let verified = false
     let government = false
+    let business = false
     if (try { cur.field("author")? }) is .Ok(author) {
         name = cursor_opt_str(author, "name")
         screen = cursor_opt_str(author, "screen_name")
@@ -186,9 +316,24 @@ priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Pos
             verified = cursor_opt_bool(ver, "verified", false)
             let vtype = cursor_opt_str(ver, "type")
             government = vtype == "government"
+            business = vtype == "business"
         }
     }
     let handle = if screen.is_empty() { "" } else if screen.starts_with("@") { screen } else { "@$screen" }
+
+    let (main_badge, quoted_badge) = if !guest_token.is_empty() && !id.is_empty() {
+        fetch_x_guest_badges(id, guest_token)
+    } else {
+        (fallback_badge.clone(), GuestBadgeInfo {})
+    }
+    let eff_badge = if !main_badge.badge_url.is_empty() || main_badge.business || main_badge.government {
+        main_badge
+    } else {
+        fallback_badge
+    }
+    if eff_badge.government { government = true }
+    if eff_badge.business { business = true }
+    let affiliate_badge = download_badge_file(posts_dir, id, eff_badge.badge_url)
 
     let avatar_file = ""
     if !avatar_url.is_empty() && !id.is_empty() {
@@ -213,6 +358,7 @@ priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Pos
                     file: fname
                     width: if pw > 0.0 { pw } else { 1200.0 }
                     height: if phh > 0.0 { phh } else { 900.0 }
+                    is_video: false
                 })
             }
             i = i + 1
@@ -233,6 +379,7 @@ priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Pos
                         file: fname
                         width: if vw > 0.0 { vw } else { 1280.0 }
                         height: if vh > 0.0 { vh } else { 720.0 }
+                        is_video: true
                     })
                 }
             }
@@ -241,7 +388,7 @@ priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Pos
 
     let community_note = ""
     if (try { cur.field("community_note")? }) is .Ok(cn) {
-        community_note = cursor_opt_str(cn, "text")
+        community_note = normalize_line_breaks(cursor_opt_str(cn, "text"))
     }
 
     let quoted: Vec<Post> = []
@@ -254,10 +401,10 @@ priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Pos
                 // full nested quote and media survive, and cache `<qid>.json` for standalone use.
                 let q_has_nested = (try { q.field("quote")?.field("id")?.as_str()? }).is_ok()
                 let q_post = if depth == 0 && !q_has_nested {
-                    (try { fetch_via_fxtwitter_at(posts_dir, qid, depth + 1)? }).ok()
-                        ?? decode_fx_tweet(q, posts_dir, depth + 1)?
+                    (try { fetch_via_fxtwitter_at(posts_dir, qid, depth + 1, guest_token, quoted_badge)? }).ok()
+                        ?? decode_fx_tweet(q, posts_dir, depth + 1, guest_token, quoted_badge)?
                 } else {
-                    decode_fx_tweet(q, posts_dir, depth + 1)?
+                    decode_fx_tweet(q, posts_dir, depth + 1, guest_token, quoted_badge)?
                 }
                 let q_dst = "$posts_dir/$qid.json"
                 if !(std.sys.Fs.exists(q_dst) ?? false) {
@@ -274,6 +421,8 @@ priv fn decode_fx_tweet(cur: std.json.Cursor, posts_dir: str, depth: u64) -> Pos
         avatar: avatar_file
         verified
         government
+        business
+        affiliate_badge
         pair_photos: pictures.len() == 2
         text
         day: day_s
@@ -338,7 +487,7 @@ priv fn write_post_json(dst: str, post: Post) needs { std.sys.Fs } fails { Error
 }
 
 /// Fetch a tweet from public fxtwitter JSON API at a given recursion depth.
-priv fn fetch_via_fxtwitter_at(posts_dir: str, status_id: str, depth: u64) -> Post
+priv fn fetch_via_fxtwitter_at(posts_dir: str, status_id: str, depth: u64, guest_token: str, fallback_badge: GuestBadgeInfo) -> Post
     needs { std.sys.Fs, std.sys.Process } fails { Error }
 {
     let url = "https://api.fxtwitter.com/i/status/$status_id"
@@ -354,14 +503,115 @@ priv fn fetch_via_fxtwitter_at(posts_dir: str, status_id: str, depth: u64) -> Po
     let tw = try { root.field("tweet")? } catch {
         _ => fail fail_msg("unexpected JSON response from $url")
     }
-    decode_fx_tweet(tw, posts_dir, depth)?
+    decode_fx_tweet(tw, posts_dir, depth, guest_token, fallback_badge)?
 }
 
 /// Fetch a tweet from public fxtwitter JSON API and write `<posts_dir>/<id>.json` + media.
 priv fn fetch_via_fxtwitter(posts_dir: str, status_id: str) -> Post
     needs { std.sys.Fs, std.sys.Process } fails { Error }
 {
-    fetch_via_fxtwitter_at(posts_dir, status_id, 0)?
+    let guest_token = activate_x_guest_token()
+    fetch_via_fxtwitter_at(posts_dir, status_id, 0, guest_token, GuestBadgeInfo {})?
+}
+
+/// Re-fetch a tweet from public APIs even if `<posts_dir>/<id>.json` already exists locally.
+pub fn refresh_post(posts_dir: str, url_or_id: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let id = extract_status_id(url_or_id)?
+    let dst = "$posts_dir/$id.json"
+    try { std.sys.Fs.make_dir_all(posts_dir)? } catch {
+        _ => fail fail_msg("failed to create posts directory '$posts_dir'")
+    }
+    let post = fetch_via_fxtwitter(posts_dir, id)?
+    write_post_json(dst, post)?
+    dst
+}
+
+priv fn infer_id_from_avatar(avatar: str) -> str {
+    let base = avatar.clone()
+    let parts = base.split("/")
+    for p in parts {
+        if !p.is_empty() { base = p.clone() }
+    }
+    let segs = base.split("-avatar.")
+    if segs.len() >= 2 && is_all_digits(segs[0]) {
+        return segs[0].clone()
+    }
+    ""
+}
+
+/// Apply badge and video-flag metadata onto an existing saved `Post` in place without modifying its
+/// text, community note, timestamps, or engagement counts.
+priv fn apply_badge_fields(mut post: Post, badge_file: str, info: GuestBadgeInfo) {
+    if !badge_file.is_empty() {
+        post.affiliate_badge = badge_file.clone()
+    }
+    if info.business { post.business = true }
+    if info.government { post.government = true }
+    for i in 0..post.pictures.len() {
+        if !post.pictures[i].is_video && post.pictures[i].file.contains("-vid-thumb.") {
+            post.pictures[i].is_video = true
+        }
+    }
+}
+
+priv fn enrich_post_tree(
+    mut post: Post,
+    posts_dir: str,
+    status_id: str,
+    guest_token: str,
+    fallback: GuestBadgeInfo,
+) needs { std.sys.Fs, std.sys.Process } {
+    let (main_info, quoted_info) = if !status_id.is_empty() && !guest_token.is_empty() {
+        fetch_x_guest_badges(status_id, guest_token)
+    } else {
+        (fallback.clone(), GuestBadgeInfo {})
+    }
+    let eff = if !main_info.badge_url.is_empty() || main_info.business || main_info.government {
+        main_info
+    } else {
+        fallback.clone()
+    }
+    let badge_id = if !status_id.is_empty() { status_id.clone() } else { infer_id_from_avatar(post.avatar) }
+    let badge_file = download_badge_file(posts_dir, badge_id, eff.badge_url)
+    apply_badge_fields(mut post, badge_file, eff)
+
+    let empty_fb = GuestBadgeInfo {}
+    for i in 0..post.quoted.len() {
+        let q = post.quoted[i].clone()
+        let qid = infer_id_from_avatar(q.avatar)
+        if i == 0 {
+            enrich_post_tree(mut q, posts_dir, qid, guest_token, quoted_info)
+        } else {
+            enrich_post_tree(mut q, posts_dir, qid, guest_token, empty_fb)
+        }
+        post.quoted[i] = move q
+    }
+}
+
+/// Add company/affiliate badges and verification types to an already-saved `<posts_dir>/<id>.json`
+/// in place WITHOUT modifying its text, community note, timestamps, or engagement counts.
+pub fn enrich_post_badges(posts_dir: str, url_or_id: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let trimmed = url_or_id.trim()
+    let (dst, id) = if trimmed.ends_with(".json") {
+        (trimmed.clone(), extract_status_id(trimmed)?)
+    } else {
+        let sid = extract_status_id(trimmed)?
+        ("$posts_dir/$sid.json", sid)
+    }
+    let raw = try { std.sys.Fs.read_text(dst)? } catch {
+        _ => fail fail_msg("no saved tweet JSON at $dst")
+    }
+    let post = try { std.json.decode<Post>(raw)? } catch {
+        _ => fail fail_msg("invalid tweet JSON at $dst")
+    }
+    let guest_token = activate_x_guest_token()
+    enrich_post_tree(mut post, posts_dir, id, guest_token, GuestBadgeInfo {})
+    write_post_json(dst, post)?
+    dst
 }
 
 /// Ensure `<posts_dir>/<id>.json` (and its avatars/media + recursive quoted tweets) exists locally.
@@ -404,6 +654,44 @@ test "x_fetch: extracts status IDs from URLs and rejects non-numeric" {
     assert extract_status_id("https://x.com/NASA/status/2040175881360941184/photo/1")? == "2040175881360941184"
     assert extract_status_id("2040175881360941184")? == "2040175881360941184"
     assert (try extract_status_id("https://x.com/NASA/status/notanid")).is_err()
+}
+
+test "x_fetch: normalizes U+2028/U+2029/CRLF and preserves video + affiliate_badge JSON fields" {
+    let raw = "limits:\u{2028}\u{2028}the bad:\r\nitem 1\u{2029}item 2"
+    assert normalize_line_breaks(raw) == "limits:\n\nthe bad:\nitem 1\nitem 2"
+
+    let p = Post {
+        name: "Example"
+        handle: "@example"
+        avatar: "1-avatar.jpg"
+        verified: true
+        business: false
+        affiliate_badge: "1-badge.jpg"
+        text: "Clip test"
+        pictures: [Picture { file: "1-vid-thumb.jpg", width: 1920.0, height: 1080.0, is_video: true }]
+    }
+    let enc = std.json.encode(p)
+    let dec = std.json.decode<Post>(enc)?
+    assert dec.affiliate_badge == "1-badge.jpg"
+    assert dec.pictures.len() == 1 && dec.pictures[0].is_video
+
+    let saved = Post {
+        name: "Example"
+        handle: "@example"
+        avatar: "42-avatar.jpg"
+        verified: true
+        text: "Frozen approved wording"
+        views: "1.2M"
+        community_note: "Frozen approved note"
+        pictures: [Picture { file: "42-vid-thumb.jpg", width: 1280.0, height: 720.0, is_video: false }]
+    }
+    apply_badge_fields(mut saved, "42-badge.jpg", GuestBadgeInfo { government: true })
+    assert saved.text == "Frozen approved wording"
+    assert saved.community_note == "Frozen approved note"
+    assert saved.views == "1.2M"
+    assert saved.affiliate_badge == "42-badge.jpg"
+    assert saved.government
+    assert saved.pictures[0].is_video
 }
 
 test "x_fetch: formats counts and RFC created_at timestamps cleanly" {

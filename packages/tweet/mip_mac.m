@@ -109,13 +109,15 @@ uint64_t bf_tweet_ensure_mip(
         if (meta_ptr && meta_len >= 2) meta_ptr[1] = (uint64_t)h;
 
         // Bit 0x100 requests an anti-aliased inscribed circular alpha mask (used for X avatars).
+        // Bit 0x200 requests an anti-aliased rounded-square alpha mask (used for X company badges).
         const bool circle = (divisor & 0x100u) != 0;
+        const bool rounded_sq = !circle && (divisor & 0x200u) != 0;
         divisor = divisor & 0xFFu;
         if (divisor == 0) divisor = 1;
 
         const bool native_ok = utype && ([utype isEqualToString:@"public.png"] || [utype isEqualToString:@"public.jpeg"]) && orient == 1;
         const bool too_small = (divisor > 1) && (w < (size_t)divisor * 64 || h < (size_t)divisor * 64);
-        if (!circle && native_ok && (divisor <= 1 || too_small)) {
+        if (!circle && !rounded_sq && native_ok && (divisor <= 1 || too_small)) {
             CFRelease(src);
             uint64_t n = path_len < out_cap ? path_len : out_cap;
             memcpy(out_ptr, path_ptr, (size_t)n);
@@ -125,15 +127,16 @@ uint64_t bf_tweet_ensure_mip(
             divisor = 1;
         }
 
-        // Deterministic cache filename in /tmp/bf-mips keyed by path + mtime + size + divisor + circle + orient.
+        // Deterministic cache filename in /tmp/bf-mips keyed by path + mtime + size + divisor + orient + shape.
         uint64_t key = fnv1a64(path_ptr, (size_t)path_len, 14695981039346656037uLL);
         int64_t mt = (int64_t)st.st_mtimespec.tv_sec;
         int64_t sz = (int64_t)st.st_size;
         key = fnv1a64(&mt, sizeof(mt), key);
         key = fnv1a64(&sz, sizeof(sz), key);
         mkdir("/tmp/bf-mips", 0755);
+        const char *shape_tag = circle ? "_c" : (rounded_sq ? "_r" : "");
         NSString *dstPath = [NSString stringWithFormat:@"/tmp/bf-mips/%016llx_d%u_o%u%s.png",
-                             (unsigned long long)key, divisor, orient, circle ? "_c" : ""];
+                             (unsigned long long)key, divisor, orient, shape_tag];
 
         struct stat dstSt;
         if (stat(dstPath.fileSystemRepresentation, &dstSt) == 0 && dstSt.st_size > 0) {
@@ -183,6 +186,16 @@ uint64_t bf_tweet_ensure_mip(
             CGContextSetShouldAntialias(ctx, true);
             CGContextAddEllipseInRect(ctx, CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h));
             CGContextClip(ctx);
+        } else if (rounded_sq) {
+            CGContextSetAllowsAntialiasing(ctx, true);
+            CGContextSetShouldAntialias(ctx, true);
+            CGFloat rad = fmin((CGFloat)rawW, (CGFloat)rawH) * 0.22;
+            CGPathRef rp = CGPathCreateWithRoundedRect(CGRectMake(0.0, 0.0, (CGFloat)rawW, (CGFloat)rawH), rad, rad, NULL);
+            if (rp) {
+                CGContextAddPath(ctx, rp);
+                CGContextClip(ctx);
+                CGPathRelease(rp);
+            }
         }
         // Apply EXIF orientation into the upright (w x h) CoreGraphics bitmap context.
         switch (orient) {

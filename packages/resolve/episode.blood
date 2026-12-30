@@ -674,6 +674,8 @@ priv fn Moment.place_thing(
                 .Some(cm) => (cm.scroll_target.clone(), cm.scroll_stops.clone(), cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.push_in_target.clone(), cm.push_in_stops.clone())
                 .None => ("", [], "", [], "", [])
             }
+            let pic_layout: i32 = match look.picture { .Below => 0i32, .Beside => 1i32, .Off => 2i32 }
+            let fit_whole = sc_stops.is_empty() && look.picture != .Beside
             let transition = if put.then && prev_still_up { "BF Scroll Reveal" } else { "" }
             m.ep.show.tweet(TweetPlacement {
                 id: id.clone()
@@ -686,6 +688,8 @@ priv fn Moment.place_thing(
                 include_quoted_tweet: look.quoted_tweet
                 full_quote: true
                 include_picture: look.picture != .Off
+                picture_layout: pic_layout
+                fit_whole
                 show_view_metrics: look.counts
                 scroll_target: sc_target
                 scroll_stops: sc_stops

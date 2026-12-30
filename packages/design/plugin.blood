@@ -144,7 +144,9 @@ priv fn card_layout_eq(a: TweetCard, b: TweetCard) -> bool {
         && a.include_quoted_tweet == b.include_quoted_tweet
         && a.full_quote == b.full_quote
         && a.include_picture == b.include_picture
+        && a.picture_layout == b.picture_layout
         && a.fit_photo == b.fit_photo
+        && a.fit_whole == b.fit_whole
         && a.include_community_note == b.include_community_note
         && a.show_view_metrics == b.show_view_metrics
         && a.scroll_target == b.scroll_target

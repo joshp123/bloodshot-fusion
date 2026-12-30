@@ -65,10 +65,11 @@ test "resolve: cues_to_keys compiles multi-stop reading pauses cleanly" {
 test "tweet: embedded icons load with no folder and extract_status_id handles photo URLs" {
     provide { std.sys.Host } {
         let icons = tweet.Icons.load("")?
-        assert icons.shapes.len() == 6
+        assert icons.shapes.len() == 8
     }
     assert tweet.extract_status_id("https://x.com/NASA/status/2040175881360941184/photo/1") == "2040175881360941184"
     assert x_fetch.extract_status_id("https://x.com/NASA/status/2040175881360941184/photo/1")? == "2040175881360941184"
+    assert tweet.normalize_text("a:\u{2028}\u{2028}b\r\nc") == "a:\n\nb\nc"
 }
 
 test "resolve: diarized transcript matches phrases across fillers/stutters and emits SRT captions" {
@@ -337,5 +338,56 @@ test "resolve: chained page clips stay trim-isolated and several compiles row, s
         assert plan.generators[4].inputs_json.contains("\"InputAddMode\":1")
         assert plan.generators[4].inputs_json.contains("\"InputThinOutline\":1")
         assert plan.generators[4].splines_json.contains("InputReveal")
+    }
+}
+
+test "resolve: Episode wires picture_layout and fit_whole on tweet placements" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-ep-tw-")?
+        let posts_dir = tmp.path()
+        let fixture = "{\"name\":\"Ada\",\"handle\":\"@ada\",\"avatar\":\"\",\"verified\":true,\"text\":\"Hello\\u2028world\",\"pictures\":[],\"quoted\":[]}"
+        let wrote = try std.sys.write_text("$posts_dir/1001.json", fixture)
+        if wrote.is_err() {
+            tmp.close()?
+            assert false
+            return
+        }
+
+        let tr = Transcript.from_words([
+            SpokenWord { start: 1.0, end: 1.4, speaker: "HostA", word: "first", turn: 0 },
+            SpokenWord { start: 1.5, end: 1.9, speaker: "HostA", word: "point", turn: 0 },
+            SpokenWord { start: 5.0, end: 5.4, speaker: "HostA", word: "second", turn: 1 },
+            SpokenWord { start: 5.5, end: 5.9, speaker: "HostA", word: "point", turn: 1 },
+            SpokenWord { start: 10.0, end: 10.4, speaker: "HostA", word: "third", turn: 2 },
+            SpokenWord { start: 10.5, end: 10.9, speaker: "HostA", word: "point", turn: 2 },
+        ])
+        let assets = EpisodeAssets {}
+        assets.tweets.insert("sample", "1001")
+        let look = design.Look { posts_dir: posts_dir.clone() }
+        let ep = Episode.new(Show.new(move look, 25u32), move tr, move assets)
+
+        let planned = try {
+            ep.when("HostA", "first point") { s => s.show(thing_tweet("sample")) }?
+            ep.when("HostA", "second point") { s =>
+                s.animate(thing_tweet("sample", TweetLook { picture: .Beside })) { t =>
+                    t.push_in(tweet.PlaceSpec.picture_inside())
+                }
+            }?
+            ep.when("HostA", "third point") { s =>
+                s.animate(thing_tweet("sample")) { t =>
+                    t.scroll_to(tweet.PlaceSpec.bottom())
+                }
+            }?
+            (move ep).finish()
+        }
+        tmp.close()?
+        let plan = planned?
+        assert plan.generators.len() == 3
+        assert plan.generators[0].inputs_json.contains("\"InputPictureLayout\":0")
+        assert plan.generators[0].inputs_json.contains("\"InputFitWhole\":1")
+        assert plan.generators[1].inputs_json.contains("\"InputPictureLayout\":1")
+        assert plan.generators[1].inputs_json.contains("\"InputFitWhole\":0")
+        assert plan.generators[2].inputs_json.contains("\"InputPictureLayout\":0")
+        assert plan.generators[2].inputs_json.contains("\"InputFitWhole\":0")
     }
 }
