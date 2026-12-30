@@ -6,6 +6,7 @@ namespace design
 pub enum GraphicRig {
     Picture { ready: ReadyPicture, clock: HostClock }
     Chart { ready: ReadyChart }
+    Passage { ready: ReadyPassage }
     Speaker { ready: ReadySpeaker }
     Note { ready: ReadyNote }
     Page { ready: ReadyPage, clock: HostClock }
@@ -21,6 +22,7 @@ impl bloodshot.Painter for GraphicRig {
             match rig {
                 .Picture { ready, clock } => ready.draw_at(clock, mut stage, mut v)
                 .Chart { ready } => ready.draw(mut stage, mut v)
+                .Passage { ready } => ready.draw(mut stage, mut v)
                 .Speaker { ready } => ready.draw(mut stage, mut v)
                 .Note { ready } => ready.draw(mut stage, mut v)
                 .Page { ready, clock } => ready.draw(clock, mut stage, mut v)
@@ -211,6 +213,8 @@ priv fn open_graphic_session(
         .Picture { ready: (PictureCard { image_path: asset_path.clone() }).layout_media(mips, init_video), clock: HostClock {} }
     } else if kind == "chart" {
         .Chart { ready: (ChartCard {}).layout() }
+    } else if kind == "passage" {
+        .Passage { ready: (PassageCard {}).layout() }
     } else if kind == "speaker" {
         .Speaker { ready: (SpeakerBadge { badge_image: asset_path.clone() }).layout(mips) }
     } else if kind == "note" {
@@ -357,6 +361,8 @@ priv fn render_graphic_inner(
             cam_ax = FRAME_W * 0.5 + cc.pos_x
             cam_ay = FRAME_H * 0.5 + cc.pos_y
             .Chart { ready: cc.layout() }
+        } else if kind == "passage" {
+            .Passage { ready: parse_passage_controls(mut p)?.layout() }
         } else if kind == "speaker" {
             let sb = parse_speaker_controls(mut p)?
             let dr = parse_drift_controls(pdef, mut p)?

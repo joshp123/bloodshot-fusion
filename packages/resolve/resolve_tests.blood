@@ -31,19 +31,21 @@ test "resolve: SyncOptions validation enforces safe defaults and explicit fresh-
 
 test "resolve: templates generate cleanly from stock schema and custom Look" {
     let plugins = design.stock_plugins()
-    assert plugins.len() == 9
+    assert plugins.len() == 10
     let tweet_gen = generator_setting_from_schema(plugins[0], "")
     assert tweet_gen.contains("InputBackdropColor")
     assert tweet_gen.contains("InputPaperColor")
     assert tweet_gen.contains("InputFullQuote")
     assert tweet_gen.contains("InputDrift")
-    let page_gen = generator_setting_from_schema(plugins[5], "")
+    let passage_gen = generator_setting_from_schema(plugins[3], "")
+    assert passage_gen.contains("InputQuoteText") && passage_gen.contains("InputSourceTitle")
+    let page_gen = generator_setting_from_schema(plugins[6], "")
     assert page_gen.contains("InputPageImage") && page_gen.contains("InputScrollTarget")
-    let sev_gen = generator_setting_from_schema(plugins[6], "")
+    let sev_gen = generator_setting_from_schema(plugins[7], "")
     assert sev_gen.contains("InputItems") && sev_gen.contains("InputSwapItems") && sev_gen.contains("InputSpread")
-    let prompt_gen = generator_setting_from_schema(plugins[7], "")
+    let prompt_gen = generator_setting_from_schema(plugins[8], "")
     assert prompt_gen.contains("InputPromptText") && prompt_gen.contains("InputSendProgress")
-    let cam_gen = generator_setting_from_schema(plugins[8], "")
+    let cam_gen = generator_setting_from_schema(plugins[9], "")
     assert cam_gen.contains("InputVideoPaths") && cam_gen.contains("InputSwapProgress")
     let tr = scroll_reveal_transition_setting(design.Look {
         card: design.CardMetrics { max_height: 760.0, pos_y: -60.0 }
@@ -468,5 +470,190 @@ test "resolve: several rejects unsupported text, chart, and prompt items" {
             s.show(thing_several([thing_prompt("Do the thing")]))
         }
         assert res2.is_err()
+    }
+}
+
+test "resolve: captions handle trailing punctuation British spellings and em-dash false starts" {
+    let tr = Transcript.from_words([
+        SpokenWord { start: 0.0, end: 0.4, speaker: "HostA", word: "The", turn: 0 },
+        SpokenWord { start: 0.4, end: 0.9, speaker: "HostA", word: "organization.", turn: 0 },
+        SpokenWord { start: 1.0, end: 1.3, speaker: "HostA", word: "A", turn: 0 },
+        SpokenWord { start: 1.3, end: 1.6, speaker: "HostA", word: "crea—", turn: 0 },
+        SpokenWord { start: 1.6, end: 2.0, speaker: "HostA", word: "well,", turn: 0 },
+        SpokenWord { start: 2.0, end: 2.4, speaker: "HostA", word: "by", turn: 0 },
+        SpokenWord { start: 2.4, end: 2.8, speaker: "HostA", word: "2020—", turn: 0 },
+        SpokenWord { start: 2.8, end: 3.3, speaker: "HostA", word: "27.", turn: 0 },
+    ])
+    let srt = format_srt(tr.generate_captions(CaptionOptions { spellings: british_spellings() }))
+    assert srt.contains("organisation.")
+    assert !srt.contains("organization")
+    assert !srt.contains("crea—")
+    assert !srt.contains("2020—")
+}
+
+test "resolve: then holds prior clip across short gap but returns to camera across long gap" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-then-hold-")?
+        let posts_dir = tmp.path()
+        let fixture = "{\"name\":\"Ada\",\"handle\":\"@ada\",\"avatar\":\"\",\"verified\":true,\"text\":\"Hello\",\"pictures\":[],\"quoted\":[]}"
+        let wrote = try std.sys.write_text("$posts_dir/1001.json", fixture)
+        if wrote.is_err() {
+            tmp.close()?
+            assert false
+            return
+        }
+
+        let tr = Transcript.from_words([
+            SpokenWord { start: 1.0, end: 1.4, speaker: "HostA", word: "first", turn: 0 },
+            SpokenWord { start: 7.5, end: 7.9, speaker: "HostA", word: "second", turn: 1 },
+            SpokenWord { start: 130.0, end: 130.4, speaker: "HostA", word: "third", turn: 2 },
+        ])
+        let assets = EpisodeAssets {}
+        assets.tweets.insert("a", "1001")
+        let ep = Episode.new(Show.new(design.Look { posts_dir: posts_dir.clone() }, 25u32), move tr, move assets)
+        let planned = try {
+            ep.when("HostA", "first") { s => s.show(thing_tweet("a")) }?
+            // 0.5s after clip 1 ends (1.0 + 6.0 = 7.0 -> 7.5): should extend clip 1 to 7.5 and attach scroll reveal
+            ep.when("HostA", "second") { s => s.show(thing_tweet("a"), Put { then: true }) }?
+            // 116.5s after clip 2 ends (7.5 + 6.0 = 13.5 -> 130.0): must NOT hold across a 2-minute gap
+            ep.when("HostA", "third") { s => s.show(thing_tweet("a"), Put { then: true }) }?
+            (move ep).finish()
+        }
+        tmp.close()?
+        let plan = planned?
+        assert plan.generators.len() == 3
+        // Clip 1 extended from 150f to 163f (7.5s - 1.0s = 6.5s @ 25fps) to meet clip 2 cleanly.
+        assert plan.generators[0].at_frame + plan.generators[0].duration_frames == plan.generators[1].at_frame
+        assert plan.generators[1].transition.is_some()
+        // Clip 2 NOT extended across the ~2-minute gap to clip 3.
+        assert plan.generators[1].duration_frames == 150
+        assert plan.generators[2].transition.is_none()
+    }
+}
+
+test "resolve: page preserves pinned and multi-highlight timing, and unsupported moves/options fail loudly" {
+    provide { std.sys.Host } {
+        let tr = Transcript.from_words([
+            SpokenWord { start: 1.0, end: 1.4, speaker: "HostA", word: "alpha", turn: 0 },
+            SpokenWord { start: 4.0, end: 4.4, speaker: "HostA", word: "beta", turn: 0 },
+        ])
+        let assets = EpisodeAssets {}
+        assets.pages.insert("doc", "/tmp/doc.png")
+        assets.pictures.insert("pic", "/tmp/pic.png")
+        assets.tweets.insert("tw", "1001")
+
+        // 1. Page pinned highlight preserves spoken timestamp (3.0s offset = frame 75), NOT 0.8s (frame 20).
+        let ep1 = Episode.new(Show.new(design.Look {}, 25u32), tr.clone(), assets.clone())
+        ep1.when("HostA", "alpha") { s =>
+            s.animate(thing_page("doc")) { p =>
+                p.scroll_to(tweet.PlaceSpec.section("Intro"))
+                p.when("HostA", "beta") { p => p.highlight(tweet.PlaceSpec.section("Intro")) }
+            }
+        }?
+        let plan1 = (move ep1).finish()
+        assert plan1.generators[0].splines_json.contains("[75,0")
+        assert !plan1.generators[0].splines_json.contains("[20,0")
+
+        // 2. Unsupported moves/options fail loudly with block name.
+        let ep2 = Episode.new(Show.new(design.Look {}, 25u32), tr.clone(), assets.clone())
+        let bad_push = try ep2.when("HostA", "alpha") { s =>
+            s.animate(thing_page("doc")) { p => p.push_in(tweet.PlaceSpec.section("Intro")) }
+        }
+        assert bad_push.is_err()
+
+        let ep3 = Episode.new(Show.new(design.Look {}, 25u32), tr.clone(), assets.clone())
+        let bad_scroll = try ep3.when("HostA", "alpha") { s =>
+            s.animate(thing_picture("pic")) { p => p.scroll_to(tweet.PlaceSpec.bottom()) }
+        }
+        assert bad_scroll.is_err()
+
+        let ep4 = Episode.new(Show.new(design.Look {}, 25u32), tr.clone(), assets.clone())
+        let bad_at = try ep4.when("HostA", "alpha") { s =>
+            s.show(thing_tweet("tw"), Put { at: .Left })
+        }
+        assert bad_at.is_err()
+    }
+}
+
+test "resolve: sync IDs survive changed spoken cues, reordering, and repeated pages; dots track covers all .Dots graphics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bf-id-dots-")?
+        let posts_dir = tmp.path()
+        let fixture = "{\"name\":\"Ada\",\"handle\":\"@ada\",\"avatar\":\"\",\"verified\":true,\"text\":\"Hello\",\"pictures\":[],\"quoted\":[]}"
+        let wrote = try std.sys.write_text("$posts_dir/1001.json", fixture)
+        if wrote.is_err() {
+            tmp.close()?
+            assert false
+            return
+        }
+
+        let tr = Transcript.from_words([
+            SpokenWord { start: 1.0, end: 1.4, speaker: "HostA", word: "cue", turn: 0 },
+            SpokenWord { start: 1.4, end: 1.8, speaker: "HostA", word: "one", turn: 0 },
+            SpokenWord { start: 10.0, end: 10.4, speaker: "HostA", word: "cue", turn: 1 },
+            SpokenWord { start: 10.4, end: 10.8, speaker: "HostA", word: "two", turn: 1 },
+            SpokenWord { start: 20.0, end: 20.4, speaker: "HostA", word: "alt", turn: 2 },
+            SpokenWord { start: 20.4, end: 20.8, speaker: "HostA", word: "phrase", turn: 2 },
+        ])
+        let assets = EpisodeAssets {}
+        assets.tweets.insert("hero", "1001")
+        assets.pages.insert("article", "/tmp/article.png")
+        assets.pictures.insert("photo", "/tmp/photo.png")
+        assets.clips.insert("robot", "/tmp/robot.mov")
+        assets.clips.insert("loop_demo", "/tmp/loop.mp4")
+        assets.loop_clips.insert("loop_demo", true)
+
+        let ep_a = Episode.new(
+            Show.new(design.Look { posts_dir: posts_dir.clone(), backdrop: .Image { path: "/tmp/dots.png" } }, 25u32),
+            tr.clone(),
+            assets.clone(),
+        )
+        let plan_a = try {
+            ep_a.when("HostA", "cue one") { s =>
+                s.show(thing_tweet("hero"))
+                s.show(thing_text("Link in description"), Put { over: .LastThing, on: .TornPaper, at: .Right })
+            }?
+            ep_a.when("HostA", "cue two") { s =>
+                s.animate(thing_page("article")) { p => p.scroll_to(tweet.PlaceSpec.section("Adults")) }
+            }?
+            (move ep_a).finish()
+        }
+
+        // Now move `hero` to a DIFFERENT phrase ("alt phrase") and add another picture block before it.
+        let ep_b = Episode.new(
+            Show.new(design.Look { posts_dir: posts_dir.clone(), backdrop: .Image { path: "/tmp/dots.png" } }, 25u32),
+            tr.clone(),
+            assets.clone(),
+        )
+        let plan_b = try {
+            ep_b.when("HostA", "cue one") { s =>
+                s.show(thing_picture("photo"))
+                s.show(thing_several([thing_clip("robot")], Arrange { as: .Row }))
+                s.show(thing_clip("loop_demo"))
+            }?
+            ep_b.when("HostA", "cue two") { s =>
+                s.animate(thing_page("article")) { p => p.scroll_to(tweet.PlaceSpec.section("Adults")) }
+            }?
+            ep_b.when("HostA", "alt phrase") { s =>
+                s.show(thing_tweet("hero"))
+                s.show(thing_text("Link in description"), Put { over: .LastThing, on: .TornPaper, at: .Right })
+            }?
+            (move ep_b).finish()
+        }
+        tmp.close()?
+        let pa = plan_a?
+        let pb = plan_b?
+
+        // `hero`, its `Link in description` overlay, and `article(Adults)` keep identical IDs despite cue change & insertion!
+        assert pa.generators[0].id == pb.generators[4].id
+        assert pa.generators[1].id == pb.generators[5].id
+        assert pa.generators[2].id == pb.generators[3].id
+        // Dots track (V2) emitted for all `.Dots` graphics automatically!
+        assert pb.media.len() >= 2
+        assert pb.media[0].track == 2u32
+        assert pb.media[0].path == "/tmp/dots.png"
+        // `robot` in Several defaults to non-looping (hold last frame), while `loop_demo` opts into looping.
+        assert pb.generators[1].inputs_json.contains("\"InputLoopVideos\":0")
+        assert pb.generators[2].inputs_json.contains("\"InputLoopVideo\":1")
     }
 }

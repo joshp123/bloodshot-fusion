@@ -126,6 +126,8 @@ pub struct EpisodeAssets {
     pub clip_meta_sources: Map<str, str> = Map.new()
     /// Optional clip-name -> graded flag map (`true` shows `Graded | Rec.709` under `under=camera_settings`).
     pub graded_clips: Map<str, bool> = Map.new()
+    /// Optional clip-name -> loop flag (`true` loops a clip; default `false` holds its last frame).
+    pub loop_clips: Map<str, bool> = Map.new()
     pub pages: Map<str, str> = Map.new()
     pub charts: Map<str, ChartAsset> = Map.new()
     pub prompt_defaults: PromptDefaults = PromptDefaults {}
@@ -144,6 +146,9 @@ pub struct MoveTiming {
     pub step_gap_s: f64 = 0.85
     pub tail_hold_s: f64 = 1.4
     pub default_clip_s: f64 = 6.0
+    /// Maximum gap (in seconds) across which `then: true` extends the previous clip to hold cleanly
+    /// without flashing back to camera. Longer gaps still return to camera.
+    pub then_hold_max_s: f64 = 6.0
 }
 
 pub enum MoveAction {
@@ -302,6 +307,7 @@ pub struct CompiledMoves {
     pub scroll_places: Vec<tweet.PlaceSpec> = []
     pub highlight_phrase: str
     pub highlight_stops: Vec<Cue>
+    pub has_pinned_highlight: bool = false
     pub push_in_target: str
     pub push_in_stops: Vec<Cue>
     pub move_count: u64
@@ -318,6 +324,7 @@ pub struct CompiledMoves {
     pub chart_arrow: Option<Cue> = .None
     pub overlay_arrows: Vec<PlannedOverlayArrow> = []
     pub overlay_notes: Vec<PlannedOverlayNote> = []
+    pub used_moves: Vec<str> = []
     pub min_duration_s: f64
 }
 
@@ -328,6 +335,7 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
     let scroll_times: Vec<(f64, f64)> = []
     let hl_places: Vec<tweet.PlaceSpec> = []
     let hl_times: Vec<(f64, f64)> = []
+    let has_pinned_highlight = false
     let push_places: Vec<tweet.PlaceSpec> = [.Top]
     let push_times: Vec<(f64, f64)> = []
     let swap_things: Vec<Thing> = []
@@ -342,20 +350,23 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
     let chart_arrow: Option<Cue> = .None
     let overlay_arrows: Vec<PlannedOverlayArrow> = []
     let overlay_notes: Vec<PlannedOverlayNote> = []
+    let used_moves: Vec<str> = []
     let max_end_s: f64 = 0.0
 
     for act in actions {
         match act {
             .ScrollTo { place, offset_s, .. } => {
+                used_moves.push("scroll_to")
                 scroll_places.push(place.clone())
                 raw_scroll_places.push(place.clone())
                 let end_s = offset_s + timing.scroll_duration_s
                 scroll_times.push((offset_s, end_s))
                 if end_s > max_end_s { max_end_s = end_s }
             }
-            .Highlight { place, offset_s, .. } => {
+            .Highlight { place, offset_s, pinned } => {
                 match place {
                     .Bar { name } => {
+                        used_moves.push("highlight(bar)")
                         bar_hl_names.push(name.clone())
                         let end_s = offset_s + timing.highlight_duration_s
                         if chart_focus.is_none() {
@@ -364,6 +375,8 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
                         if end_s > max_end_s { max_end_s = end_s }
                     }
                     _ => {
+                        used_moves.push("highlight")
+                        if pinned { has_pinned_highlight = true }
                         hl_places.push(place.clone())
                         let end_s = offset_s + timing.highlight_duration_s
                         hl_times.push((offset_s, end_s))
@@ -372,23 +385,27 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
                 }
             }
             .PushIn { place, offset_s, .. } => {
+                used_moves.push("push_in")
                 push_places.push(place.clone())
                 let end_s = offset_s + timing.push_in_duration_s
                 push_times.push((offset_s, end_s))
                 if end_s > max_end_s { max_end_s = end_s }
             }
             .SwapTo { things, offset_s, .. } => {
+                used_moves.push("swap_to")
                 swap_things = things.clone()
                 let end_s = offset_s + 0.35
                 swap_stops.push(Cue.glide(offset_s, end_s))
                 if end_s > max_end_s { max_end_s = end_s }
             }
             .Grow { offset_s, .. } => {
+                used_moves.push("grow")
                 let end_s = offset_s + timing.grow_duration_s
                 grow_cue = .Some(Cue.glide(offset_s, end_s))
                 if end_s > max_end_s { max_end_s = end_s }
             }
             .Keep { bars, offset_s, .. } => {
+                used_moves.push("keep")
                 keep_bars = std.text.join(bars, ",")
                 let end_s = offset_s + timing.keep_duration_s
                 keep_cue = .Some(Cue.glide(offset_s, end_s))
@@ -397,15 +414,18 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
             .Arrow { label, to, offset_s, .. } => {
                 let end_s = offset_s + timing.arrow_duration_s
                 if to is .Bar { name } {
+                    used_moves.push("arrow(bar)")
                     chart_arrow_label = label.clone()
                     chart_arrow_target = "bar:$name"
                     chart_arrow = .Some(Cue.glide(offset_s, end_s))
                 } else {
+                    used_moves.push("arrow")
                     overlay_arrows.push(PlannedOverlayArrow { label: label.clone(), to: to.clone(), offset_s })
                 }
                 if end_s > max_end_s { max_end_s = end_s }
             }
             .Note { head, rest, at, offset_s, .. } => {
+                used_moves.push("note")
                 overlay_notes.push(PlannedOverlayNote { head: head.clone(), rest: rest.clone(), at, offset_s })
                 let end_s = offset_s + 1.5
                 if end_s > max_end_s { max_end_s = end_s }
@@ -455,6 +475,7 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
         scroll_places: raw_scroll_places
         highlight_phrase
         highlight_stops
+        has_pinned_highlight
         push_in_target
         push_in_stops
         move_count: actions.len()
@@ -471,6 +492,7 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
         chart_arrow
         overlay_arrows
         overlay_notes
+        used_moves
         min_duration_s: min_dur
     }
 }
@@ -498,12 +520,18 @@ pub struct Episode {
     pub last_page_name: str = ""
     pub last_page_place: Option<tweet.PlaceSpec> = .None
     pub track: u32 = 2u32
+    /// When `show.look.backdrop` is `.Image { path }`, `Episode` places coalesced static backdrop
+    /// clips on `dots_track` (V2) strictly under `.Dots` graphics and renders graphics transparently
+    /// on `track` (V3), so both the real edit and packed review reels share one identical path.
+    pub dots_path: str = ""
+    pub dots_track: u32 = 2u32
     /// Optional explicit timeline origin offset subtracted from transcript timestamps (e.g. for excerpts).
     pub origin_s: f64 = 0.0
     /// Plain warnings emitted for `.Undecided` moves and moves that overflow before the next clip.
     pub warnings: Vec<str> = []
     priv used_ids: Map<str, u64> = Map.new()
     priv clip_meta: Vec<ClipTimingMeta> = []
+    priv dots_clip_ids: Map<str, bool> = Map.new()
 }
 
 pub fn Episode.new(
@@ -512,7 +540,24 @@ pub fn Episode.new(
     move assets: EpisodeAssets,
     timing: MoveTiming = MoveTiming {},
 ) -> Episode {
-    Episode { show: move show, transcript: move transcript, assets: move assets, timing }
+    let dots_path = ""
+    let track = 2u32
+    if show.look.backdrop is .Image { path } {
+        if !path.is_empty() {
+            dots_path = path.clone()
+            show.look.backdrop = .Clear
+            track = 3u32
+        }
+    }
+    Episode {
+        show: move show
+        transcript: move transcript
+        assets: move assets
+        timing
+        track
+        dots_path
+        dots_track: 2u32
+    }
 }
 
 /// Active spoken moment inside `Episode.when(...)`.
@@ -591,12 +636,53 @@ priv fn thing_tag(thing: Thing) -> (str, str) {
     }
 }
 
-/// Content-addressed clip ID derived from `(speaker, said, thing_kind, thing_name)`.
-/// Invariant when other blocks are inserted, removed, or reordered.
-priv fn Moment.stable_id(mut m: Moment, thing: Thing) -> str {
+priv fn thing_identity(thing: Thing) -> str {
+    match thing {
+        .Tweet { name, .. } => "tw:$name"
+        .Page { name } => "pg:$name"
+        .Picture { name } => "pic:$name"
+        .Clip { name } => "clip:$name"
+        .Chart { name, .. } => "ch:$name"
+        .Prompt { words } => "pr:$words"
+        .Text { head, rest } => "txt:$head|$rest"
+        .Several { things, arrange } => {
+            let parts: Vec<str> = []
+            for th in things { parts.push(thing_identity(th)) }
+            let mode = match arrange.as { .Row => "row", .Pile => "pile" }
+            "sev:$mode:${std.text.join(parts, "+")}"
+        }
+    }
+}
+
+/// Content-addressed clip ID derived from the graphic's own content and targets (never its spoken
+/// cue phrase or global clip counter). Survives cue phrase edits, block insertions, removals, and
+/// reordering; distinguishes repeated pages by target section and `over: .LastThing` overlays by host ID.
+priv fn Moment.stable_id(
+    mut m: Moment,
+    thing: Thing,
+    put: Put,
+    compiled: Option<CompiledMoves>,
+) -> str {
     let (kind, raw_name) = thing_tag(thing)
-    let mom_hash = stable_hash_hex6("${m.speaker}|${m.said}")
-    let base = "${kind}.${slugify(raw_name, 28)}.$mom_hash"
+    let key_parts: Vec<str> = [thing_identity(thing)]
+    if put.over == .LastThing && !m.last_in_moment_id.is_empty() {
+        key_parts.push("over:${m.last_in_moment_id}")
+    }
+    // Pages repeat the same screenshot across multiple sections (e.g. four jobs in one article),
+    // so include the page's section/scroll target in its ID; other things stay stable even if moves change.
+    if thing is .Page { .. } {
+        if compiled is .Some(cm) {
+            if !cm.scroll_places.is_empty() {
+                key_parts.push("sc:${tweet.encode_place_list(cm.scroll_places)}")
+            } else if !cm.scroll_target.is_empty() {
+                key_parts.push("sc:${cm.scroll_target}")
+            } else if !cm.highlight_phrase.is_empty() {
+                key_parts.push("hl:${cm.highlight_phrase}")
+            }
+        }
+    }
+    let content_hash = stable_hash_hex6(std.text.join(key_parts, "|"))
+    let base = "${kind}.${slugify(raw_name, 28)}.$content_hash"
     let prev_n = m.ep.used_ids.lookup(base) ?? 0
     m.ep.used_ids.insert(base.clone(), prev_n + 1)
     if prev_n == 0 { base } else { "${base}_${prev_n + 1}" }
@@ -710,21 +796,28 @@ priv fn Moment.effective_start_s(m: Moment, put: Put) -> f64 {
 /// - If `prev` is still up at `at_frame` (`prev_end >= at_frame`): trims `prev` cleanly at `at_frame`,
 ///   records an overflow warning with exact numbers if `prev`'s moves don't fit in the trimmed window,
 ///   and returns `true` (previous clip IS still up, so `then: true` may attach `BF Scroll Reveal`).
-/// - Otherwise returns `false` (no previous clip still up at `at_frame`).
+/// - If `extend_if_then` is true and the latest prior clip on `target_track` ended within
+///   `timing.then_hold_max_s` before `at_frame`, extends it forward to `at_frame` so `then` replaces
+///   it seamlessly without a brief flash back to camera (long waits still return to camera).
 priv fn Episode.prepare_track_slot(
     mut ep: Episode,
     target_track: u32,
     at_frame: i64,
     next_label: str,
+    extend_if_then: bool = false,
 ) -> bool {
     let fps_f = ep.show.fps.to_f64()
     let prev_still_up = false
+    let best_prior_idx: i64 = -1
+    let best_prior_end: i64 = -1
+
     for i in 0..ep.show.generators.len() {
         let g_track = ep.show.generators[i].track
         let g_at = ep.show.generators[i].at_frame
         let g_dur = ep.show.generators[i].duration_frames
         let g_end = g_at + g_dur
-        if g_track == target_track && g_at < at_frame && g_end >= at_frame {
+        if g_track != target_track || g_at >= at_frame { continue }
+        if g_end >= at_frame {
             prev_still_up = true
             let new_dur = std.num.max<i64>(1, at_frame - g_at)
             if new_dur < g_dur {
@@ -747,9 +840,74 @@ priv fn Episode.prepare_track_slot(
                     }
                 }
             }
+        } else if g_end > best_prior_end {
+            best_prior_end = g_end
+            best_prior_idx = i.to_i64()
+        }
+    }
+
+    if !prev_still_up && extend_if_then && best_prior_idx >= 0 {
+        let max_gap_f = (ep.timing.then_hold_max_s * fps_f + 0.5).to_i64()
+        if at_frame - best_prior_end <= max_gap_f {
+            let gi = best_prior_idx.to_u64()
+            let g_at = ep.show.generators[gi].at_frame
+            let g_id = ep.show.generators[gi].id.clone()
+            let new_dur = std.num.max<i64>(1, at_frame - g_at)
+            ep.show.generators[gi].duration_frames = new_dur
+            ep.show.update_clip_end(g_id, at_frame)
+            for mi in 0..ep.clip_meta.len() {
+                if ep.clip_meta[mi].id == g_id {
+                    ep.clip_meta[mi].duration_frames = new_dur
+                    break
+                }
+            }
+            prev_still_up = true
         }
     }
     prev_still_up
+}
+
+/// Fail loudly with the block label if `put` options or `compiled` moves are not supported by `thing`.
+priv fn validate_thing_placement(
+    block_label: str,
+    thing: Thing,
+    put: Put,
+    compiled: Option<CompiledMoves>,
+) fails { bloodshot.Error } {
+    let (kind, raw_name) = thing_tag(thing)
+    let is_text = thing is .Text { .. }
+    if put.at != .Middle && !is_text {
+        fail bloodshot.err(.InvalidInput, "[$block_label]: at: positioning is only supported on text(), not $kind('$raw_name')")
+    }
+    if put.on == .TornPaper && !is_text {
+        fail bloodshot.err(.InvalidInput, "[$block_label]: on: .TornPaper is only supported on text(), not $kind('$raw_name')")
+    }
+    if put.over == .LastThing && !is_text {
+        fail bloodshot.err(.InvalidInput, "[$block_label]: over: .LastThing is only supported on text(), not $kind('$raw_name')")
+    }
+    if put.drift != .Still {
+        match thing {
+            .Clip { .. } | .Prompt { .. } => {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: drift is not supported on $kind('$raw_name')")
+            }
+            _ => {}
+        }
+    }
+    if compiled is .Some(cm) {
+        for mv in cm.used_moves {
+            let ok = match thing {
+                .Tweet { .. } => mv == "scroll_to" || mv == "highlight" || mv == "push_in" || mv == "note"
+                .Page { .. } => mv == "scroll_to" || mv == "highlight" || mv == "note"
+                .Picture { .. } => mv == "highlight" || mv == "push_in" || mv == "arrow" || mv == "note"
+                .Chart { .. } => mv == "grow" || mv == "highlight(bar)" || mv == "keep" || mv == "arrow(bar)" || mv == "note"
+                .Several { .. } => mv == "swap_to" || mv == "note"
+                .Clip { .. } | .Prompt { .. } | .Text { .. } => mv == "note"
+            }
+            if !ok {
+                fail bloodshot.err(.InvalidInput, "[$block_label]: move '$mv' is not supported on $kind('$raw_name')")
+            }
+        }
+    }
 }
 
 priv fn drift_to_i32(d: Drift) -> i32 {
@@ -781,6 +939,7 @@ priv fn Moment.place_thing(
     compiled: Option<CompiledMoves>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { bloodshot.Error } {
     validate_thing_assets(m.ep.assets, m.label, thing)?
+    validate_thing_placement(m.label, thing, put, compiled)?
 
     let clip_start_s = m.effective_start_s(put)
     let tl_s = std.num.max<f64>(0.0, clip_start_s - m.ep.origin_s)
@@ -791,7 +950,7 @@ priv fn Moment.place_thing(
     let prev_still_up = if is_followup_in_same_when {
         true
     } else if put.over != .LastThing {
-        m.ep.prepare_track_slot(target_track, at_frame, m.label)
+        m.ep.prepare_track_slot(target_track, at_frame, m.label, put.then)
     } else {
         false
     }
@@ -819,7 +978,7 @@ priv fn Moment.place_thing(
         .Some(cm) => (cm.move_count, cm.moves_end_s)
         .None => (0, 0.0)
     }
-    let id = m.stable_id(thing)
+    let id = m.stable_id(thing, put, compiled)
     let drift_i = drift_to_i32(put.drift)
 
     let placed_dur_s = dur_s
@@ -897,6 +1056,7 @@ priv fn Moment.place_thing(
             let path = m.ep.assets.clips.lookup(name) ?? fail bloodshot.err(.InvalidInput, "[${m.label}]: unknown clip '$name'")
             if put.over == .Dots && !put.full_bleed {
                 // Over the show dots: render as a rounded framed live video card.
+                let do_loop = m.ep.assets.loop_clips.lookup(name) ?? false
                 m.ep.show.picture(PicturePlacement {
                     id: id.clone()
                     name: name.clone()
@@ -908,6 +1068,7 @@ priv fn Moment.place_thing(
                     box_width: if put.box_width > 0.0 { put.box_width } else { 1500.0 }
                     max_height: 790.0
                     pos_y: .Some(-99.0)
+                    loop_video: do_loop
                     drift: drift_i
                 })?
             } else {
@@ -925,18 +1086,21 @@ priv fn Moment.place_thing(
         .Page { name } => {
             meta_name = name.clone()
             let img = m.ep.assets.pages.lookup(name) ?? fail bloodshot.err(.InvalidInput, "[${m.label}]: unknown page '$name'")
-            let (raw_places, hl_phrase, hl_stops): (Vec<tweet.PlaceSpec>, str, Vec<Cue>) = match compiled {
-                .Some(cm) => (cm.scroll_places.clone(), cm.highlight_phrase.clone(), cm.highlight_stops.clone())
-                .None => ([], "", [])
+            let (raw_places, hl_phrase, hl_stops, has_pinned_hl): (Vec<tweet.PlaceSpec>, str, Vec<Cue>, bool) = match compiled {
+                .Some(cm) => (cm.scroll_places.clone(), cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.has_pinned_highlight)
+                .None => ([], "", [], false)
             }
             // One independent clip per section so stretching one clip NEVER reveals the next.
             // When `then: true` chains onto the same page, start at the prior clip's ending section
-            // and glide smoothly into this clip's section at the clip head (0.0s -> 0.8s), then wipe
-            // the highlight (0.8s -> 1.4s) and hold.
+            // and glide smoothly into this clip's section at the clip head (0.0s -> 0.8s).
+            // Preserve highlight cues verbatim whenever any highlight is pinned to a spoken phrase
+            // or there are multiple highlights; only place a default 0.8->1.4s wipe for a single
+            // unpinned highlight following a single static/chained section scroll.
             let same_page_chain = put.then && m.ep.last_page_name == name && m.ep.last_page_place.is_some()
             let sc_target = ""
             let sc_stops: Vec<Cue> = []
             let eff_hl_stops = hl_stops.clone()
+            let single_unpinned_hl = !hl_phrase.is_empty() && !has_pinned_hl && eff_hl_stops.len() == 1
             let ending_place: Option<tweet.PlaceSpec> = if !raw_places.is_empty() {
                 .Some(raw_places[raw_places.len() - 1].clone())
             } else {
@@ -946,13 +1110,13 @@ priv fn Moment.place_thing(
                 if m.ep.last_page_place is .Some(prev_pl) && ending_place is .Some(curr_pl) {
                     sc_target = tweet.encode_place_list([prev_pl.clone(), curr_pl.clone()])
                     sc_stops = [Cue.glide(0.0, 0.8)]
-                    if !hl_phrase.is_empty() {
+                    if single_unpinned_hl {
                         eff_hl_stops = [Cue.glide(0.8, 1.4)]
                     }
                 }
             } else if raw_places.len() == 1 {
                 sc_target = tweet.encode_place(raw_places[0])
-                if !hl_phrase.is_empty() {
+                if single_unpinned_hl {
                     eff_hl_stops = [Cue.glide(0.8, 1.4)]
                 }
             } else if compiled is .Some(cm) {
@@ -1017,6 +1181,11 @@ priv fn Moment.place_thing(
                 .None
             }
 
+            let any_loop_clip = for th in things {
+                if th is .Clip { name } {
+                    if m.ep.assets.loop_clips.lookup(name) ?? false { break true }
+                }
+            } else { false }
             m.ep.show.several(SeveralPlacement {
                 id: id.clone()
                 name: id.clone()
@@ -1035,6 +1204,7 @@ priv fn Moment.place_thing(
                 corners
                 reveal: reveal_cue
                 swap_stops: swap_stops.clone()
+                loop_videos: any_loop_clip
                 drift: drift_i
             })?
             if is_cam_under {
@@ -1137,7 +1307,7 @@ priv fn Moment.place_thing(
                 track: note_track
                 text: head.clone()
                 subtext: rest.clone()
-                role: 0i32
+                role: 5i32
                 anchor
                 pos_x: put.offset_x
                 pos_y: base_y + put.offset_y
@@ -1198,11 +1368,15 @@ priv fn Moment.place_thing(
                 arrow: arw_cue
                 reveal: rev_cue
                 focus: foc_cue
+                drift: drift_i
             })?
         }
     }
 
     // Shared clip bookkeeping (done once for every kind of thing).
+    if put.over == .Dots && !put.full_bleed {
+        m.ep.dots_clip_ids.insert(id.clone(), true)
+    }
     if record_meta {
         let dur_f = (placed_dur_s * m.ep.show.fps.to_f64() + 0.5).to_i64()
         m.ep.clip_meta.push(ClipTimingMeta {
@@ -1237,7 +1411,7 @@ priv fn Moment.place_thing(
                 seconds: rem_s
                 track: ov_track
                 text: oa.label.clone()
-                role: 1i32
+                role: 6i32
                 pos_x: -640.0
                 pos_y: -380.0
                 text_size: 50.0
@@ -1259,7 +1433,7 @@ priv fn Moment.place_thing(
                 track: note_track
                 text: on.head.clone()
                 subtext: on.rest.clone()
-                role: 0i32
+                role: 5i32
                 anchor
                 pos_x: 0.0
                 pos_y: 0.0
@@ -1305,6 +1479,45 @@ pub fn Moment.animate(mut m: Moment, move thing: Thing, put: Put = Put {}, moves
 }
 
 pub fn Episode.finish(move ep: Episode) -> EditPlan {
+    // Emit coalesced static backdrop spans on `dots_track` (V2) strictly under `.Dots` graphics.
+    if !ep.dots_path.is_empty() {
+        let spans: Vec<(i64, i64)> = []
+        for g in ep.show.generators {
+            if !(ep.dots_clip_ids.lookup(g.id) ?? false) { continue }
+            let s0 = g.at_frame
+            let s1 = g.at_frame + g.duration_frames
+            if s1 > s0 { spans.push((s0, s1)) }
+        }
+        spans.sort_by { a, b =>
+            if a.0 < b.0 { .Less }
+            else if a.0 > b.0 { .Greater }
+            else { .Equal }
+        }
+        let merged: Vec<(i64, i64)> = []
+        for sp in spans {
+            if !merged.is_empty() {
+                let li = merged.len() - 1
+                if sp.0 <= merged[li].1 + 2 {
+                    if sp.1 > merged[li].1 { merged[li].1 = sp.1 }
+                    continue
+                }
+            }
+            merged.push(sp)
+        }
+        let fps_f = ep.show.fps.to_f64()
+        for i in 0..merged.len() {
+            let (f0, f1) = merged[i]
+            let dur_s = (f1 - f0).to_f64() / fps_f
+            let _ = try ep.show.media(MediaPlacement {
+                id: "dots.span.${i + 1}"
+                name: "Dots · ${i + 1}"
+                path: ep.dots_path.clone()
+                at: .frame(f0)
+                seconds: dur_s
+                track: ep.dots_track
+            })
+        }
+    }
     let plan = (move ep.show).finish()
     EditPlan { warnings: ep.warnings, ..plan }
 }

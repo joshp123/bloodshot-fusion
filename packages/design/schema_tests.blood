@@ -21,6 +21,10 @@ test "design: single schema parses cleanly with exact defaults for all stock pri
     let ch = parse_chart_controls(mut p2)?
     assert ch.orientation == 0i32 && ch.max_height == 810.0 && ch.pos_y == -99.0
 
+    let p3 = parse_kv_params("")?
+    let ps = parse_passage_controls(mut p3)?
+    assert ps.max_height == 810.0 && ps.pos_y == -99.0
+
     let p4 = parse_kv_params("")?
     let sp = parse_speaker_controls(mut p4)?
     assert sp.badge_scale == 1.0
@@ -54,14 +58,14 @@ test "design: stock font slots stay strictly disjoint from channel show slots" {
     assert SHOW_FONT_SLOT_START > STOCK_FONT_SLOT_END
 }
 
-test "design: encode_bars preserves focus and custom hex colours" {
+test "design: encode_bars preserves focus, verdicts, and custom hex colours" {
     let .Some(teal) = parse_hex_color("#0D9488") else { assert false; return }
     let encoded = encode_bars([
         Bar { label: "Alpha", value: 11.0, color: .Some(teal) },
-        Bar { label: "Beta", value: 14.0, focus: true, color: .Some(teal) },
+        Bar { label: "Beta", value: 14.0, focus: true, verdict: "GOOD", color: .Some(teal) },
     ])
-    assert encoded.contains("Alpha:11::#0D9488")
-    assert encoded.contains("Beta:14:focus:#0D9488")
+    assert encoded.contains("Alpha:11:::#0D9488")
+    assert encoded.contains("Beta:14:focus:GOOD:#0D9488")
 }
 
 test "design: multiply_highlight_color matches SrcOver on white paper and eval_place_stops interpolates" {

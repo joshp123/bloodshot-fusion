@@ -271,6 +271,8 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 drift_progress_param(),
                 p_str("PushInTarget", "push_in_target", "Push-In Target (Place)", "InputPushInTarget", "", "Controls", 512),
                 p_dbl("PushIn", "push_in", "Push-In (0-1)", "InputPushIn", 0.0, 0.0, 1.0, "Controls"),
+                p_str("Title", "title", "Title", "InputTitle", "", "Controls", 256),
+                p_str("Credit", "credit", "Credit", "InputCredit", "", "Controls", 256),
                 p_str("HighlightPhrase", "highlight_phrase", "Highlight Words / Place", "InputHighlightPhrase", "", "Highlight", 1024),
                 p_str("HighlightColor", "highlight_color", "Highlight Colour (#RRGGBB)", "InputHighlightColor", "", "Highlight", 16),
                 p_bool("HighlightOn", "highlight_on", "Show Highlight", "InputHighlightOn", false, "Highlight"),
@@ -308,7 +310,8 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 p_str("AxisNote", "axis_note", "Direction / Axis Note", "InputAxisNote", "", "Controls", 256),
                 p_str("Footnote", "footnote", "Source / Caveat Footnote", "InputFootnote", "", "Controls", 512),
                 p_str("Unit", "unit", "Unit", "InputUnit", "", "Controls", 32),
-                p_str("DataSpec", "data_spec", "Data", "InputDataSpec", "Alpha:42;Beta:68;Gamma:94:focus;Delta:57", "Controls", 2048),
+                p_str("DataSpec", "data_spec", "Data", "InputDataSpec", "Alpha:42;Beta:68;Gamma:94:focus:Fastest;Delta:57", "Controls", 2048),
+                p_str("RingRange", "ring_range", "Highlight Ring Range", "InputRingRange", "", "Controls", 32),
                 p_choice("Orientation", "orientation", "Orientation", "InputOrientation", 0i32,
                     ["Horizontal Bars", "Vertical Columns"], "Controls"),
                 p_bool("LowerIsBetter", "lower_is_better", "Lower Is Better Badge", "InputLowerIsBetter", false, "Controls"),
@@ -328,7 +331,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
                 p_dbl("Reveal", "reveal", "Reveal (0-1)", "InputReveal", 1.0, 0.0, 1.0, "Controls"),
                 p_dbl("Focus", "focus", "Focus (0-1)", "InputFocus", 0.0, 0.0, 1.0, "Controls"),
-                theme_param(0i32),
+                theme_param(1i32),
                 accent_param(0i32, "Style"),
                 p_str("PaperColor", "paper_color", "Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
                 p_str("InkColor", "ink_color", "Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
@@ -341,7 +344,40 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 composite_over_param(true),
             ]
         },
-        // 3: BF Speaker
+        // 3: BF Passage
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFPassage"
+            name: "BF Bloodshot Passage"
+            description: "Native Bloodshot typographic passage card with live reflow and phrase highlighter"
+            kind: "passage"
+            group_name: "BFPassage"
+            template_name: "BF Passage"
+            params: [
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
+                p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
+                p_str("QuoteText", "quote_text", "Passage Text", "InputQuoteText", "", "Controls", 2048),
+                p_str("SourceTitle", "source_title", "Source", "InputSourceTitle", "", "Controls", 256),
+                p_str("Author", "author", "Author", "InputAuthor", "", "Controls", 256),
+                p_str("HighlightPhrase", "highlight_phrase", "Highlight Phrase / Place", "InputHighlightPhrase", "", "Controls", 2048),
+                p_dbl("HighlightProgress", "highlight_progress", "Highlight Wipe (0-1)", "InputHighlightProgress", 1.0, 0.0, 1.0, "Controls"),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 420.0, 1840.0, "Controls"),
+                p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 42.0, 22.0, 76.0, "Controls"),
+                p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 810.0, 220.0, 1020.0, "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -99.0, -540.0, 540.0, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
+                p_dbl_vel("Scroll", "scroll", "Scroll (0-1)", "InputScroll", 0.0, 0.0, 1.0, "Controls"),
+                p_str("ScrollTarget", "scroll_target", "Scroll Target (Place)", "InputScrollTarget", "", "Controls", 1024),
+                theme_param(1i32),
+                p_str("PaperColor", "paper_color", "Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
+                p_str("InkColor", "ink_color", "Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
+                p_str("AccentColor", "accent_color", "Accent (#RRGGBB)", "InputAccentColor", "", "Style", 16),
+                p_str("HighlightColor", "highlight_color", "Highlight (#RRGGBB)", "InputHighlightColor", "", "Style", 16),
+                color_space_param(),
+                composite_over_param(true),
+            ]
+        },
+        // 4: BF Speaker
         OfxPluginDef {
             id: "com.bloodshotfusion.BFSpeaker"
             name: "BF Bloodshot Speaker"
@@ -378,11 +414,11 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 composite_over_param(true),
             ]
         },
-        // 4: BF Note
+        // 5: BF Note
         OfxPluginDef {
             id: "com.bloodshotfusion.BFNote"
             name: "BF Bloodshot Note"
-            description: "Native Bloodshot torn paper note/badge and curved arrow callout"
+            description: "Native Bloodshot torn paper, arrow callout, sticker aside, label, camera box, vector oval, or pill card"
             kind: "note"
             group_name: "BFNote"
             template_name: "BF Note"
@@ -393,15 +429,17 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 p_str("Text", "text", "Text", "InputText", "Key takeaway", "Controls", 512),
                 p_str("Subtext", "subtext", "Subtext", "InputSubtext", "", "Controls", 512),
                 p_choice("Role", "role", "Role", "InputRole", 0i32,
-                    ["Torn Paper", "Arrow Callout"], "Controls"),
+                    ["Sticker Aside", "Sticker Label", "Camera Highlight Box", "Solid Pill Card", "Camera Ring / Oval", "Torn Paper", "Arrow Callout"], "Controls"),
                 p_choice("Anchor", "anchor", "Anchor Edge", "InputAnchor", 0i32,
                     ["Left", "Right", "Top", "Middle"], "Controls"),
                 p_bool("ShowStar", "show_star", "Show Corner Star", "InputShowStar", true, "Controls"),
                 p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
-                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", 0.0, -540.0, 540.0, "Controls"),
-                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 560.0, 0.0, 1840.0, "Controls"),
-                p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 52.0, 18.0, 120.0, "Controls"),
-                p_dbl("TiltDeg", "tilt_deg", "Tilt Angle (deg)", "InputTiltDeg", 0.0, -15.0, 15.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -220.0, -540.0, 540.0, "Controls"),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 520.0, 0.0, 1840.0, "Controls"),
+                p_dbl("BoxHeight", "box_height", "Box Height (px)", "InputBoxHeight", 220.0, 60.0, 1020.0, "Controls"),
+                p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 56.0, 18.0, 120.0, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 60.0, "Controls"),
+                p_dbl("TiltDeg", "tilt_deg", "Tilt Angle (deg)", "InputTiltDeg", -2.0, -15.0, 15.0, "Controls"),
                 p_dbl("TargetX", "target_x", "Arrow Target X (px)", "InputTargetX", 960.0, 0.0, 1920.0, "Controls"),
                 p_dbl("TargetY", "target_y", "Arrow Target Y (px)", "InputTargetY", 440.0, 0.0, 1080.0, "Controls"),
                 p_dbl("ArrowBend", "arrow_bend", "Arrow Curve Bend", "InputArrowBend", -0.22, -1.0, 1.0, "Controls"),
@@ -420,7 +458,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 composite_over_param(true),
             ]
         },
-        // 5: BF Page
+        // 6: BF Page
         OfxPluginDef {
             id: "com.bloodshotfusion.BFPage"
             name: "BF Bloodshot Page"
@@ -455,7 +493,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 composite_over_param(true),
             ]
         },
-        // 6: BF Several
+        // 7: BF Several
         OfxPluginDef {
             id: "com.bloodshotfusion.BFSeveral"
             name: "BF Bloodshot Several"
@@ -496,7 +534,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 composite_over_param(true),
             ]
         },
-        // 7: BF Prompt
+        // 8: BF Prompt
         OfxPluginDef {
             id: "com.bloodshotfusion.BFPrompt"
             name: "BF Bloodshot Prompt"
@@ -531,7 +569,7 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 composite_over_param(true),
             ]
         },
-        // 8: BF Camera Settings
+        // 9: BF Camera Settings
         OfxPluginDef {
             id: "com.bloodshotfusion.BFCameraSettings"
             name: "BF Bloodshot Camera Settings"

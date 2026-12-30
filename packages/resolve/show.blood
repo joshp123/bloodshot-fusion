@@ -238,6 +238,8 @@ pub struct PicturePlacement {
     pub pan_y: Option<Cue> = .None
     pub push_in_target: str = ""
     pub push_in_stops: Vec<Cue> = []
+    pub title: str = ""
+    pub credit: str = ""
     pub highlight_phrase: str = ""
     pub highlight_stops: Vec<Cue> = []
     pub highlight_color: Option<ui.Color> = .None
@@ -310,6 +312,7 @@ pub struct ChartPlacement {
     pub footnote: str = ""
     pub unit: str = ""
     pub bars: Vec<design.Bar>
+    pub ring_range: str = ""
     /// 0 = Horizontal bars, 1 = Vertical columns
     pub orientation: i32 = 1i32
     pub lower_is_better: bool = false
@@ -328,6 +331,27 @@ pub struct ChartPlacement {
     pub pos_y: Option<f32> = .None
     pub reveal: Option<Cue> = .None
     pub focus: Option<Cue> = .None
+    pub drift: i32 = 0i32
+    pub drift_amount: f32 = 0.07
+}
+
+pub struct PassagePlacement {
+    pub id: str
+    pub name: str = ""
+    pub at: At
+    pub seconds: f64 = 8.0
+    pub track: u32 = 2u32
+    pub quote_text: str
+    pub source_title: str = ""
+    pub author: str = ""
+    pub highlight_phrase: str = ""
+    pub highlight: Option<Cue> = .None
+    pub scroll: Option<Cue> = .None
+    pub box_width: f32 = 0.0
+    pub text_size: f32 = 42.0
+    pub max_height: f32 = 0.0
+    pub pos_x: Option<f32> = .None
+    pub pos_y: Option<f32> = .None
 }
 
 pub struct SpeakerPlacement {
@@ -926,6 +950,8 @@ pub fn Show.picture(mut show: Show, pp: PicturePlacement) fails { bloodshot.Erro
         j_num("InputPosY", py.to_f64()),
         j_num("InputCorners", show.look.card.corners.to_f64()),
         j_str("InputPushInTarget", pp.push_in_target),
+        j_str("InputTitle", pp.title),
+        j_str("InputCredit", pp.credit),
         j_str("InputHighlightPhrase", pp.highlight_phrase),
         j_str("InputHighlightColor", design.format_hex_color(pp.highlight_color ?? show.look.palette.highlight)),
         j_bool("InputHighlightOn", hl_on),
@@ -996,6 +1022,7 @@ pub fn Show.chart(mut show: Show, cp: ChartPlacement) fails { bloodshot.Error } 
         j_str("InputFootnote", cp.footnote),
         j_str("InputUnit", cp.unit),
         j_str("InputDataSpec", design.encode_bars(cp.bars)),
+        j_str("InputRingRange", cp.ring_range),
         j_int("InputOrientation", cp.orientation),
         j_bool("InputLowerIsBetter", cp.lower_is_better),
         j_str("InputHighlightBars", cp.highlight_bars),
@@ -1015,6 +1042,8 @@ pub fn Show.chart(mut show: Show, cp: ChartPlacement) fails { bloodshot.Error } 
         j_str("InputInkColor", design.format_hex_color(show.look.palette.ink)),
         j_str("InputAccentColor", design.format_hex_color(show.look.palette.accent)),
         j_str("InputHighlightColor", design.format_hex_color(show.look.palette.highlight)),
+        j_int("InputDrift", cp.drift),
+        j_num("InputDriftAmount", cp.drift_amount.to_f64()),
     ])
 
     let splines: Vec<PlannedSpline> = []
@@ -1029,6 +1058,55 @@ pub fn Show.chart(mut show: Show, cp: ChartPlacement) fails { bloodshot.Error } 
         generator: "BF Chart"
         group_name: "BFChart"
         track: cp.track
+        at_frame: at_f
+        after_id
+        duration_frames: dur_f
+        inputs_json: inputs
+        splines_json: encode_splines(splines)
+    })
+}
+
+pub fn Show.passage(mut show: Show, pp: PassagePlacement) fails { bloodshot.Error } {
+    let (at_f, after_id) = show.resolve_at(pp.at)?
+    let dur_f = show.sec_to_frames(pp.seconds)
+    let end_f = at_f + dur_f
+    if end_f > show.total_frames { show.total_frames = end_f }
+    show.clip_ends.insert(pp.id.clone(), end_f)
+
+    let bw = if pp.box_width > 0.0 { pp.box_width } else { show.look.card.box_width }
+    let mh = if pp.max_height > 0.0 { pp.max_height } else { show.look.card.max_height }
+    let px = pp.pos_x ?? show.look.card.pos_x
+    let py = pp.pos_y ?? show.look.card.pos_y
+
+    let inputs = json_obj([
+        j_str("InputFontsDir", show.look.fonts_dir),
+        j_str("InputDisplayFont", show.look.display_font),
+        j_str("InputQuoteText", pp.quote_text),
+        j_str("InputSourceTitle", pp.source_title),
+        j_str("InputAuthor", pp.author),
+        j_str("InputHighlightPhrase", pp.highlight_phrase),
+        j_num("InputBoxWidth", bw.to_f64()),
+        j_num("InputTextSize", pp.text_size.to_f64()),
+        j_num("InputMaxHeight", mh.to_f64()),
+        j_num("InputPosX", px.to_f64()),
+        j_num("InputPosY", py.to_f64()),
+        j_num("InputCorners", show.look.card.corners.to_f64()),
+        j_str("InputPaperColor", design.format_hex_color(show.look.editorial_paper)),
+        j_str("InputInkColor", design.format_hex_color(show.look.palette.ink)),
+        j_str("InputAccentColor", design.format_hex_color(show.look.palette.accent)),
+        j_str("InputHighlightColor", design.format_hex_color(show.look.palette.highlight)),
+    ])
+
+    let splines: Vec<PlannedSpline> = []
+    if pp.highlight is .Some(c) { splines.push(PlannedSpline { input_name: "InputHighlightProgress", keys: cue_to_keys(c, show.fps, dur_f) }) }
+    if pp.scroll is .Some(c) { splines.push(PlannedSpline { input_name: "InputScroll", keys: cue_to_keys(c, show.fps, dur_f) }) }
+
+    show.generators.push(PlannedGenerator {
+        id: pp.id.clone()
+        name: if pp.name.is_empty() { if pp.source_title.is_empty() { pp.id.clone() } else { pp.source_title.clone() } } else { pp.name.clone() }
+        generator: "BF Passage"
+        group_name: "BFPassage"
+        track: pp.track
         at_frame: at_f
         after_id
         duration_frames: dur_f

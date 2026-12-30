@@ -7,13 +7,14 @@
 /// - Bar-anchored curved arrow callout (`arrow_label`, `arrow_target`, `arrow_progress`)
 ///
 /// Inline `data_spec` format (directly editable in Resolve's Inspector):
-///   "Label[|Sublabel]:Value[:focus][:#RRGGBB];Label2:Value2;..."
+///   "Label[|Sublabel]:Value[:focus][:Verdict][:#RRGGBB];Label2:Value2;..."
 namespace design
 
 pub struct Bar {
     pub label: str
     pub value: f32
     pub focus: bool = false
+    pub verdict: str = ""
     pub color: Option<ui.Color> = .None
 }
 
@@ -38,7 +39,9 @@ pub fn encode_bars(bars: Vec<Bar>) -> str {
             .None => ""
         }
         if !c_s.is_empty() {
-            entries.push("${b.label}:$v_s:$f_s:$c_s")
+            entries.push("${b.label}:$v_s:$f_s:${b.verdict}:$c_s")
+        } else if !b.verdict.is_empty() {
+            entries.push("${b.label}:$v_s:$f_s:${b.verdict}")
         } else if b.focus {
             entries.push("${b.label}:$v_s:focus")
         } else {
@@ -52,6 +55,7 @@ pub struct ChartRow {
     pub label: str
     pub value: f32
     pub focus: bool
+    pub verdict: str
     pub custom_color: Option<ui.Color> = .None
     pub label_h: str = ""
     pub label_primary: str = ""
@@ -62,6 +66,8 @@ pub struct ChartRow {
     pub label_w_v: f32 = 0.0
     pub primary_w: f32 = 0.0
     pub secondary_w: f32 = 0.0
+    pub verdict_w_h: f32 = 0.0
+    pub verdict_w_v: f32 = 0.0
     pub val_w_max: f32 = 0.0
     pub val_w_40: f32 = 0.0
 }
@@ -159,20 +165,22 @@ pub fn ChartCard.layout(cc: ChartCard) -> ReadyChart needs { bloodshot.TextHost 
         let primary_w = if label_primary.is_empty() { 0.0 } else { bloodshot.exact_advance(label_primary, 30.0, DISPLAY_FONT) }
         let secondary_w = if label_secondary.is_empty() { 0.0 } else { bloodshot.exact_advance(label_secondary, 21.0, DISPLAY_FONT) }
         let lw_h = bloodshot.exact_advance(label_h, 30.0, DISPLAY_FONT)
+        let vw_h = if r.verdict.is_empty() { 0.0 } else { bloodshot.exact_advance(r.verdict, 20.0, DISPLAY_FONT) }
+        let vw_v = if r.verdict.is_empty() { 0.0 } else { bloodshot.exact_advance(r.verdict, 18.0, DISPLAY_FONT) }
         let val_s = format_val_for(r.value, r.value, cc.unit)
         let val_w_max = bloodshot.exact_advance(val_s, 28.0, DISPLAY_FONT)
         let val_w_40 = bloodshot.exact_advance(val_s, 40.0, DISPLAY_FONT)
-        let row_right = 20.0 + val_w_max + 8.0
+        let row_right = 20.0 + val_w_max + if vw_h > 0.0 { 22.0 + vw_h + 28.0 } else { 8.0 }
         max_lbl_w_h = std.num.max<f32>(max_lbl_w_h, lw_h)
         max_right_w_h = std.num.max<f32>(max_right_w_h, row_right)
         rows.push(ChartRow {
-            label: r.label.clone(), value: r.value, focus: r.focus,
+            label: r.label.clone(), value: r.value, focus: r.focus, verdict: r.verdict.clone(),
             custom_color: r.custom_color,
             label_h, label_primary, label_secondary,
             label_v_lines: v_lines, label_v_ws: v_ws,
             label_w_h: lw_h, label_w_v: max_vw,
             primary_w, secondary_w,
-            val_w_max, val_w_40,
+            verdict_w_h: vw_h, verdict_w_v: vw_v, val_w_max, val_w_40,
         })
     }
 
@@ -279,7 +287,9 @@ pub struct ChartCard {
     pub axis_note: str = ""
     pub footnote: str = ""
     pub unit: str = ""
-    pub data_spec: str = "Alpha:42;Beta:68;Gamma:94:focus;Delta:57"
+    pub data_spec: str = "Alpha:42;Beta:68;Gamma:94:focus:Fastest;Delta:57"
+    /// Optional 0-based inclusive bar index range to circle with a callout ring (off by default).
+    pub ring_range: str = ""
     /// 0 = Horizontal bars, 1 = Vertical columns
     pub orientation: i32 = 0i32
     /// Show bold top-right `LOWER IS BETTER` direction badge.
@@ -322,6 +332,7 @@ pub fn parse_chart_controls(mut p: bloodshot.FilmParams) -> ChartCard fails { bl
         footnote: param_str(pdef, mut p, "footnote")?
         unit: param_str(pdef, mut p, "unit")?
         data_spec: param_str(pdef, mut p, "data_spec")?
+        ring_range: param_str(pdef, mut p, "ring_range")?
         orientation: param_choice_i32(pdef, mut p, "orientation")?
         lower_is_better: param_bool(pdef, mut p, "lower_is_better")?
         highlight_bars: param_str(pdef, mut p, "highlight_bars")?
@@ -349,6 +360,17 @@ pub fn parse_chart_controls(mut p: bloodshot.FilmParams) -> ChartCard fails { bl
     }
 }
 
+priv fn parse_ring_range(spec: str, n: u64) -> Option<(u64, u64)> {
+    let s = spec.trim()
+    if s.is_empty() || n == 0 { return .None }
+    let parts = s.split("..")
+    if parts.len() != 2 { return .None }
+    let lo = std.num.parse_i64(parts[0].trim()) ?? -1
+    let hi = std.num.parse_i64(parts[1].trim()) ?? -1
+    if lo < 0 || hi < lo || hi.to_u64() >= n { return .None }
+    .Some((lo.to_u64(), hi.to_u64()))
+}
+
 priv fn parse_rows(spec: str) -> Vec<ChartRow> {
     let rows: Vec<ChartRow> = []
     for entry in spec.split(";") {
@@ -359,14 +381,9 @@ priv fn parse_rows(spec: str) -> Vec<ChartRow> {
         let label = parts[0].trim().clone()
         let val_f64 = std.num.parse_f64(parts[1].trim()) ?? 0.0
         let is_focus = parts.len() >= 3 && (parts[2].trim() == "focus" || parts[2].trim() == "1" || parts[2].trim() == "true")
-        let custom_color: Option<ui.Color> = if parts.len() >= 5 {
-            parse_hex_color(parts[4])
-        } else if parts.len() >= 4 {
-            parse_hex_color(parts[3])
-        } else {
-            .None
-        }
-        rows.push(ChartRow { label, value: std.num.max<f32>(0.0, val_f64.to_f32()), focus: is_focus, custom_color })
+        let verdict = if parts.len() >= 4 { parts[3].trim().clone() } else { "" }
+        let custom_color: Option<ui.Color> = if parts.len() >= 5 { parse_hex_color(parts[4]) } else { .None }
+        rows.push(ChartRow { label, value: std.num.max<f32>(0.0, val_f64.to_f32()), focus: is_focus, verdict, custom_color })
     }
     rows
 }
@@ -564,6 +581,35 @@ pub fn ReadyChart.draw(
                     arrow_tip_y = row_y + bar_h * 0.5
                     have_arrow_bar = true
                 }
+                if !r.verdict.is_empty() && grow > 0.98 && focus_e > 0.02 {
+                    let vp = focus_e
+                    let vw = r.verdict_w_h + 24.0
+                    let vh: f32 = 34.0
+                    let vx = std.num.min<f32>(val_x + r.val_w_max + 18.0, card.x + card.w - pad_x - vw)
+                    let vy = row_y + (bar_h - vh) * 0.5
+                    let _ = bloodshot.draw_pill(mut v, "vp-$i", ui.Rect.new(vx, vy, vw, vh), bloodshot.PillSpec {
+                        fill: ui.Color { a: vp, ..pal.highlight }
+                    })
+                    bloodshot.draw_text(mut v, mut stage, "vt-$i", r.verdict, bloodshot.TextSpec {
+                        x: vx + 12.0
+                        y: vy + 6.0
+                        size_pt: 20.0
+                        face: DISPLAY_FONT
+                        ink: ui.Color { a: vp, ..contrasting_ink(pal.highlight) }
+                    })
+                }
+            }
+
+            if parse_ring_range(cc.ring_range, n) is .Some((r0, r1)) && cc.reveal > 0.75 {
+                let y0 = plot_top + r0.to_f32() * row_step + 2.0
+                let y1 = plot_top + (r1 + 1).to_f32() * row_step - 2.0
+                let ring_r = ui.Rect.new(card.x + pad_x - 14.0, y0, card.w - 2.0 * pad_x + 28.0, std.num.max<f32>(24.0, y1 - y0))
+                let _ = bloodshot.draw_panel(mut v, "ch-ring-h", ring_r, bloodshot.PanelSpec {
+                    radius: std.num.min<f32>(26.0, ring_r.h * 0.35)
+                    fill: ui.Color { a: 0.08, ..pal.highlight }
+                    border: pal.highlight
+                    border_w: 5.0
+                })
             }
         } else {
             // Clean vertical column layout:
@@ -685,12 +731,52 @@ pub fn ReadyChart.draw(
                     arrow_tip_y = col_y - val_pt * 0.48
                     have_arrow_bar = true
                 }
+
+                // Optional verdict pill (only rendered if caller explicitly supplied verdict text).
+                if !r.verdict.is_empty() && gi > 0.98 && focus_e > 0.02 && kk < 0.1 {
+                    let vp = focus_e * (1.0 - kk * 10.0)
+                    if vp > 0.02 {
+                        let pw = r.verdict_w_v + 20.0
+                        let ph: f32 = 30.0
+                        let px = col_cx - pw * 0.5
+                        let py = val_y - ph - 8.0
+                        let _ = bloodshot.draw_pill(mut v, "cvp-$i", ui.Rect.new(px, py, pw, ph), bloodshot.PillSpec {
+                            fill: ui.Color { a: vp, ..pal.highlight }
+                        })
+                        bloodshot.draw_text(mut v, mut stage, "cvt-$i", r.verdict, bloodshot.TextSpec {
+                            x: px + 10.0
+                            y: py + 5.0
+                            size_pt: 18.0
+                            face: DISPLAY_FONT
+                            ink: ui.Color { a: vp, ..contrasting_ink(pal.highlight) }
+                        })
+                    }
+                }
             }
 
             // Crisp 5px dark baseline drawn right over the bar bases.
             let _ = bloodshot.draw_panel(mut v, "axis", ui.Rect.new(card.x + pad_x, base_y, card.w - 2.0 * pad_x, 5.0), bloodshot.PanelSpec {
                 fill: pal.ink
             })
+
+            // Optional callout ring (only drawn when `ring_range` is explicitly populated).
+            if parse_ring_range(cc.ring_range, n) is .Some((r0, r1)) && cc.reveal > 0.75 && kk < 0.1 {
+                let x0 = plot_left + r0.to_f32() * slot_w + 4.0
+                let x1 = plot_left + (r1 + 1).to_f32() * slot_w - 4.0
+                let max_grp: f32 = 0.0
+                for k in r0..(r1 + 1) {
+                    max_grp = std.num.max<f32>(max_grp, rows[k].value)
+                }
+                let top_y = base_y - col_max_h * (max_grp / max_val) - 52.0
+                let ring_h = (base_y + 72.0) - top_y
+                let ring_r = ui.Rect.new(x0, top_y, x1 - x0, ring_h)
+                let _ = bloodshot.draw_panel(mut v, "ch-ring-v", ring_r, bloodshot.PanelSpec {
+                    radius: 24.0
+                    fill: ui.Color { a: 0.08, ..pal.highlight }
+                    border: pal.highlight
+                    border_w: 5.0
+                })
+            }
         }
     }
 

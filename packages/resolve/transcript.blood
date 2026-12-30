@@ -227,7 +227,7 @@ pub fn Transcript.find_phrase(
 }
 
 priv fn is_word_char(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 46u8
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
 }
 
 priv fn ascii_lower_str(s: str) -> str {
@@ -346,8 +346,19 @@ pub fn british_spellings() -> Map<str, str> {
     m
 }
 
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
 /// True when `word` is a spoken cut-off false start (e.g. `"hallu-"` before `"hallucination"`,
-/// `"wri—"` before `"wrist"`, or any trailing ASCII hyphen fragment like `"im-"` / `"be-"`).
+/// `"wri—"` before `"wrist"`, `"crea—"` before `"well,"`, `"2020—"` before `"27"`, or any trailing
+/// ASCII hyphen fragment like `"im-"` / `"be-"`). Preserves parenthetical em-dash clauses like
+/// `"the graph— and Claude will find this for us—"`.
 priv fn is_false_start_token(word: str, next_word: str) -> bool {
     let w = word.trim()
     if w.is_empty() { return false }
@@ -355,8 +366,10 @@ priv fn is_false_start_token(word: str, next_word: str) -> bool {
     if w.ends_with("—") {
         let stem = norm_word(w)
         let next_n = norm_word(next_word)
-        if stem.is_empty() { return true }
-        if !next_n.is_empty() && next_n.starts_with(stem) { return true }
+        if stem.is_empty() || next_n.is_empty() { return true }
+        if next_n.starts_with(stem) { return true }
+        if is_all_digits(stem) && is_all_digits(next_n) { return true }
+        if next_n == "well" || next_n == "like" || next_n == "no" || next_n == "not" { return true }
     }
     false
 }
@@ -717,6 +730,16 @@ pub fn Transcript.generate_captions(t: Transcript, opts: CaptionOptions = Captio
             {
                 for ln in c.lines { compact[li].lines.push(ln.clone()) }
                 compact[li].end_s = std.num.max<f64>(compact[li].end_s, c.end_s)
+                continue
+            }
+            // Drop short cross-speaker crosstalk completely contained inside an already-full 2-line cue
+            // so it never chops the main speaker's sentence down to a <0.4s flash.
+            if !same_sp
+                && cur_w <= 3
+                && c.start_s >= compact[li].start_s
+                && c.end_s <= compact[li].end_s + 0.15
+                && compact[li].lines.len() >= opts.max_lines
+            {
                 continue
             }
             // Pair rapid cross-speaker exchanges (or near-simultaneous turns) as dual-speaker

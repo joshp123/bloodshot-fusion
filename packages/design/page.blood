@@ -103,7 +103,8 @@ pub fn PageCard.layout(pc: PageCard, mips: tweet.MipSet) -> ReadyPage needs { tw
     let cx = FRAME_W * 0.5 + pc.pos_x
     let cy = FRAME_H * 0.5 + pc.pos_y
     let card_rect = ui.Rect.new(cx - pc.box_width * 0.5, cy - card_h * 0.5, pc.box_width, card_h)
-    let scroll_range_pt = std.num.max<f32>(0.0, img_draw_h - card_h)
+    let base_scroll_range_pt = std.num.max<f32>(0.0, img_draw_h - card_h)
+    let scroll_range_pt = base_scroll_range_pt
 
     let sc_places = tweet.parse_place_list(pc.scroll_target)
     let hl_places = tweet.parse_place_list(pc.highlight_phrase)
@@ -113,25 +114,35 @@ pub fn PageCard.layout(pc: PageCard, mips: tweet.MipSet) -> ReadyPage needs { tw
     if (!sc_places.is_empty() || !hl_places.is_empty()) && !pc.page_image.is_empty() {
         let doc = (try tweet.ocr_image(pc.page_image)).ok() ?? tweet.OcrDoc { lines: [] }
 
+        // First resolve target scroll offsets in logical pt. Allow overscrolling past the bottom of
+        // the screenshot (revealing clean paper below, matching approved jobs.mp4) when a final
+        // section sits near the bottom edge so consecutive bottom sections still visibly scroll up.
+        let raw_tops: Vec<f32> = []
+        let max_top_pt = base_scroll_range_pt
         for pl in sc_places {
-            if scroll_range_pt <= 0.5 {
-                scroll_stops.push(0.0)
-                continue
-            }
-            match pl {
-                .Top | .Undecided => scroll_stops.push(0.0)
-                .Bottom => scroll_stops.push(1.0)
+            let t_pt: f32 = match pl {
+                .Top | .Undecided => 0.0
+                .Bottom => base_scroll_range_pt
                 _ => {
                     let boxes = locate_page_place(doc, pl)
                     if tweet.ocr_union_box(boxes) is .Some(u) {
-                        // Vertically center the target section/passage inside the page card window.
                         let target_cy_pt = (u.y + u.h * 0.5) * img_draw_h
-                        let top_pt = std.num.clamp<f32>(target_cy_pt - card_h * 0.5, 0.0, scroll_range_pt)
-                        scroll_stops.push(top_pt / scroll_range_pt)
+                        let max_overscroll = std.num.max<f32>(base_scroll_range_pt, img_draw_h - card_h * 0.35)
+                        std.num.clamp<f32>(target_cy_pt - card_h * 0.42, 0.0, max_overscroll)
                     } else {
-                        scroll_stops.push(0.0)
+                        0.0
                     }
                 }
+            }
+            if t_pt > max_top_pt { max_top_pt = t_pt }
+            raw_tops.push(t_pt)
+        }
+        scroll_range_pt = max_top_pt
+        for t_pt in raw_tops {
+            if scroll_range_pt <= 0.5 {
+                scroll_stops.push(0.0)
+            } else {
+                scroll_stops.push(std.num.clamp<f32>(t_pt / scroll_range_pt, 0.0, 1.0))
             }
         }
 
@@ -198,14 +209,14 @@ pub fn ReadyPage.draw(
     let raw_blur = -(pc.scroll_vel * vel_slope) * rp.scroll_range_pt * px_scale * 0.28
     let blur_px = std.num.clamp<f32>(raw_blur, -26.0, 26.0)
 
-    // Layer 1: Rounded page image + exact RoundedBox mask + optional scroll blur + soft drop shadow (zero white corners).
+    // Layer 1: Rounded page paper + page image + exact RoundedBox mask + optional scroll blur + soft drop shadow.
+    // Paper fills the card behind the image so overscrolling near the bottom of an article shows clean empty page below.
     stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
     stage.bleed_begin(v)
+    let _ = bloodshot.draw_panel(mut v, "page-paper", card, bloodshot.PanelSpec { fill: pal.paper })
     if rp.mips.full > 0u32 {
         let slot = select_mip(rp.mips, img_rect.w, px_scale)
         stage.image(slot, img_rect, 1.0)
-    } else {
-        let _ = bloodshot.draw_panel(mut v, "page-fallback", card, bloodshot.PanelSpec { fill: pal.paper })
     }
     stage.bleed_end(v)
     if blur_px.abs() >= 0.5 {
