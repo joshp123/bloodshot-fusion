@@ -72,6 +72,8 @@ pub struct Put {
     pub drift: Drift = .Still
     pub offset_x: f32 = 0.0
     pub offset_y: f32 = 0.0
+    pub box_width: f32 = 0.0
+    pub full_bleed: bool = false
 }
 
 pub enum Thing {
@@ -822,6 +824,9 @@ priv fn Moment.place_thing(
                 at
                 seconds: dur_s
                 track: target_track
+                box_width: put.box_width
+                pos_x: if put.offset_x != 0.0 { .Some(put.offset_x) } else { .None }
+                pos_y: if put.offset_y != 0.0 { .Some(m.ep.show.look.card.pos_y + put.offset_y) } else { .None }
                 backdrop
                 include_quoted_tweet: look.quoted_tweet
                 full_quote: true
@@ -892,7 +897,7 @@ priv fn Moment.place_thing(
         .Clip { name } => {
             let path = m.ep.assets.clips.lookup(name) ?? fail bloodshot.err(.InvalidInput, "[${m.label}]: unknown clip '$name'")
             if put.over == .Dots {
-                // Over the show dots: render as a rounded framed live video card above captions.
+                // Over the show dots: render as a rounded framed live video card (or full-bleed if pre-composited).
                 m.ep.show.picture(PicturePlacement {
                     id: id.clone()
                     name: name.clone()
@@ -900,7 +905,8 @@ priv fn Moment.place_thing(
                     at
                     seconds: dur_s
                     track: target_track
-                    box_width: 1500.0
+                    fit_mode: if put.full_bleed { 1i32 } else { 0i32 }
+                    box_width: if put.box_width > 0.0 { put.box_width } else { 1500.0 }
                     max_height: 790.0
                     pos_y: .Some(-99.0)
                     drift: drift_i
