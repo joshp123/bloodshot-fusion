@@ -280,3 +280,229 @@ uint64_t bf_tweet_ensure_mip(
         return n;
     }
 }
+
+static inline float cb_luma(const uint8_t *px) {
+    return (0.2126f * px[0] + 0.7152f * px[1] + 0.0722f * px[2]) * (1.0f / 255.0f);
+}
+
+static inline float cb_chroma(const uint8_t *px) {
+    uint8_t hi = px[0] > px[1] ? (px[0] > px[2] ? px[0] : px[2]) : (px[1] > px[2] ? px[1] : px[2]);
+    uint8_t lo = px[0] < px[1] ? (px[0] < px[2] ? px[0] : px[2]) : (px[1] < px[2] ? px[1] : px[2]);
+    return (float)(hi - lo) * (1.0f / 255.0f);
+}
+
+static inline bool cb_is_light_margin_px(const uint8_t *px) {
+    // Pure white outer margin or neutral grey drop shadow (macOS window captures on white can drop
+    // to ~#AEAEAE / luma 0.68 immediately under the window bottom edge with near-zero chroma).
+    if (px[3] < 20) return true;
+    return cb_luma(px) > 0.60f && cb_chroma(px) < 0.06f;
+}
+
+static inline bool cb_is_alpha_margin_px(const uint8_t *px) {
+    return px[3] < 140;
+}
+
+// Detects an empty outer margin (transparent window shadow or uniform white surround around a framed
+// window/picture) and writes normalized [x0, y0, x1, y1] into `out_rect` (len >= 4).
+// Returns 1 if a real outer margin was trimmed, 0 if the image should remain full-bleed (0,0,1,1).
+uint64_t bf_tweet_content_bounds(
+    const uint8_t *path_ptr,
+    uint64_t path_len,
+    float *out_rect,
+    uint64_t out_len
+) {
+    if (!out_rect || out_len < 4) return 0;
+    out_rect[0] = 0.0f;
+    out_rect[1] = 0.0f;
+    out_rect[2] = 1.0f;
+    out_rect[3] = 1.0f;
+    if (!path_ptr || path_len == 0) return 0;
+
+    @autoreleasepool {
+        NSString *srcPath = [[NSString alloc] initWithBytes:path_ptr length:(NSUInteger)path_len encoding:NSUTF8StringEncoding];
+        if (!srcPath) return 0;
+
+        NSURL *srcUrl = [NSURL fileURLWithPath:srcPath];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)srcUrl, NULL);
+        if (!src) return 0;
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+        uint32_t orient = [props[(NSString *)kCGImagePropertyOrientation] unsignedIntValue];
+        if (orient < 1 || orient > 8) orient = 1;
+        CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (!cg) return 0;
+
+        const size_t rawW = CGImageGetWidth(cg);
+        const size_t rawH = CGImageGetHeight(cg);
+        const size_t fullW = (orient >= 5 && orient <= 8) ? rawH : rawW;
+        const size_t fullH = (orient >= 5 && orient <= 8) ? rawW : rawH;
+        if (fullW < 64 || fullH < 64) {
+            CGImageRelease(cg);
+            return 0;
+        }
+
+        // Downsample to at most 512px on the longest edge for fast, sub-millisecond border analysis.
+        const size_t maxDim = 512;
+        size_t sw = fullW, sh = fullH;
+        if (fullW > maxDim || fullH > maxDim) {
+            if (fullW >= fullH) {
+                sw = maxDim;
+                sh = (size_t)llround((double)fullH * (double)maxDim / (double)fullW);
+            } else {
+                sh = maxDim;
+                sw = (size_t)llround((double)fullW * (double)maxDim / (double)fullH);
+            }
+        }
+        if (sw < 32) sw = 32;
+        if (sh < 32) sh = 32;
+
+        uint8_t *rgba = (uint8_t *)calloc(sw * sh, 4);
+        if (!rgba) {
+            CGImageRelease(cg);
+            return 0;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGBitmapInfo bi = (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+        CGContextRef ctx = CGBitmapContextCreate(rgba, sw, sh, 8, sw * 4, cs, bi);
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            free(rgba);
+            CGImageRelease(cg);
+            return 0;
+        }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+        switch (orient) {
+            case 2: CGContextTranslateCTM(ctx, (CGFloat)sw, 0.0); CGContextScaleCTM(ctx, -1.0, 1.0); break;
+            case 3: CGContextTranslateCTM(ctx, (CGFloat)sw, (CGFloat)sh); CGContextRotateCTM(ctx, M_PI); break;
+            case 4: CGContextTranslateCTM(ctx, 0.0, (CGFloat)sh); CGContextScaleCTM(ctx, 1.0, -1.0); break;
+            case 5: CGContextTranslateCTM(ctx, (CGFloat)sw, (CGFloat)sh); CGContextRotateCTM(ctx, M_PI_2); CGContextScaleCTM(ctx, -1.0, 1.0); break;
+            case 6: CGContextTranslateCTM(ctx, 0.0, (CGFloat)sh); CGContextRotateCTM(ctx, -M_PI_2); break;
+            case 7: CGContextTranslateCTM(ctx, (CGFloat)sw, 0.0); CGContextRotateCTM(ctx, M_PI_2); CGContextScaleCTM(ctx, 1.0, -1.0); break;
+            case 8: CGContextTranslateCTM(ctx, 0.0, (CGFloat)sh); CGContextRotateCTM(ctx, M_PI_2); break;
+            default: break;
+        }
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        const CGFloat drawW = (orient >= 5 && orient <= 8) ? (CGFloat)sh : (CGFloat)sw;
+        const CGFloat drawH = (orient >= 5 && orient <= 8) ? (CGFloat)sw : (CGFloat)sh;
+        CGContextDrawImage(ctx, CGRectMake(0, 0, drawW, drawH), cg);
+        CGContextRelease(ctx);
+        CGImageRelease(cg);
+
+        // Inspect all 4 corners to classify empty outer surround:
+        //   Mode 1: transparent outer surround (PNG window capture with shadow)
+        //   Mode 2: uniform near-white outer surround (JPEG/PNG window capture on white paper)
+        const uint8_t *c0 = rgba + (0 * sw + 0) * 4;
+        const uint8_t *c1 = rgba + (0 * sw + (sw - 1)) * 4;
+        const uint8_t *c2 = rgba + ((sh - 1) * sw + 0) * 4;
+        const uint8_t *c3 = rgba + ((sh - 1) * sw + (sw - 1)) * 4;
+
+        bool alpha_mode = (c0[3] < 20 && c1[3] < 20 && c2[3] < 20 && c3[3] < 20);
+        bool white_mode = !alpha_mode &&
+            (c0[3] > 240 && c1[3] > 240 && c2[3] > 240 && c3[3] > 240) &&
+            (cb_luma(c0) > 0.94f && cb_chroma(c0) < 0.04f) &&
+            (cb_luma(c1) > 0.94f && cb_chroma(c1) < 0.04f) &&
+            (cb_luma(c2) > 0.94f && cb_chroma(c2) < 0.04f) &&
+            (cb_luma(c3) > 0.94f && cb_chroma(c3) < 0.04f);
+
+        if (!alpha_mode && !white_mode) {
+            free(rgba);
+            return 0;
+        }
+
+        // Scan inward from each edge while >= 96% of pixels along the row/column are empty margin.
+        size_t y0 = 0, y1 = sh, x0 = 0, x1 = sw;
+        const size_t maxTrimY = sh / 4;
+        const size_t maxTrimX = sw / 4;
+
+        while (y0 < maxTrimY) {
+            size_t nonMargin = 0;
+            for (size_t x = 0; x < sw; x++) {
+                const uint8_t *p = rgba + (y0 * sw + x) * 4;
+                if (!(alpha_mode ? cb_is_alpha_margin_px(p) : cb_is_light_margin_px(p))) nonMargin++;
+            }
+            if (nonMargin * 25 >= sw) break; // >= 4% content pixels
+            y0++;
+        }
+        while (y1 > sh - maxTrimY && y1 > y0 + 16) {
+            size_t nonMargin = 0;
+            const size_t ry = y1 - 1;
+            for (size_t x = 0; x < sw; x++) {
+                const uint8_t *p = rgba + (ry * sw + x) * 4;
+                if (!(alpha_mode ? cb_is_alpha_margin_px(p) : cb_is_light_margin_px(p))) nonMargin++;
+            }
+            if (nonMargin * 25 >= sw) break;
+            y1--;
+        }
+        while (x0 < maxTrimX) {
+            size_t nonMargin = 0;
+            for (size_t y = y0; y < y1; y++) {
+                const uint8_t *p = rgba + (y * sw + x0) * 4;
+                if (!(alpha_mode ? cb_is_alpha_margin_px(p) : cb_is_light_margin_px(p))) nonMargin++;
+            }
+            if (nonMargin * 25 >= (y1 - y0)) break;
+            x0++;
+        }
+        while (x1 > sw - maxTrimX && x1 > x0 + 16) {
+            size_t nonMargin = 0;
+            const size_t rx = x1 - 1;
+            for (size_t y = y0; y < y1; y++) {
+                const uint8_t *p = rgba + (y * sw + rx) * 4;
+                if (!(alpha_mode ? cb_is_alpha_margin_px(p) : cb_is_light_margin_px(p))) nonMargin++;
+            }
+            if (nonMargin * 25 >= (y1 - y0)) break;
+            x1--;
+        }
+
+        // For white-surround mode, require a real framed boundary (solid window/photo edge, NOT text
+        // sitting directly on white paper) by confirming high content density just inside all 4 edges.
+        bool valid = false;
+        const size_t bw = (x1 > x0) ? (x1 - x0) : 0;
+        const size_t bh = (y1 > y0) ? (y1 - y0) : 0;
+        const bool meaningful_trim = (x0 >= sw / 60 || (sw - x1) >= sw / 60 || y0 >= sh / 60 || (sh - y1) >= sh / 60);
+        if (meaningful_trim && bw * 10 >= sw * 5 && bh * 10 >= sh * 5) {
+            if (alpha_mode) {
+                valid = true;
+            } else {
+                // Sample a 3-pixel band just inside each trimmed edge across the middle 70% of the span.
+                size_t mx0 = x0 + bw * 15 / 100;
+                size_t mx1 = x1 - bw * 15 / 100;
+                size_t my0 = y0 + bh * 15 / 100;
+                size_t my1 = y1 - bh * 15 / 100;
+                size_t topHits = 0, botHits = 0, leftHits = 0, rightHits = 0;
+                size_t spanX = (mx1 > mx0) ? (mx1 - mx0) : 1;
+                size_t spanY = (my1 > my0) ? (my1 - my0) : 1;
+                for (size_t x = mx0; x < mx1; x++) {
+                    size_t ty = (y0 + 3 < y1) ? (y0 + 3) : y0;
+                    size_t by = (y1 >= y0 + 4) ? (y1 - 4) : (y1 - 1);
+                    if (!cb_is_light_margin_px(rgba + (ty * sw + x) * 4)) topHits++;
+                    if (!cb_is_light_margin_px(rgba + (by * sw + x) * 4)) botHits++;
+                }
+                for (size_t y = my0; y < my1; y++) {
+                    size_t lx = (x0 + 3 < x1) ? (x0 + 3) : x0;
+                    size_t rx = (x1 >= x0 + 4) ? (x1 - 4) : (x1 - 1);
+                    if (!cb_is_light_margin_px(rgba + (y * sw + lx) * 4)) leftHits++;
+                    if (!cb_is_light_margin_px(rgba + (y * sw + rx) * 4)) rightHits++;
+                }
+                if (topHits * 10 >= spanX * 5 && botHits * 10 >= spanX * 5 &&
+                    leftHits * 10 >= spanY * 5 && rightHits * 10 >= spanY * 5) {
+                    valid = true;
+                }
+            }
+        }
+
+        free(rgba);
+        if (!valid) return 0;
+
+        // Inset by 1 downsampled pixel on each trimmed edge to clear any residual anti-aliased fringe.
+        float fx0 = (x0 > 0) ? ((float)(x0 + 1) / (float)sw) : 0.0f;
+        float fy0 = (y0 > 0) ? ((float)(y0 + 1) / (float)sh) : 0.0f;
+        float fx1 = (x1 < sw) ? ((float)(x1 - 1) / (float)sw) : 1.0f;
+        float fy1 = (y1 < sh) ? ((float)(y1 - 1) / (float)sh) : 1.0f;
+        if (fx1 - fx0 < 0.4f || fy1 - fy0 < 0.4f) return 0;
+        out_rect[0] = fx0;
+        out_rect[1] = fy0;
+        out_rect[2] = fx1;
+        out_rect[3] = fy1;
+        return 1;
+    }
+}

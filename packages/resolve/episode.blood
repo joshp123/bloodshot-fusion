@@ -73,13 +73,25 @@ pub struct Put {
     pub offset_x: f32 = 0.0
     pub offset_y: f32 = 0.0
     pub box_width: f32 = 0.0
+    pub text_size: f32 = 0.0
     pub full_bleed: bool = false
     pub min_seconds: f64 = 0.0
 }
 
+pub struct PageCrop {
+    pub from: tweet.PlaceSpec = .Undecided
+    pub to: tweet.PlaceSpec = .Undecided
+}
+
+@derive(Copy)
+pub struct ArrowOptions {
+    pub nudge_x: f32 = 0.0
+    pub nudge_y: f32 = 0.0
+}
+
 pub enum Thing {
     Tweet { name: str, look: TweetLook }
-    Page { name: str }
+    Page { name: str, from: Option<tweet.PlaceSpec>, to: Option<tweet.PlaceSpec> }
     Picture { name: str }
     Clip { name: str }
     Chart { name: str, look: ChartLook }
@@ -89,7 +101,11 @@ pub enum Thing {
 }
 
 pub fn thing_tweet(name: str, look: TweetLook = TweetLook {}) -> Thing { .Tweet { name: name.clone(), look } }
-pub fn thing_page(name: str) -> Thing { .Page { name: name.clone() } }
+pub fn thing_page(name: str, crop: PageCrop = PageCrop {}) -> Thing {
+    let from: Option<tweet.PlaceSpec> = if crop.from is .Undecided { .None } else { .Some(crop.from.clone()) }
+    let to: Option<tweet.PlaceSpec> = if crop.to is .Undecided { .None } else { .Some(crop.to.clone()) }
+    .Page { name: name.clone(), from, to }
+}
 pub fn thing_picture(name: str) -> Thing { .Picture { name: name.clone() } }
 pub fn thing_clip(name: str) -> Thing { .Clip { name: name.clone() } }
 pub fn thing_chart(name: str, look: ChartLook = ChartLook {}) -> Thing { .Chart { name: name.clone(), look } }
@@ -155,13 +171,14 @@ pub struct MoveTiming {
 }
 
 pub enum MoveAction {
+    StartAt { place: tweet.PlaceSpec }
     ScrollTo { place: tweet.PlaceSpec, offset_s: f64, pinned: bool }
     Highlight { place: tweet.PlaceSpec, offset_s: f64, pinned: bool }
     PushIn { place: tweet.PlaceSpec, offset_s: f64, pinned: bool }
     SwapTo { things: Vec<Thing>, offset_s: f64, pinned: bool }
     Grow { offset_s: f64, pinned: bool }
     Keep { bars: Vec<str>, offset_s: f64, pinned: bool }
-    Arrow { label: str, to: tweet.PlaceSpec, offset_s: f64, pinned: bool }
+    Arrow { label: str, to: tweet.PlaceSpec, nudge_x: f32 = 0.0, nudge_y: f32 = 0.0, offset_s: f64, pinned: bool }
     Note { head: str, rest: str, at: AtPos, offset_s: f64, pinned: bool }
 }
 
@@ -199,6 +216,15 @@ priv fn MoveTrack.next_offset(mut t: MoveTrack, dur_s: f64) -> (f64, bool) {
             (start, false)
         }
     }
+}
+
+/// Begin the clip already positioned at `at` (e.g. `.QuotedTweet`) instead of `.Top`.
+pub fn MoveTrack.start_at(mut t: MoveTrack, at: tweet.PlaceSpec) {
+    if at is .Undecided {
+        t.warnings.push("undecided move [${t.block_label}]: skipped start_at(.Undecided) on ${t.thing_label}")
+        return
+    }
+    t.actions.push(.StartAt { place: at.clone() })
 }
 
 pub fn MoveTrack.scroll_to(mut t: MoveTrack, to: tweet.PlaceSpec) {
@@ -245,13 +271,19 @@ pub fn MoveTrack.keep(mut t: MoveTrack, bars: Vec<str>) {
 }
 
 /// Add a label with an explicit curved arrow pointing at `to` (bar, words, or place).
-pub fn MoveTrack.arrow(mut t: MoveTrack, label: str, to: tweet.PlaceSpec) {
+/// Optional `nudge_x`/`nudge_y` (via `ArrowOptions` labeled args) offset the tip from the matched place as fractions of image width/height.
+pub fn MoveTrack.arrow(
+    mut t: MoveTrack,
+    label: str,
+    to: tweet.PlaceSpec,
+    opt: ArrowOptions = ArrowOptions {},
+) {
     if to is .Undecided {
         t.warnings.push("undecided move [${t.block_label}]: skipped arrow(\"$label\", .Undecided) on ${t.thing_label}")
         return
     }
     let (off, pinned) = t.next_offset(t.timing.arrow_duration_s)
-    t.actions.push(.Arrow { label: label.clone(), to: to.clone(), offset_s: off, pinned })
+    t.actions.push(.Arrow { label: label.clone(), to: to.clone(), nudge_x: opt.nudge_x, nudge_y: opt.nudge_y, offset_s: off, pinned })
 }
 
 /// Place a torn-paper note overlay timed to the current moment inside `animate(...)`.
@@ -301,6 +333,8 @@ pub struct PlannedOverlayNote {
 pub struct PlannedOverlayArrow {
     pub label: str
     pub to: tweet.PlaceSpec
+    pub nudge_x: f32 = 0.0
+    pub nudge_y: f32 = 0.0
     pub offset_s: f64
 }
 
@@ -333,7 +367,7 @@ pub struct CompiledMoves {
 
 /// Compile a `MoveTrack`'s ordered / word-pinned actions into Inspector strings and BezierSpline cues.
 pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMoves {
-    let scroll_places: Vec<tweet.PlaceSpec> = [.Top]
+    let start_place: Option<tweet.PlaceSpec> = .None
     let raw_scroll_places: Vec<tweet.PlaceSpec> = []
     let scroll_times: Vec<(f64, f64)> = []
     let hl_places: Vec<tweet.PlaceSpec> = []
@@ -358,9 +392,12 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
 
     for act in actions {
         match act {
+            .StartAt { place } => {
+                used_moves.push("start_at")
+                start_place = .Some(place.clone())
+            }
             .ScrollTo { place, offset_s, .. } => {
                 used_moves.push("scroll_to")
-                scroll_places.push(place.clone())
                 raw_scroll_places.push(place.clone())
                 let end_s = offset_s + timing.scroll_duration_s
                 scroll_times.push((offset_s, end_s))
@@ -414,7 +451,7 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
                 keep_cue = .Some(Cue.glide(offset_s, end_s))
                 if end_s > max_end_s { max_end_s = end_s }
             }
-            .Arrow { label, to, offset_s, .. } => {
+            .Arrow { label, to, nudge_x, nudge_y, offset_s, .. } => {
                 let end_s = offset_s + timing.arrow_duration_s
                 if to is .Bar { name } {
                     used_moves.push("arrow(bar)")
@@ -423,7 +460,7 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
                     chart_arrow = .Some(Cue.glide(offset_s, end_s))
                 } else {
                     used_moves.push("arrow")
-                    overlay_arrows.push(PlannedOverlayArrow { label: label.clone(), to: to.clone(), offset_s })
+                    overlay_arrows.push(PlannedOverlayArrow { label: label.clone(), to: to.clone(), nudge_x, nudge_y, offset_s })
                 }
                 if end_s > max_end_s { max_end_s = end_s }
             }
@@ -436,7 +473,15 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
         }
     }
 
-    let scroll_target = if scroll_times.is_empty() { "" } else { tweet.encode_place_list(scroll_places) }
+    let scroll_places: Vec<tweet.PlaceSpec> = [match start_place { .Some(sp) => sp.clone(), .None => .Top }]
+    for pl in raw_scroll_places { scroll_places.push(pl.clone()) }
+    let scroll_target = if !scroll_times.is_empty() {
+        tweet.encode_place_list(scroll_places)
+    } else if start_place is .Some(sp) {
+        tweet.encode_place(sp)
+    } else {
+        ""
+    }
     let scroll_stops: Vec<Cue> = []
     if !scroll_times.is_empty() {
         let n = scroll_times.len().to_f32()
@@ -622,7 +667,7 @@ priv fn slugify(s: str, max_len: u64 = 24) -> str {
 priv fn thing_tag(thing: Thing) -> (str, str) {
     match thing {
         .Tweet { name, .. } => ("tw", name.clone())
-        .Page { name } => ("pg", name.clone())
+        .Page { name, .. } => ("pg", name.clone())
         .Picture { name } => ("pic", name.clone())
         .Clip { name } => ("clip", name.clone())
         .Chart { name, .. } => ("ch", name.clone())
@@ -642,7 +687,7 @@ priv fn thing_tag(thing: Thing) -> (str, str) {
 priv fn thing_identity(thing: Thing) -> str {
     match thing {
         .Tweet { name, .. } => "tw:$name"
-        .Page { name } => "pg:$name"
+        .Page { name, .. } => "pg:$name"
         .Picture { name } => "pic:$name"
         .Clip { name } => "clip:$name"
         .Chart { name, .. } => "ch:$name"
@@ -657,32 +702,20 @@ priv fn thing_identity(thing: Thing) -> str {
     }
 }
 
-/// Content-addressed clip ID derived from the graphic's own content and targets (never its spoken
-/// cue phrase or global clip counter). Survives cue phrase edits, block insertions, removals, and
-/// reordering; distinguishes repeated pages by target section and `over: .LastThing` overlays by host ID.
+/// Content-addressed clip ID derived from the graphic's own asset identity (never its spoken
+/// cue phrase, global clip counter, or mutable scroll/crop/highlight targets). Survives cue edits,
+/// block insertions/removals, and target changes; repeated clips of one page stay distinct via
+/// per-asset numbering while staying stable as their targets evolve.
 priv fn Moment.stable_id(
     mut m: Moment,
     thing: Thing,
     put: Put,
-    compiled: Option<CompiledMoves>,
+    _compiled: Option<CompiledMoves>,
 ) -> str {
     let (kind, raw_name) = thing_tag(thing)
     let key_parts: Vec<str> = [thing_identity(thing)]
     if put.over == .LastThing && !m.last_in_moment_id.is_empty() {
         key_parts.push("over:${m.last_in_moment_id}")
-    }
-    // Pages repeat the same screenshot across multiple sections (e.g. four jobs in one article),
-    // so include the page's section/scroll target in its ID; other things stay stable even if moves change.
-    if thing is .Page { .. } {
-        if compiled is .Some(cm) {
-            if !cm.scroll_places.is_empty() {
-                key_parts.push("sc:${tweet.encode_place_list(cm.scroll_places)}")
-            } else if !cm.scroll_target.is_empty() {
-                key_parts.push("sc:${cm.scroll_target}")
-            } else if !cm.highlight_phrase.is_empty() {
-                key_parts.push("hl:${cm.highlight_phrase}")
-            }
-        }
     }
     let content_hash = stable_hash_hex6(std.text.join(key_parts, "|"))
     let base = "${kind}.${slugify(raw_name, 28)}.$content_hash"
@@ -711,7 +744,7 @@ priv fn validate_thing_assets(assets: EpisodeAssets, block_label: str, thing: Th
                 fail bloodshot.err(.InvalidInput, "[$block_label]: unknown clip '$name' (not in EpisodeAssets.clips)")
             }
         }
-        .Page { name } => {
+        .Page { name, .. } => {
             if !assets.pages.contains(name) {
                 fail bloodshot.err(.InvalidInput, "[$block_label]: unknown page '$name' (not in EpisodeAssets.pages)")
             }
@@ -911,8 +944,8 @@ priv fn validate_thing_placement(
     if compiled is .Some(cm) {
         for mv in cm.used_moves {
             let ok = match thing {
-                .Tweet { .. } => mv == "scroll_to" || mv == "highlight" || mv == "push_in" || mv == "note"
-                .Page { .. } => mv == "scroll_to" || mv == "highlight" || mv == "note"
+                .Tweet { .. } => mv == "start_at" || mv == "scroll_to" || mv == "highlight" || mv == "push_in" || mv == "arrow" || mv == "note"
+                .Page { .. } => mv == "start_at" || mv == "scroll_to" || mv == "highlight" || mv == "note"
                 .Picture { .. } => mv == "highlight" || mv == "push_in" || mv == "arrow" || mv == "note"
                 .Chart { .. } => mv == "grow" || mv == "highlight(bar)" || mv == "keep" || mv == "arrow(bar)" || mv == "note"
                 .Several { .. } => mv == "swap_to" || mv == "note"
@@ -950,7 +983,7 @@ priv fn thing_to_several_item(assets: EpisodeAssets, block_label: str, t: Thing,
             picture: look.picture != .Off
             counts: look.counts
         }
-        .Page { name } => .Page { path: assets.pages.lookup(name) ?? name.clone() }
+        .Page { name, .. } => .Page { path: assets.pages.lookup(name) ?? name.clone() }
         .Text { head, .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: several() does not support text('$head')")
         .Chart { name, .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: several() does not support chart('$name')")
         .Prompt { .. } => fail bloodshot.err(.InvalidInput, "[$block_label]: several() does not support prompt()")
@@ -1022,8 +1055,23 @@ priv fn Moment.place_thing(
                 .Some(cm) => (cm.scroll_target.clone(), cm.scroll_stops.clone(), cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.push_in_target.clone(), cm.push_in_stops.clone())
                 .None => ("", [], "", [], "", [])
             }
+            let (arw_lbl, arw_tgt, arw_nx, arw_ny, arw_cue): (str, str, f32, f32, Option<Cue>) = match compiled {
+                .Some(cm) => if !cm.overlay_arrows.is_empty() {
+                    let oa = cm.overlay_arrows[0]
+                    (
+                        oa.label.clone(),
+                        tweet.encode_place(oa.to),
+                        oa.nudge_x,
+                        oa.nudge_y,
+                        .Some(Cue.glide(oa.offset_s, oa.offset_s + m.ep.timing.arrow_duration_s)),
+                    )
+                } else {
+                    ("", "", 0.0, 0.0, .None)
+                }
+                .None => ("", "", 0.0, 0.0, .None)
+            }
             let pic_layout: i32 = match look.picture { .Below => 0i32, .Beside => 1i32, .Off => 2i32 }
-            let fit_whole = sc_stops.is_empty() && look.picture != .Beside
+            let fit_whole = sc_stops.is_empty() && sc_target.is_empty() && look.picture != .Beside
             let transition = if put.then && prev_still_up { "BF Scroll Reveal" } else { "" }
             m.ep.show.tweet(TweetPlacement {
                 id: id.clone()
@@ -1033,6 +1081,7 @@ priv fn Moment.place_thing(
                 seconds: dur_s
                 track: target_track
                 box_width: put.box_width
+                text_size: put.text_size
                 pos_x: if put.offset_x != 0.0 { .Some(put.offset_x) } else { .None }
                 pos_y: if put.offset_y != 0.0 { .Some(m.ep.show.look.card.pos_y + put.offset_y) } else { .None }
                 backdrop
@@ -1048,6 +1097,11 @@ priv fn Moment.place_thing(
                 push_in_stops: pi_stops
                 highlight_phrase: hl_phrase
                 highlight_stops: hl_stops
+                arrow_label: arw_lbl
+                arrow_target: arw_tgt
+                arrow: arw_cue
+                arrow_nudge_x: arw_nx
+                arrow_nudge_y: arw_ny
                 drift: drift_i
                 transition
                 enforce_reading_pace: false
@@ -1109,20 +1163,20 @@ priv fn Moment.place_thing(
                 })?
             }
         }
-        .Page { name } => {
+        .Page { name, from, to } => {
             meta_name = name.clone()
             let img = m.ep.assets.pages.lookup(name) ?? fail bloodshot.err(.InvalidInput, "[${m.label}]: unknown page '$name'")
+            let crop_from = match from { .Some(pl) => tweet.encode_place(pl), .None => "" }
+            let crop_to = match to { .Some(pl) => tweet.encode_place(pl), .None => "" }
+            let is_cropped = !crop_from.is_empty() || !crop_to.is_empty()
             let (raw_places, hl_phrase, hl_stops, has_pinned_hl): (Vec<tweet.PlaceSpec>, str, Vec<Cue>, bool) = match compiled {
                 .Some(cm) => (cm.scroll_places.clone(), cm.highlight_phrase.clone(), cm.highlight_stops.clone(), cm.has_pinned_highlight)
                 .None => ([], "", [], false)
             }
             // One independent clip per section so stretching one clip NEVER reveals the next.
-            // When `then: true` chains onto the same page, start at the prior clip's ending section
-            // and glide smoothly into this clip's section at the clip head (0.0s -> 0.8s).
-            // Preserve highlight cues verbatim whenever any highlight is pinned to a spoken phrase
-            // or there are multiple highlights; only place a default 0.8->1.4s wipe for a single
-            // unpinned highlight following a single static/chained section scroll.
-            let same_page_chain = put.then && m.ep.last_page_name == name && m.ep.last_page_place.is_some()
+            // Uncropped `then: true` chains glide from the prior section; cropped pages (`from:`/`to:`)
+            // need no scroll and stay identical in framing across highlights within the same crop.
+            let same_page_chain = !is_cropped && put.then && m.ep.last_page_name == name && m.ep.last_page_place.is_some()
             let sc_target = ""
             let sc_stops: Vec<Cue> = []
             let eff_hl_stops = hl_stops.clone()
@@ -1140,14 +1194,16 @@ priv fn Moment.place_thing(
                         eff_hl_stops = [Cue.glide(0.8, 1.4)]
                     }
                 }
-            } else if raw_places.len() == 1 {
+            } else if !is_cropped && raw_places.len() == 1 {
                 sc_target = tweet.encode_place(raw_places[0])
                 if single_unpinned_hl {
                     eff_hl_stops = [Cue.glide(0.8, 1.4)]
                 }
-            } else if compiled is .Some(cm) {
-                sc_target = cm.scroll_target.clone()
-                sc_stops = cm.scroll_stops.clone()
+            } else if !is_cropped {
+                if compiled is .Some(cm) {
+                    sc_target = cm.scroll_target.clone()
+                    sc_stops = cm.scroll_stops.clone()
+                }
             }
 
             m.ep.show.page(PagePlacement {
@@ -1157,14 +1213,16 @@ priv fn Moment.place_thing(
                 at
                 seconds: dur_s
                 track: target_track
+                crop_from
+                crop_to
                 scroll_target: sc_target
                 scroll_stops: sc_stops
                 highlight_phrase: hl_phrase
                 highlight_stops: eff_hl_stops
                 drift: drift_i
             })?
-            next_page_name = name.clone()
-            next_page_place = ending_place
+            next_page_name = if is_cropped { "" } else { name.clone() }
+            next_page_place = if is_cropped { .None } else { ending_place }
         }
         .Several { things, arrange } => {
             let items: Vec<design.SeveralItemSpec> = []
@@ -1421,34 +1479,37 @@ priv fn Moment.place_thing(
     m.ep.last_page_name = next_page_name
     m.ep.last_page_place = next_page_place
 
-    // Place any child overlay notes (`t.note(...)`, `p.note(...)`) and non-chart arrows (`p.arrow(...)`),
-    // timed relative to THIS clip's timeline start (`tl_s`).
+    // Place any child overlay notes (`t.note(...)`, `p.note(...)`) and non-chart/non-tweet arrows (`p.arrow(...)`),
+    // timed relative to THIS clip's timeline start (`tl_s`). Tweets draw their arrow natively so it tracks `push_in`.
     if compiled is .Some(cm) {
         let host_img = match thing {
             .Picture { name } => m.ep.assets.pictures.lookup(name) ?? ""
             _ => ""
         }
         let ov_track = m.ep.track + 1u32
-        for ai in 0..cm.overlay_arrows.len() {
-            let oa = cm.overlay_arrows[ai]
-            let rem_s = std.num.max<f64>(1.2, dur_s - oa.offset_s)
-            m.ep.show.note(NotePlacement {
-                id: "$id.arw.$ai"
-                name: oa.label.clone()
-                at: At.seconds(tl_s + oa.offset_s)
-                seconds: rem_s
-                track: ov_track
-                text: oa.label.clone()
-                role: 6i32
-                pos_x: -640.0
-                pos_y: -380.0
-                text_size: 50.0
-                target_image: host_img.clone()
-                target_place: tweet.encode_place(oa.to)
-                reveal: .Some(Cue.glide(0.0, 0.35))
-            })?
+        let spawn_overlay_arrows = !(thing is .Tweet { .. })
+        if spawn_overlay_arrows {
+            for ai in 0..cm.overlay_arrows.len() {
+                let oa = cm.overlay_arrows[ai]
+                let rem_s = std.num.max<f64>(1.2, dur_s - oa.offset_s)
+                m.ep.show.note(NotePlacement {
+                    id: "$id.arw.$ai"
+                    name: oa.label.clone()
+                    at: At.seconds(tl_s + oa.offset_s)
+                    seconds: rem_s
+                    track: ov_track
+                    text: oa.label.clone()
+                    role: 6i32
+                    pos_x: -640.0
+                    pos_y: -380.0
+                    text_size: 50.0
+                    target_image: host_img.clone()
+                    target_place: tweet.encode_place(oa.to)
+                    reveal: .Some(Cue.glide(0.0, 0.35))
+                })?
+            }
         }
-        let note_track = if cm.overlay_arrows.is_empty() { ov_track } else { ov_track + 1u32 }
+        let note_track = if !spawn_overlay_arrows || cm.overlay_arrows.is_empty() { ov_track } else { ov_track + 1u32 }
         let note_pos_y: f32 = match thing {
             .Picture { .. } => 170.0
             .Tweet { .. } => 95.0

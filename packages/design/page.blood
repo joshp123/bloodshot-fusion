@@ -19,6 +19,10 @@ pub struct PageCard {
     pub shadow_radius: f32 = 18.0
     /// Horizontal trim in source pixels on each side (e.g. browser gutter crop).
     pub crop_x: f32 = 0.0
+    /// Optional vertical crop range (`PlaceSpec` words/section strings) so only the slice between
+    /// `crop_from` and `crop_to` is shown, with snug paper and consistent scale/padding across crops.
+    pub crop_from: str = ""
+    pub crop_to: str = ""
     /// Normalized scroll `0.0..1.0` (or progress along `scroll_target` stops).
     pub scroll: f32 = 0.0
     pub scroll_vel: f32 = 0.0
@@ -44,6 +48,8 @@ pub fn parse_page_controls(mut p: bloodshot.FilmParams) -> PageCard fails { bloo
         corners: param_f32(pdef, mut p, "corners")?
         shadow_radius: param_f32(pdef, mut p, "shadow_radius")?
         crop_x: param_f32(pdef, mut p, "crop_x")?
+        crop_from: param_str(pdef, mut p, "crop_from")?
+        crop_to: param_str(pdef, mut p, "crop_to")?
         scroll: param_f32(pdef, mut p, "scroll")?
         scroll_vel: param_vel_f32(mut p, "scroll")?
         scroll_target: param_str(pdef, mut p, "scroll_target")?
@@ -74,6 +80,11 @@ pub struct ReadyPage {
     pub img_draw_w: f32
     pub img_draw_h: f32
     pub crop_offset_x: f32
+    pub crop_active: bool = false
+    pub crop_y0: f32 = 0.0
+    pub crop_clip_y0: f32 = 0.0
+    pub crop_clip_y1: f32 = 1.0
+    pub crop_pad_y: f32 = 0.0
     pub scroll_range_pt: f32
     pub scroll_stops: Vec<f32> = []
     pub ocr_highlights: Vec<PageOcrHighlight> = []
@@ -89,6 +100,55 @@ priv fn locate_page_place(doc: tweet.OcrDoc, pl: tweet.PlaceSpec) -> Vec<tweet.O
     }
 }
 
+/// Resolve vertical crop bounds `(raw_y0, raw_y1, clip_y0, clip_y1)` in normalized `[0, 1]` page
+/// height from `crop_from` and `crop_to`, leaving a tiny ascender/descender bleed that stops
+/// safely before neighbouring lines so nothing outside the crop ever peeks into the card padding.
+pub fn resolve_page_crop_bounds(doc: tweet.OcrDoc, crop_from: str, crop_to: str) -> Option<(f32, f32, f32, f32)> {
+    let has_from = !crop_from.trim().is_empty()
+    let has_to = !crop_to.trim().is_empty()
+    if !has_from && !has_to { return .None }
+
+    let raw_y0: f32 = 0.0
+    if has_from {
+        if tweet.parse_place(crop_from) is .Some(pl) {
+            if tweet.ocr_union_box(locate_page_place(doc, pl)) is .Some(u) {
+                raw_y0 = std.num.clamp<f32>(u.y, 0.0, 1.0)
+            }
+        }
+    }
+    let raw_y1: f32 = 1.0
+    if has_to {
+        if tweet.parse_place(crop_to) is .Some(pl) {
+            if tweet.ocr_union_box(locate_page_place(doc, pl)) is .Some(u) {
+                raw_y1 = std.num.clamp<f32>(u.y + u.h, 0.0, 1.0)
+            }
+        }
+    }
+    if raw_y1 <= raw_y0 + 0.005 { return .None }
+
+    let prev_y1: f32 = 0.0
+    let next_y0: f32 = 1.0
+    for ln in doc.lines {
+        let lb = ln.box
+        let ly1 = lb.y + lb.h
+        if ly1 < raw_y0 - 0.001 && ly1 > prev_y1 { prev_y1 = ly1 }
+        if lb.y > raw_y1 + 0.001 && lb.y < next_y0 { next_y0 = lb.y }
+    }
+    let bleed_top = if raw_y0 > 0.001 {
+        std.num.min<f32>(0.003, std.num.max<f32>(0.0, (raw_y0 - prev_y1) * 0.45))
+    } else {
+        0.0
+    }
+    let bleed_bot = if raw_y1 < 0.999 {
+        std.num.min<f32>(0.003, std.num.max<f32>(0.0, (next_y0 - raw_y1) * 0.45))
+    } else {
+        0.0
+    }
+    let clip_y0 = std.num.max<f32>(0.0, raw_y0 - bleed_top)
+    let clip_y1 = std.num.min<f32>(1.0, raw_y1 + bleed_bot)
+    .Some((raw_y0, raw_y1, clip_y0, clip_y1))
+}
+
 pub fn PageCard.layout(pc: PageCard, mips: tweet.MipSet) -> ReadyPage needs { tweet.MipHost } {
     let nat_w = std.num.max<f32>(1.0, mips.native_w)
     let nat_h = std.num.max<f32>(1.0, mips.native_h)
@@ -99,38 +159,73 @@ pub fn PageCard.layout(pc: PageCard, mips: tweet.MipSet) -> ReadyPage needs { tw
     let img_draw_h = nat_h * k
     let crop_offset_x = crop_px * k
 
-    let card_h = std.num.min<f32>(img_draw_h, std.num.max<f32>(180.0, pc.max_height))
+    let sc_places = tweet.parse_place_list(pc.scroll_target)
+    let hl_places = tweet.parse_place_list(pc.highlight_phrase)
+    let want_crop = !pc.crop_from.trim().is_empty() || !pc.crop_to.trim().is_empty()
+    let need_ocr = (!sc_places.is_empty() || !hl_places.is_empty() || want_crop) && !pc.page_image.is_empty()
+    let doc = if need_ocr {
+        (try tweet.ocr_image(pc.page_image)).ok() ?? tweet.OcrDoc { lines: [] }
+    } else {
+        tweet.OcrDoc { lines: [] }
+    }
+
+    let crop_active = false
+    let crop_y0: f32 = 0.0
+    let crop_clip_y0: f32 = 0.0
+    let crop_clip_y1: f32 = 1.0
+    let crop_pad_y: f32 = 0.0
+    let total_content_h = img_draw_h
+    if want_crop {
+        if resolve_page_crop_bounds(doc, pc.crop_from, pc.crop_to) is .Some((ry0, ry1, cy0, cy1)) {
+            crop_active = true
+            crop_y0 = ry0
+            crop_clip_y0 = cy0
+            crop_clip_y1 = cy1
+            // Consistent vertical padding matching natural page side margins across every crop.
+            crop_pad_y = std.num.clamp<f32>(pc.box_width * 0.031, 24.0, 56.0)
+            total_content_h = (ry1 - ry0) * img_draw_h + 2.0 * crop_pad_y
+        }
+    }
+
+    let card_h = std.num.min<f32>(total_content_h, std.num.max<f32>(180.0, pc.max_height))
     let cx = FRAME_W * 0.5 + pc.pos_x
     let cy = FRAME_H * 0.5 + pc.pos_y
     let card_rect = ui.Rect.new(cx - pc.box_width * 0.5, cy - card_h * 0.5, pc.box_width, card_h)
-    let base_scroll_range_pt = std.num.max<f32>(0.0, img_draw_h - card_h)
+    let base_scroll_range_pt = std.num.max<f32>(0.0, total_content_h - card_h)
     let scroll_range_pt = base_scroll_range_pt
 
-    let sc_places = tweet.parse_place_list(pc.scroll_target)
-    let hl_places = tweet.parse_place_list(pc.highlight_phrase)
     let scroll_stops: Vec<f32> = []
     let ocr_highlights: Vec<PageOcrHighlight> = []
 
-    if (!sc_places.is_empty() || !hl_places.is_empty()) && !pc.page_image.is_empty() {
-        let doc = (try tweet.ocr_image(pc.page_image)).ok() ?? tweet.OcrDoc { lines: [] }
-
-        // First resolve target scroll offsets in logical pt. Allow overscrolling past the bottom of
-        // the screenshot (revealing clean paper below, matching approved jobs.mp4) when a final
-        // section sits near the bottom edge so consecutive bottom sections still visibly scroll up.
+    if need_ocr {
+        // Resolve target scroll offsets in logical pt. Inside a snug crop (`base_scroll_range_pt == 0`),
+        // no scroll is needed and the card stays rock-steady across highlights.
         let raw_tops: Vec<f32> = []
         let max_top_pt = base_scroll_range_pt
         for pl in sc_places {
-            let t_pt: f32 = match pl {
-                .Top | .Undecided => 0.0
-                .Bottom => base_scroll_range_pt
-                _ => {
-                    let boxes = locate_page_place(doc, pl)
-                    if tweet.ocr_union_box(boxes) is .Some(u) {
-                        let target_cy_pt = (u.y + u.h * 0.5) * img_draw_h
-                        let max_overscroll = std.num.max<f32>(base_scroll_range_pt, img_draw_h - card_h * 0.35)
-                        std.num.clamp<f32>(target_cy_pt - card_h * 0.42, 0.0, max_overscroll)
-                    } else {
-                        0.0
+            let t_pt: f32 = if crop_active && base_scroll_range_pt <= 0.5 {
+                0.0
+            } else {
+                match pl {
+                    .Top | .Undecided => 0.0
+                    .Bottom => base_scroll_range_pt
+                    _ => {
+                        let boxes = locate_page_place(doc, pl)
+                        if tweet.ocr_union_box(boxes) is .Some(u) {
+                            let target_cy_pt = if crop_active {
+                                crop_pad_y + ((u.y + u.h * 0.5) - crop_y0) * img_draw_h
+                            } else {
+                                (u.y + u.h * 0.5) * img_draw_h
+                            }
+                            let max_overscroll = if crop_active {
+                                base_scroll_range_pt
+                            } else {
+                                std.num.max<f32>(base_scroll_range_pt, img_draw_h - card_h * 0.35)
+                            }
+                            std.num.clamp<f32>(target_cy_pt - card_h * 0.42, 0.0, max_overscroll)
+                        } else {
+                            0.0
+                        }
                     }
                 }
             }
@@ -175,6 +270,11 @@ pub fn PageCard.layout(pc: PageCard, mips: tweet.MipSet) -> ReadyPage needs { tw
         img_draw_w
         img_draw_h
         crop_offset_x
+        crop_active
+        crop_y0
+        crop_clip_y0
+        crop_clip_y1
+        crop_pad_y
         scroll_range_pt
         scroll_stops
         ocr_highlights
@@ -198,7 +298,11 @@ pub fn ReadyPage.draw(
     let draw_w = rp.img_draw_w * drift_s
     let draw_h = rp.img_draw_h * drift_s
     let base_x = card.x - rp.crop_offset_x
-    let base_y = card.y - scroll_pt
+    let base_y = if rp.crop_active {
+        card.y + rp.crop_pad_y - rp.crop_y0 * rp.img_draw_h - scroll_pt
+    } else {
+        card.y - scroll_pt
+    }
     let card_cx = card.x + card.w * 0.5
     let card_cy = card.y + card.h * 0.5
     let img_x = card_cx + (base_x - card_cx) * drift_s
@@ -209,41 +313,88 @@ pub fn ReadyPage.draw(
     let raw_blur = -(pc.scroll_vel * vel_slope) * rp.scroll_range_pt * px_scale * 0.28
     let blur_px = std.num.clamp<f32>(raw_blur, -26.0, 26.0)
 
-    // Layer 1: Rounded page paper + page image + exact RoundedBox mask + optional scroll blur + soft drop shadow.
-    // Paper fills the card behind the image so overscrolling near the bottom of an article shows clean empty page below.
-    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
-    stage.bleed_begin(v)
-    let _ = bloodshot.draw_panel(mut v, "page-paper", card, bloodshot.PanelSpec { fill: pal.paper })
-    if rp.mips.full > 0u32 {
-        let slot = select_mip(rp.mips, img_rect.w, px_scale)
-        stage.image(slot, img_rect, 1.0)
+    if rp.crop_active {
+        // Cropped page: Layer 1 paints clean rounded card paper + soft shadow; Layer 2 draws the
+        // page image clipped strictly to [crop_clip_y0, crop_clip_y1] so nothing outside the crop
+        // can ever peek into the top/bottom card padding.
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+        let _ = bloodshot.draw_panel(mut v, "page-paper", card, bloodshot.PanelSpec {
+            radius: pc.corners
+            fill: pal.paper
+        })
+        if pc.shadow_radius > 0.01 {
+            stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+                radius_px: pc.shadow_radius * px_scale
+                spread_px: 0.0
+                dx_px: 0.0
+                dy_px: 8.0 * px_scale
+                tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.30)
+            }))
+        }
+        stage.layer_end(v)
+
+        let band_top = std.num.max<f32>(card.y, img_rect.y + rp.crop_clip_y0 * img_rect.h)
+        let band_bot = std.num.min<f32>(card.y + card.h, img_rect.y + rp.crop_clip_y1 * img_rect.h)
+        if rp.mips.full > 0u32 && band_bot > band_top + 1.0 {
+            let touches_corners = band_top < card.y + pc.corners || band_bot > card.y + card.h - pc.corners
+            let clip_rad = if touches_corners { pc.corners * px_scale } else { 0.0 }
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+            stage.bleed_begin(v)
+            let slot = select_mip(rp.mips, img_rect.w, px_scale)
+            stage.image(slot, img_rect, 1.0)
+            stage.bleed_end(v)
+            if blur_px.abs() >= 0.5 {
+                stage.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(
+                    bloodshot.gpu.DirectionalBlur.from_velocity(0.0, blur_px, 1.0)
+                ))
+            }
+            stage.layer_effect(bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+                shape: .RoundedBox
+                corner_radius_px: clip_rad
+                center_x_px: (card.x + card.w * 0.5) * px_scale
+                center_y_px: ((band_top + band_bot) * 0.5) * px_scale
+                half_width_px: card.w * 0.5 * px_scale
+                half_height_px: ((band_bot - band_top) * 0.5) * px_scale
+            }))
+            stage.layer_end(v)
+        }
+    } else {
+        // Layer 1: Rounded page paper + page image + exact RoundedBox mask + optional scroll blur + soft drop shadow.
+        // Paper fills the card behind the image so overscrolling near the bottom of an article shows clean empty page below.
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: 1.0 })
+        stage.bleed_begin(v)
+        let _ = bloodshot.draw_panel(mut v, "page-paper", card, bloodshot.PanelSpec { fill: pal.paper })
+        if rp.mips.full > 0u32 {
+            let slot = select_mip(rp.mips, img_rect.w, px_scale)
+            stage.image(slot, img_rect, 1.0)
+        }
+        stage.bleed_end(v)
+        if blur_px.abs() >= 0.5 {
+            stage.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(
+                bloodshot.gpu.DirectionalBlur.from_velocity(0.0, blur_px, 1.0)
+            ))
+        }
+        if pc.corners > 0.01 {
+            stage.layer_effect(bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+                shape: .RoundedBox
+                corner_radius_px: pc.corners * px_scale
+                center_x_px: (card.x + card.w * 0.5) * px_scale
+                center_y_px: (card.y + card.h * 0.5) * px_scale
+                half_width_px: card.w * 0.5 * px_scale
+                half_height_px: card.h * 0.5 * px_scale
+            }))
+        }
+        if pc.shadow_radius > 0.01 {
+            stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+                radius_px: pc.shadow_radius * px_scale
+                spread_px: 0.0
+                dx_px: 0.0
+                dy_px: 8.0 * px_scale
+                tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.30)
+            }))
+        }
+        stage.layer_end(v)
     }
-    stage.bleed_end(v)
-    if blur_px.abs() >= 0.5 {
-        stage.layer_effect(bloodshot.gpu.LayerEffect.directional_blur(
-            bloodshot.gpu.DirectionalBlur.from_velocity(0.0, blur_px, 1.0)
-        ))
-    }
-    if pc.corners > 0.01 {
-        stage.layer_effect(bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
-            shape: .RoundedBox
-            corner_radius_px: pc.corners * px_scale
-            center_x_px: (card.x + card.w * 0.5) * px_scale
-            center_y_px: (card.y + card.h * 0.5) * px_scale
-            half_width_px: card.w * 0.5 * px_scale
-            half_height_px: card.h * 0.5 * px_scale
-        }))
-    }
-    if pc.shadow_radius > 0.01 {
-        stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
-            radius_px: pc.shadow_radius * px_scale
-            spread_px: 0.0
-            dx_px: 0.0
-            dy_px: 8.0 * px_scale
-            tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.30)
-        }))
-    }
-    stage.layer_end(v)
 
     // Layer 2: Unified Multiply highlighter wiped line-by-line across the whole section.
     if !rp.ocr_highlights.is_empty() && pc.highlight_progress > 0.005 {

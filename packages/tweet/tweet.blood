@@ -99,6 +99,24 @@ pub struct Include {
 pub extern service MipHost {
     fn ensure_mip(path: [u8], divisor: u32, mut out: [u8], mut meta: [u64]) -> u64 = "bf_tweet_ensure_mip"
     fn ocr_image(path: [u8], mut out: [u8]) -> u64 = "bf_tweet_ocr_image"
+    fn content_bounds(path: [u8], mut out_rect: [f32]) -> u64 = "bf_tweet_content_bounds"
+}
+
+/// Detect an empty outer margin (transparent or solid-white screenshot surround) on `file`.
+/// Returns normalized content bounds `(x, y, w, h)` in `[0, 1]`; full `(0, 0, 1, 1)` when none.
+pub fn image_content_bounds(file: str) -> ui.Rect needs { MipHost } {
+    if file.trim().is_empty() { return ui.Rect.new(0.0, 0.0, 1.0, 1.0) }
+    let r: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    let trimmed = MipHost.content_bounds(std.bytes.of_str(file), mut r)
+    if trimmed == 0u64 {
+        ui.Rect.new(0.0, 0.0, 1.0, 1.0)
+    } else {
+        let x0 = std.num.clamp<f32>(r[0], 0.0, 0.45)
+        let y0 = std.num.clamp<f32>(r[1], 0.0, 0.45)
+        let x1 = std.num.clamp<f32>(r[2], x0 + 0.1, 1.0)
+        let y1 = std.num.clamp<f32>(r[3], y0 + 0.1, 1.0)
+        ui.Rect.new(x0, y0, x1 - x0, y1 - y0)
+    }
 }
 
 /// Linear-light Lanczos5 mip levels for one image so Bloodshot's bilinear sampler never minifies > 1.6x.
@@ -638,6 +656,45 @@ priv fn Tweet.quote_strip(
     mut shelf: PictureShelf,
 ) -> f32 needs { bloodshot.TextHost, MipHost } {
     let qtext = normalize_text(post.text)
+    if full_quote {
+        // Full nested quote card: render author header, complete text, and full-width pictures
+        // below the text so scrolling down to `.PictureInside` shows a readable full-width image.
+        let inner_x = left + 12.0
+        let inner_w = std.num.max<f32>(120.0, width - 24.0)
+        let hdr_y0 = top + 10.0
+        let hdr_y1 = top + 34.0
+        if !post.avatar.is_empty() {
+            t.push_mark(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(inner_x, top + 12.0, 20.0, 20.0) }, hdr_y0, hdr_y1)
+        }
+        t.byline(post, inner_x + 26.0, top + 13.0, hdr_y0, hdr_y1, mut shelf)
+        let y0 = top + 38.0
+        let wrapped = wrap_tracked(qtext, inner_w, 15.0)
+        let shown = wrapped.len()
+        t.text_regions.push(TextRegion {
+            source_text: qtext.clone(), lines: wrapped.clone(), max_lines: shown,
+            x: inner_x, y0, line_step: 20.0, size: 15.0
+        })
+        t.emit_place_highlights(qtext, wrapped, shown, inner_x, y0, 20.0, 15.0, hl_places, mut matched, false)
+        let y = y0
+        for i in 0..shown {
+            t.styled_line(wrapped[i].text, inner_x, y, 15.0)
+            y += 20.0
+        }
+        for picture in post.pictures {
+            y += 10.0
+            let height = inner_w * picture.height / std.num.max<f32>(1.0, picture.width)
+            let rect = ui.Rect.new(inner_x, y, inner_w, height)
+            t.push_mark(.Image { mips: shelf.mip_slot(picture.file), rect }, rect.y, rect.y + rect.h, true)
+            t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: true, is_video: picture.is_video })
+            if t.quoted_picture_rect.h <= 0.0 { t.quoted_picture_rect = rect }
+            y += height
+        }
+        let bottom = y + 12.0
+        let box_rect = ui.Rect.new(left, top, width, bottom - top)
+        t.push_mark(.Outline { rect: box_rect, radius: 12.0 }, top, hdr_y1, true)
+        return bottom
+    }
+
     let x = left + 14.0
     let hdr_y0 = top + 2.0
     let hdr_y1 = top + 26.0
@@ -655,14 +712,14 @@ priv fn Tweet.quote_strip(
         text_x = x + 68.0
     }
     let wrapped = wrap_tracked(qtext, left + width - text_x, 15.0)
-    let shown = if full_quote { wrapped.len() } else { std.num.min<u64>(wrapped.len(), 2) }
+    let shown = std.num.min<u64>(wrapped.len(), 2)
     t.text_regions.push(TextRegion {
         source_text: qtext.clone(), lines: wrapped.clone(), max_lines: shown,
         x: text_x, y0: top + 40.0, line_step: 20.0, size: 15.0
     })
     t.emit_place_highlights(qtext, wrapped, shown, text_x, top + 40.0, 20.0, 15.0, hl_places, mut matched, false)
     for i in 0..shown {
-        let cut = !full_quote && i + 1 == shown && wrapped.len() > shown
+        let cut = i + 1 == shown && wrapped.len() > shown
         let line_text = if cut { "${wrapped[i].text.trim()}…" } else { wrapped[i].text.clone() }
         t.styled_line(line_text, text_x, top + 40.0 + 20.0 * i.to_f32(), 15.0)
     }
