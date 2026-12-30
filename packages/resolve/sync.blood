@@ -1012,7 +1012,7 @@ for _, c in ipairs(mp:GetRootFolder():GetClipList() or {}) do pool[#pool + 1] = 
 $cleanup
 result = { render_seconds = render_s, render_status = status, media_pool_clips = pool }
 """
-        log.push(run_resolve_lua(deliver_lua)?)
+        log.push(run_resolve_lua_timeout(deliver_lua, 1800u32)?)
     }
     log
 }

@@ -137,10 +137,11 @@ assert(resolve, "DaVinci Resolve is not running or external scripting is unavail
 local project = resolve:GetProjectManager():GetCurrentProject()
 """
 
-/// Execute a native Lua script directly inside DaVinci Resolve via `fuscript -l lua`.
-/// Returns the JSON line emitted after `BF_RESULT:`.
-pub fn run_resolve_lua(lua_body: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
-    let full_lua = "$LUA_JSON_PREAMBLE\nlocal result = nil\n$lua_body\nprint(\"BF_RESULT:\" .. to_json(result))\n"
+/// Execute a native Lua script directly inside DaVinci Resolve via `fuscript -l lua`
+/// with a hard wall-clock timeout (seconds) so a hung or crashed Resolve never stalls forever.
+pub fn run_resolve_lua_timeout(lua_body: str, timeout_s: u32 = 90u32) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    let eff_timeout = std.num.parse_u32(std.sys.Env.var("BF_RESOLVE_TIMEOUT_S") ?? "") ?? timeout_s
+    let full_lua = "$LUA_JSON_PREAMBLE\nlocal result = nil\n$lua_body\nprint(\"BF_RESULT:\" .. to_json(result))\nos.exit(0)\n"
     let (pid, nonce) = std.sys.Fs.temp_seed("bf-lua")
     let tmp = "/tmp/bf-lua-${pid}-${nonce}.lua"
     try { std.sys.write_text(tmp, full_lua)? } catch {
@@ -151,9 +152,9 @@ pub fn run_resolve_lua(lua_body: str) -> str needs { std.sys.Process, std.sys.En
     let ssh_host = std.sys.Env.var("BF_RESOLVE_SSH") ?? ""
     let cmd = std.sys.command("/bin/sh")
     let sh_line = if ssh_host.is_empty() {
-        "\"$FUSCRIPT_BIN\" -l lua \"$tmp\""
+        "/usr/bin/perl -e 'alarm shift; exec @ARGV' $eff_timeout \"$FUSCRIPT_BIN\" -l lua \"$tmp\""
     } else {
-        "r=\"/tmp/bf-remote-${pid}-${nonce}.lua\"; scp -q \"$tmp\" $ssh_host:\"$$r\" && ssh $ssh_host '\"$FUSCRIPT_BIN\" -l lua '\"$$r\"'; rc=$$?; rm -f '\"$$r\"'; exit $$rc'"
+        "r=\"/tmp/bf-remote-${pid}-${nonce}.lua\"; scp -q \"$tmp\" $ssh_host:\"$$r\" && ssh -o ConnectTimeout=10 $ssh_host '/usr/bin/perl -e \"alarm shift; exec @ARGV\" $eff_timeout \"$FUSCRIPT_BIN\" -l lua '\"$$r\"'; rc=$$?; rm -f '\"$$r\"'; exit $$rc'"
     }
     cmd.args = ["-c", sh_line]
     let out = try { std.sys.Process.run_status(cmd)? } catch {
@@ -163,10 +164,19 @@ pub fn run_resolve_lua(lua_body: str) -> str needs { std.sys.Process, std.sys.En
     for line in out.stdout.lines() {
         if line.starts_with(prefix) { return line[prefix.len()..line.len()].clone() }
     }
+    if out.status is std.sys.Exit.Code { code: 142u8 } {
+        fail bloodshot.err(.Host, "fuscript Lua script timed out after ${eff_timeout}s (Resolve may be hung or crashed)")
+    }
     fail bloodshot.err(.Host, "fuscript Lua script failed: stdout=${out.stdout} stderr=${out.stderr}")
 }
 
-/// Read-only native ResolveMCP tool call (Resolve 21.2+ typed MCP read tools).
+/// Execute a native Lua script directly inside DaVinci Resolve via `fuscript -l lua`.
+/// Returns the JSON line emitted after `BF_RESULT:`.
+pub fn run_resolve_lua(lua_body: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
+    run_resolve_lua_timeout(lua_body, 90u32)?
+}
+
+/// Read-only native ResolveMCP tool call (Resolve 21.2+ typed MCP read tools) with a 30s timeout.
 pub fn call_mcp(tool_name: str, args_json: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { bloodshot.Error } {
     let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bloodshot-fusion\",\"version\":\"0.4\"}}}"
     let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
@@ -183,13 +193,16 @@ pub fn call_mcp(tool_name: str, args_json: str) -> str needs { std.sys.Process, 
     let ssh_host = std.sys.Env.var("BF_RESOLVE_SSH") ?? ""
     let cmd = std.sys.command("/bin/sh")
     let sh_line = if ssh_host.is_empty() {
-        "\"$RESOLVE_MCP_BIN\" < \"$tmp\""
+        "/usr/bin/perl -e 'alarm shift; exec @ARGV' 30 \"$RESOLVE_MCP_BIN\" < \"$tmp\""
     } else {
-        "ssh $ssh_host '\"$RESOLVE_MCP_BIN\"' < \"$tmp\""
+        "ssh -o ConnectTimeout=10 $ssh_host '/usr/bin/perl -e \"alarm shift; exec @ARGV\" 30 \"$RESOLVE_MCP_BIN\"' < \"$tmp\""
     }
     cmd.args = ["-c", sh_line]
     let out = try { std.sys.Process.run_status(cmd)? } catch {
         _ => fail bloodshot.err(.Host, "failed to invoke ResolveMCP")
+    }
+    if out.status is std.sys.Exit.Code { code: 142u8 } {
+        fail bloodshot.err(.Host, "ResolveMCP timed out after 30s (Resolve may be hung or crashed)")
     }
     let last_line = ""
     for line in out.stdout.lines() {
