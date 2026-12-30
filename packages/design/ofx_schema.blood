@@ -286,14 +286,24 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
                 p_str("RingRange", "ring_range", "Highlight Ring Range", "InputRingRange", "", "Controls", 32),
                 p_choice("Orientation", "orientation", "Orientation", "InputOrientation", 0i32,
                     ["Horizontal Bars", "Vertical Columns"], "Controls"),
-                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1360.0, 480.0, 1840.0, "Controls"),
-                p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 846.0, 320.0, 1020.0, "Controls"),
+                p_bool("LowerIsBetter", "lower_is_better", "Lower Is Better Badge", "InputLowerIsBetter", false, "Controls"),
+                p_str("HighlightBars", "highlight_bars", "Highlight Bars / Family", "InputHighlightBars", "", "Controls", 512),
+                p_str("KeepBars", "keep_bars", "Keep Bars (Comma-Sep)", "InputKeepBars", "", "Controls", 512),
+                p_dbl("KeepProgress", "keep_progress", "Keep Filter (0-1)", "InputKeepProgress", 0.0, 0.0, 1.0, "Controls"),
+                p_str("ArrowLabel", "arrow_label", "Arrow Callout Label", "InputArrowLabel", "", "Controls", 256),
+                p_str("ArrowTarget", "arrow_target", "Arrow Target Bar", "InputArrowTarget", "", "Controls", 128),
+                p_dbl("ArrowProgress", "arrow_progress", "Arrow Reveal (0-1)", "InputArrowProgress", 0.0, 0.0, 1.0, "Controls"),
+                p_dbl("ArrowPosX", "arrow_pos_x", "Arrow Label X (px)", "InputArrowPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("ArrowPosY", "arrow_pos_y", "Arrow Label Y (px)", "InputArrowPosY", 0.0, -540.0, 540.0, "Controls"),
+                p_dbl("ArrowBend", "arrow_bend", "Arrow Curve Bend", "InputArrowBend", -0.25, -1.0, 1.0, "Controls"),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1560.0, 480.0, 1840.0, "Controls"),
+                p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 810.0, 320.0, 1020.0, "Controls"),
                 p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
-                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -90.0, -540.0, 540.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -99.0, -540.0, 540.0, "Controls"),
                 p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
                 p_dbl("Reveal", "reveal", "Reveal (0-1)", "InputReveal", 1.0, 0.0, 1.0, "Controls"),
                 p_dbl("Focus", "focus", "Focus (0-1)", "InputFocus", 0.0, 0.0, 1.0, "Controls"),
-                theme_param(1i32),
+                theme_param(0i32),
                 accent_param(0i32, "Style"),
                 p_str("PaperColor", "paper_color", "Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
                 p_str("InkColor", "ink_color", "Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
@@ -373,28 +383,106 @@ pub fn stock_plugins() -> Vec<OfxPluginDef> {
         OfxPluginDef {
             id: "com.bloodshotfusion.BFNote"
             name: "BF Bloodshot Note"
-            description: "Native Bloodshot editorial sticker aside, label, camera box, true vector oval, or pill card"
+            description: "Native Bloodshot torn paper, arrow callout, sticker aside, label, camera box, vector oval, or pill card"
             kind: "note"
             group_name: "BFNote"
             template_name: "BF Note"
             params: [
                 p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
                 p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
-                p_str("Text", "text", "Text", "InputText", "Key takeaway", "Controls", 256),
-                p_str("Subtext", "subtext", "Subtext", "InputSubtext", "", "Controls", 256),
+                p_str("Text", "text", "Text", "InputText", "Key takeaway", "Controls", 512),
+                p_str("Subtext", "subtext", "Subtext", "InputSubtext", "", "Controls", 512),
                 p_choice("Role", "role", "Role", "InputRole", 0i32,
-                    ["Sticker Aside", "Sticker Label", "Camera Highlight Box", "Solid Pill Card", "Camera Ring / Oval"], "Controls"),
+                    ["Sticker Aside", "Sticker Label", "Camera Highlight Box", "Solid Pill Card", "Camera Ring / Oval", "Torn Paper", "Arrow Callout"], "Controls"),
+                p_choice("Anchor", "anchor", "Anchor Edge", "InputAnchor", 0i32,
+                    ["Left", "Right", "Top", "Middle"], "Controls"),
+                p_bool("ShowStar", "show_star", "Show Corner Star", "InputShowStar", true, "Controls"),
                 p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
                 p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -220.0, -540.0, 540.0, "Controls"),
-                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 520.0, 80.0, 1840.0, "Controls"),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 520.0, 0.0, 1840.0, "Controls"),
                 p_dbl("BoxHeight", "box_height", "Box Height (px)", "InputBoxHeight", 220.0, 60.0, 1020.0, "Controls"),
                 p_dbl("TextSize", "text_size", "Text Size (px)", "InputTextSize", 56.0, 18.0, 120.0, "Controls"),
                 p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 60.0, "Controls"),
                 p_dbl("TiltDeg", "tilt_deg", "Tilt Angle (deg)", "InputTiltDeg", -2.0, -15.0, 15.0, "Controls"),
+                p_dbl("TargetX", "target_x", "Arrow Target X (px)", "InputTargetX", 960.0, 0.0, 1920.0, "Controls"),
+                p_dbl("TargetY", "target_y", "Arrow Target Y (px)", "InputTargetY", 440.0, 0.0, 1080.0, "Controls"),
+                p_dbl("ArrowBend", "arrow_bend", "Arrow Curve Bend", "InputArrowBend", -0.22, -1.0, 1.0, "Controls"),
+                p_str("TargetImage", "target_image", "OCR Target Image", "InputTargetImage", "", "Controls", 512),
+                p_str("TargetPlace", "target_place", "OCR Target Place", "InputTargetPlace", "", "Controls", 256),
                 p_dbl("Progress", "progress", "Reveal (0-1)", "InputProgress", 1.0, 0.0, 1.0, "Controls"),
                 theme_param(0i32),
-                p_str("PaperColor", "paper_color", "Fill / Text Colour (#RRGGBB)", "InputPaperColor", "", "Style", 16),
-                p_str("InkColor", "ink_color", "Outline / Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
+                p_str("PaperColor", "paper_color", "Fill / Paper Colour (#RRGGBB)", "InputPaperColor", "", "Style", 16),
+                p_str("InkColor", "ink_color", "Head Ink / Outline (#RRGGBB)", "InputInkColor", "", "Style", 16),
+                p_str("AccentColor", "accent_color", "Subtext / Arrow Colour (#RRGGBB)", "InputAccentColor", "", "Style", 16),
+                p_str("BorderColor", "border_color", "Border / Casing (#RRGGBB)", "InputBorderColor", "", "Style", 16),
+                color_space_param(),
+                composite_over_param(true),
+            ]
+        },
+        // 6: BF Prompt
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFPrompt"
+            name: "BF Bloodshot Prompt"
+            description: "Native Bloodshot typed-and-sent agent prompt window at real composer proportions"
+            kind: "prompt"
+            group_name: "BFPrompt"
+            template_name: "BF Prompt"
+            params: [
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
+                p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
+                p_str("PromptText", "prompt_text", "Prompt Text", "InputPromptText", "Explain the benchmark results in plain language", "Controls", 1024),
+                p_str("ModelName", "model_name", "Model Name", "InputModelName", "Model", "Controls", 128),
+                p_str("ModelEffort", "model_effort", "Reasoning Effort", "InputModelEffort", "High", "Controls", 128),
+                p_choice("ModelIcon", "model_icon", "Model Icon", "InputModelIcon", 0i32,
+                    ["Spark", "Star", "Orbit", "None"], "Controls"),
+                p_str("ModelColor", "model_color", "Model Icon Colour (#RRGGBB)", "InputModelColor", "#D97757", "Style", 16),
+                p_str("Placeholder", "placeholder", "Placeholder", "InputPlaceholder", "Ask anything. @ files, $ skills, / commands", "Controls", 256),
+                p_str("StatusPrefix", "status_prefix", "Working Prefix", "InputStatusPrefix", "Working for ", "Controls", 128),
+                p_dbl("TypeProgress", "type_progress", "Type Progress (0-1)", "InputTypeProgress", 1.0, 0.0, 1.0, "Controls"),
+                p_dbl("SendProgress", "send_progress", "Send Progress (0-1)", "InputSendProgress", 0.0, 0.0, 1.0, "Controls"),
+                p_dbl("ElapsedSec", "elapsed_sec", "Elapsed Seconds", "InputElapsedSec", 1.0, 0.0, 120.0, "Controls"),
+                p_dbl("BoxWidth", "box_width", "Box Width (px)", "InputBoxWidth", 1560.0, 640.0, 1840.0, "Controls"),
+                p_dbl("MaxHeight", "max_height", "Max Height (px)", "InputMaxHeight", 810.0, 360.0, 1020.0, "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("PosY", "pos_y", "Position Y (px)", "InputPosY", -99.0, -540.0, 540.0, "Controls"),
+                p_dbl("Corners", "corners", "Corner Radius (px)", "InputCorners", 18.0, 0.0, 48.0, "Controls"),
+                theme_param(0i32),
+                p_str("PaperColor", "paper_color", "Window Paper (#RRGGBB)", "InputPaperColor", "", "Style", 16),
+                p_str("InkColor", "ink_color", "Text Ink (#RRGGBB)", "InputInkColor", "", "Style", 16),
+                p_str("AccentColor", "accent_color", "Send Button (#RRGGBB)", "InputAccentColor", "", "Style", 16),
+                color_space_param(),
+                composite_over_param(true),
+            ]
+        },
+        // 7: BF Camera Settings
+        OfxPluginDef {
+            id: "com.bloodshotfusion.BFCameraSettings"
+            name: "BF Bloodshot Camera Settings"
+            description: "Native Bloodshot camera name and settings chips read directly from MOV/MP4 video files"
+            kind: "camera_settings"
+            group_name: "BFCameraSettings"
+            template_name: "BF Camera Settings"
+            params: [
+                p_str("FontsDir", "", "Fonts Folder", "InputFontsDir", "", "Controls", 512),
+                p_str("DisplayFont", "", "Display Font Path", "InputDisplayFont", "", "Controls", 512),
+                p_str("VideoPaths", "video_paths", "Video Paths (Semicolon-Sep)", "InputVideoPaths", "", "Controls", 2048),
+                p_str("CameraNames", "camera_names", "Camera Name Overrides", "InputCameraNames", "", "Controls", 512),
+                p_str("ChipsSpec", "chips_spec", "Settings Chips Overrides", "InputChipsSpec", "", "Controls", 1024),
+                p_str("GradedFlags", "graded_flags", "Graded Flags (0/1;...)", "InputGradedFlags", "", "Controls", 128),
+                p_str("SwapChipsSpec", "swap_chips_spec", "Swap-To Chips", "InputSwapChipsSpec", "", "Controls", 1024),
+                p_dbl("SwapProgress", "swap_progress", "Swap Crossfade (0-1)", "InputSwapProgress", 0.0, 0.0, 1.0, "Controls"),
+                p_dbl("SlotCount", "slot_count", "Slot Count (0=Auto)", "InputSlotCount", 0.0, 0.0, 6.0, "Controls"),
+                p_dbl("TopY", "top_y", "Top Y (px)", "InputTopY", 575.0, 0.0, 1020.0, "Controls"),
+                p_dbl("RowWidth", "row_width", "Row Width (px)", "InputRowWidth", 1800.0, 400.0, 1920.0, "Controls"),
+                p_dbl("SlotGap", "slot_gap", "Slot Gap (px)", "InputSlotGap", 40.0, 0.0, 240.0, "Controls"),
+                p_dbl("PosX", "pos_x", "Position X (px)", "InputPosX", 0.0, -960.0, 960.0, "Controls"),
+                p_dbl("NameSize", "name_size", "Camera Name Size (px)", "InputNameSize", 54.0, 24.0, 96.0, "Controls"),
+                p_dbl("ChipSize", "chip_size", "Chip Text Size (px)", "InputChipSize", 32.0, 16.0, 64.0, "Controls"),
+                p_dbl("Progress", "progress", "Reveal (0-1)", "InputProgress", 1.0, 0.0, 1.0, "Controls"),
+                theme_param(0i32),
+                p_str("PaperColor", "paper_color", "Chip Paper (#RRGGBB)", "InputPaperColor", "#FFFFFF", "Style", 16),
+                p_str("InkColor", "ink_color", "Camera Name Ink (#RRGGBB)", "InputInkColor", "#FFFFFF", "Style", 16),
+                p_str("ChipInkColor", "chip_ink_color", "Chip Text Ink (#RRGGBB)", "InputChipInkColor", "#0B0B1D", "Style", 16),
                 color_space_param(),
                 composite_over_param(true),
             ]

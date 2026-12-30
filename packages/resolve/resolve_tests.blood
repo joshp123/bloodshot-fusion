@@ -31,11 +31,15 @@ test "resolve: SyncOptions validation enforces safe defaults and explicit fresh-
 
 test "resolve: templates generate cleanly from stock schema and custom Look" {
     let plugins = design.stock_plugins()
-    assert plugins.len() == 6
+    assert plugins.len() == 8
     let tweet_gen = generator_setting_from_schema(plugins[0], "")
     assert tweet_gen.contains("InputBackdropColor")
     assert tweet_gen.contains("InputPaperColor")
     assert tweet_gen.contains("InputFullQuote")
+    let prompt_gen = generator_setting_from_schema(plugins[6], "")
+    assert prompt_gen.contains("InputPromptText") && prompt_gen.contains("InputSendProgress")
+    let cam_gen = generator_setting_from_schema(plugins[7], "")
+    assert cam_gen.contains("InputVideoPaths") && cam_gen.contains("InputSwapProgress")
     let tr = scroll_reveal_transition_setting(design.Look {
         card: design.CardMetrics { max_height: 760.0, pos_y: -60.0 }
     })
@@ -164,4 +168,24 @@ test "resolve: compile_moves builds multi-stop scroll, highlight, and push_in sp
     assert cm.highlight_phrase == "first || a … b"
     assert cm.highlight_stops.len() == 2
     assert cm.highlight_stops[0].to == 0.5 && cm.highlight_stops[1].to == 1.0
+}
+
+test "resolve: compile_moves compiles chart grow, highlight, keep, arrow, and overlay notes" {
+    let cm = compile_moves([
+        .Grow { offset_s: 0.2, pinned: false },
+        .Highlight { place: tweet.PlaceSpec.bar("family_a_models"), offset_s: 3.0, pinned: true },
+        .Keep { bars: ["alpha", "beta", "gamma"], offset_s: 5.2, pinned: true },
+        .Arrow { label: "Check this bar", to: tweet.PlaceSpec.bar("beta"), offset_s: 6.5, pinned: true },
+        .Note { head: "Short note", rest: "More context", at: .Right, offset_s: 7.0, pinned: true },
+    ], MoveTiming {})
+    assert cm.grow.is_some()
+    assert cm.chart_highlight_bars == "family_a_models"
+    assert cm.chart_focus.is_some()
+    assert cm.keep_bars == "alpha,beta,gamma"
+    assert cm.keep.is_some()
+    assert cm.chart_arrow_label == "Check this bar"
+    assert cm.chart_arrow_target == "bar:beta"
+    assert cm.chart_arrow.is_some()
+    assert cm.overlay_notes.len() == 1
+    assert cm.overlay_notes[0].head == "Short note"
 }

@@ -1,17 +1,23 @@
-/// Layer 2 Standalone Overlay / Aside / Camera Highlight primitive (`BF Note`).
-/// Transparent overlay over live camera footage or slides:
+/// Layer 2 Standalone Overlay / Aside / Torn Paper / Arrow Callout primitive (`BF Note`).
+/// Transparent overlay over live camera footage, tweets, pictures, or slides:
 /// - Role 0: Sticker Aside (outlined display lettering with optional tilt & hard offset shadow)
 /// - Role 1: Sticker Label / Source (upright outlined display lettering)
 /// - Role 2: Camera Callout Box (rounded highlight outline + optional floating tag)
 /// - Role 3: Solid Pill Card (clean rounded pill card + optional subtext)
 /// - Role 4: Camera Ring / Oval (true vector ellipse via `bloodshot.ShapePath.ellipse`)
+/// - Role 5: Torn Paper (`text(..., on=torn_paper, at=left/right/top)` — unified speaker badge & note)
+/// - Role 6: Arrow Callout (`arrow(label, to=...)` — label pill + curved cased arrow to coords or OCR place)
 namespace design
 
 pub struct NoteOverlay {
     pub text: str = "Key takeaway"
     pub subtext: str = ""
-    /// 0 = Sticker Aside, 1 = Sticker Label, 2 = Camera Callout Box, 3 = Solid Pill Card, 4 = Camera Ring / Oval
+    /// 0 = Sticker Aside, 1 = Sticker Label, 2 = Camera Callout Box, 3 = Solid Pill Card,
+    /// 4 = Camera Ring / Oval, 5 = Torn Paper, 6 = Arrow Callout
     pub role: i32 = 0i32
+    /// Torn-paper anchor: 0 = Left, 1 = Right, 2 = Top, 3 = Middle
+    pub anchor: i32 = 0i32
+    pub show_star: bool = true
     pub pos_x: f32 = 0.0
     pub pos_y: f32 = -220.0
     pub box_width: f32 = 520.0
@@ -19,10 +25,19 @@ pub struct NoteOverlay {
     pub text_size: f32 = 56.0
     pub corners: f32 = 18.0
     pub tilt_deg: f32 = -2.0
+    /// Arrow Callout (Role 6): explicit target X/Y in 1920x1080 logical px (or resolved from OCR).
+    pub target_x: f32 = 960.0
+    pub target_y: f32 = 440.0
+    pub arrow_bend: f32 = -0.22
+    /// Optional image path + named place (`target_place`, e.g. words in a picture) for OCR-resolved arrows.
+    pub target_image: str = ""
+    pub target_place: str = ""
     pub progress: f32 = 1.0
     pub theme: i32 = 0i32
     pub paper_color: str = ""
     pub ink_color: str = ""
+    pub accent_color: str = ""
+    pub border_color: str = ""
 }
 
 pub fn parse_note_controls(mut p: bloodshot.FilmParams) -> NoteOverlay fails { bloodshot.Error } {
@@ -31,6 +46,8 @@ pub fn parse_note_controls(mut p: bloodshot.FilmParams) -> NoteOverlay fails { b
         text: param_str(pdef, mut p, "text")?
         subtext: param_str(pdef, mut p, "subtext")?
         role: param_choice_i32(pdef, mut p, "role")?
+        anchor: param_choice_i32(pdef, mut p, "anchor")?
+        show_star: param_bool(pdef, mut p, "show_star")?
         pos_x: param_f32(pdef, mut p, "pos_x")?
         pos_y: param_f32(pdef, mut p, "pos_y")?
         box_width: param_f32(pdef, mut p, "box_width")?
@@ -38,10 +55,17 @@ pub fn parse_note_controls(mut p: bloodshot.FilmParams) -> NoteOverlay fails { b
         text_size: param_f32(pdef, mut p, "text_size")?
         corners: param_f32(pdef, mut p, "corners")?
         tilt_deg: param_f32(pdef, mut p, "tilt_deg")?
+        target_x: param_f32(pdef, mut p, "target_x")?
+        target_y: param_f32(pdef, mut p, "target_y")?
+        arrow_bend: param_f32(pdef, mut p, "arrow_bend")?
+        target_image: param_str(pdef, mut p, "target_image")?
+        target_place: param_str(pdef, mut p, "target_place")?
         progress: param_f32(pdef, mut p, "progress")?
         theme: param_choice_i32(pdef, mut p, "theme")?
         paper_color: param_str(pdef, mut p, "paper_color")?
         ink_color: param_str(pdef, mut p, "ink_color")?
+        accent_color: param_str(pdef, mut p, "accent_color")?
+        border_color: param_str(pdef, mut p, "border_color")?
     }
 }
 
@@ -52,9 +76,161 @@ pub struct ReadyNote {
     pub text_w: f32
     pub sub_w: f32
     pub tag_w: f32
+    pub torn: Option<ReadyTornPaper> = .None
+    pub arrow: Option<ReadyArrowCallout> = .None
 }
 
-pub fn NoteOverlay.layout(no: NoteOverlay) -> ReadyNote needs { bloodshot.TextHost } {
+/// Count Unicode scalar values in `needle` that appear in `hay` (for fuzzy OCR signage fallback
+/// when a stylised sign has 1 misread character, e.g. 3/4 CJK chars matching).
+priv fn fuzzy_char_overlap_box(doc: tweet.OcrDoc, query: str) -> Option<tweet.OcrBox> {
+    let q_chars: Vec<std.text.Char> = []
+    let qi: u64 = 0
+    while qi < query.len() {
+        let d = std.text.decode_char(query, qi)
+        if d.c != ' ' && d.c != '\t' && d.c != '\n' { q_chars.push(d.c) }
+        qi += std.num.max<u64>(1, d.len)
+    }
+    if q_chars.len() < 3 { return .None }
+    let best_score: u64 = 0
+    let best_box: Option<tweet.OcrBox> = .None
+    for ln in doc.lines {
+        let hits: u64 = 0
+        for qc in q_chars {
+            let li: u64 = 0
+            while li < ln.text.len() {
+                let d = std.text.decode_char(ln.text, li)
+                if d.c == qc { hits += 1; break }
+                li += std.num.max<u64>(1, d.len)
+            }
+        }
+        if hits * 10 >= q_chars.len() * 7 && hits > best_score {
+            best_score = hits
+            best_box = .Some(ln.box)
+        }
+    }
+    best_box
+}
+
+/// Resolve an OCR word/passage box inside a PictureCard's standard fitted card geometry on 1920x1080.
+/// Returns the target point `(tip_x, tip_y)` at the left-center edge of the matched text.
+pub fn resolve_picture_ocr_point(
+    image_path: str,
+    place_raw: str,
+    card_box_w: f32 = 1360.0,
+    card_max_h: f32 = 810.0,
+    card_pos_x: f32 = 0.0,
+    card_pos_y: f32 = -99.0,
+    img_w: f32 = 0.0,
+    img_h: f32 = 0.0,
+) -> Option<(f32, f32)> needs { tweet.MipHost } {
+    if image_path.is_empty() || place_raw.trim().is_empty() { return .None }
+    let .Some(pl) = tweet.parse_place(place_raw) else { return .None }
+    let doc = (try tweet.ocr_image(image_path)).ok() ?? return .None
+    let boxes = match pl {
+        .Words { text } => doc.locate_words(text)
+        .Passage { first, last } => doc.locate_passage(first, last)
+        .Section { name } => doc.locate_section(name)
+        _ => []
+    }
+    let matched_box: Option<tweet.OcrBox> = match tweet.ocr_union_box(boxes) {
+        .Some(u) => .Some(u)
+        .None => match pl {
+            .Words { text } => fuzzy_char_overlap_box(doc, text)
+            _ => .None
+        }
+    }
+    let .Some(u) = matched_box else { return .None }
+    let nat_w = if img_w > 1.0 { img_w } else { 1080.0 }
+    let nat_h = if img_h > 1.0 { img_h } else { 810.0 }
+    let sc = std.num.min<f32>(card_box_w / nat_w, card_max_h / nat_h)
+    let fit_w = nat_w * sc
+    let fit_h = nat_h * sc
+    let cx = FRAME_W * 0.5 + card_pos_x
+    let cy = FRAME_H * 0.5 + card_pos_y
+    let rx = cx - fit_w * 0.5
+    let ry = cy - fit_h * 0.5
+    // Point cleanly at the left edge (or right edge if text is far left) vertically centered on the matched box.
+    let mid_x = rx + (u.x + u.w * 0.5) * fit_w
+    let tip_x = if mid_x >= FRAME_W * 0.36 {
+        rx + u.x * fit_w - 8.0
+    } else {
+        rx + (u.x + u.w) * fit_w + 8.0
+    }
+    let tip_y = ry + (u.y + u.h * 0.5) * fit_h
+    .Some((tip_x, tip_y))
+}
+
+pub fn NoteOverlay.layout(no: NoteOverlay) -> ReadyNote needs { bloodshot.TextHost, tweet.MipHost } {
+    let pal = resolve_palette(no.theme, no.paper_color, no.ink_color, no.accent_color, "")
+    if no.role == 5i32 {
+        let paper_col = parse_hex_color(no.paper_color) ?? pal.accent
+        let head_col = parse_hex_color(no.ink_color) ?? ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        let rest_col = parse_hex_color(no.accent_color) ?? pal.highlight
+        let border_col = parse_hex_color(no.border_color) ?? ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        let tp = TornPaperSpec {
+            head: no.text.clone()
+            rest: no.subtext.clone()
+            anchor: torn_anchor_from_i32(no.anchor)
+            width: no.box_width
+            text_size: no.text_size
+            pos_x: no.pos_x
+            pos_y: no.pos_y
+            tilt_deg: no.tilt_deg
+            use_default_tilt: no.tilt_deg.abs() < 0.001
+            show_star: no.show_star
+            progress: no.progress
+            paper_color: paper_col
+            border_color: border_col
+            head_ink: head_col
+            rest_ink: rest_col
+        }
+        return ReadyNote {
+            overlay: no.clone()
+            lines: []
+            line_ws: []
+            text_w: 0.0
+            sub_w: 0.0
+            tag_w: 0.0
+            torn: .Some(tp.layout())
+        }
+    }
+
+    if no.role == 6i32 {
+        let (tx, ty) = if !no.target_image.is_empty() && !no.target_place.is_empty() {
+            resolve_picture_ocr_point(no.target_image, no.target_place) ?? (no.target_x, no.target_y)
+        } else {
+            (no.target_x, no.target_y)
+        }
+        let paper_col = parse_hex_color(no.paper_color) ?? ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        let acc_col = parse_hex_color(no.accent_color) ?? (parse_hex_color(no.ink_color) ?? pal.accent)
+        let case_col = parse_hex_color(no.border_color) ?? ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        let max_w = if no.box_width > 120.0 { no.box_width } else { 560.0 }
+        let seed = ArrowCalloutSpec {
+            label: no.text.clone()
+            box_cx: FRAME_W * 0.5 + no.pos_x
+            box_cy: FRAME_H * 0.5 + no.pos_y
+            tip_x: tx
+            tip_y: ty
+            bend: no.arrow_bend
+            text_size: no.text_size
+            max_box_width: max_w
+            progress: no.progress
+            paper_color: paper_col
+            accent_color: acc_col
+            case_color: case_col
+        }
+        let ready = seed.layout()
+        return ReadyNote {
+            overlay: no.clone()
+            lines: []
+            line_ws: []
+            text_w: 0.0
+            sub_w: 0.0
+            tag_w: 0.0
+            arrow: .Some(ready)
+        }
+    }
+
     let clean = no.text.replace("\\n", "\n")
     let lines: Vec<str> = []
     let line_ws: Vec<f32> = []
@@ -88,10 +264,19 @@ pub fn ReadyNote.draw(
     mut v: ui.View<bloodshot.PreviewMsg>,
 ) {
     let no = rn.overlay
+    if rn.torn is .Some(tp) {
+        tp.draw(mut stage, mut v, "nt-tp")
+        return
+    }
+    if rn.arrow is .Some(arw) {
+        arw.draw(mut stage, mut v, "nt-arw")
+        return
+    }
+
     let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(no.progress, 0.0, 1.0))
     if p <= 0.005 { return }
 
-    let pal = resolve_palette(no.theme, no.paper_color, no.ink_color, "", "")
+    let pal = resolve_palette(no.theme, no.paper_color, no.ink_color, no.accent_color, "")
     let cx = FRAME_W * 0.5 + no.pos_x
     let cy = FRAME_H * 0.5 + no.pos_y
 

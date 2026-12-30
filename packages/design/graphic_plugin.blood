@@ -9,6 +9,8 @@ pub enum GraphicRig {
     Passage { ready: ReadyPassage }
     Speaker { ready: ReadySpeaker }
     Note { ready: ReadyNote }
+    Prompt { ready: ReadyPrompt }
+    CameraSettings { ready: ReadyCameraSettings }
 }
 
 impl bloodshot.Painter for GraphicRig {
@@ -21,6 +23,8 @@ impl bloodshot.Painter for GraphicRig {
                 .Passage { ready } => ready.draw(mut stage, mut v)
                 .Speaker { ready } => ready.draw(mut stage, mut v)
                 .Note { ready } => ready.draw(mut stage, mut v)
+                .Prompt { ready } => ready.draw(mut stage, mut v)
+                .CameraSettings { ready } => ready.draw(mut stage, mut v)
             }
         }
     }
@@ -69,6 +73,10 @@ priv fn open_graphic_session(
         .Speaker { ready: (SpeakerBadge { badge_image: asset_path.clone() }).layout(mips) }
     } else if kind == "note" {
         .Note { ready: (NoteOverlay {}).layout() }
+    } else if kind == "prompt" {
+        .Prompt { ready: (PromptCard {}).layout() }
+    } else if kind == "camera_settings" {
+        .CameraSettings { ready: (CameraSettingsBar {}).layout() }
     } else {
         fail bloodshot.err(.InvalidInput, "unknown graphic kind: $kind")
     }
@@ -131,7 +139,7 @@ priv fn render_graphic_inner(
     gpu_mode: bool,
     dst_mtl_tex: u64,
     mut pixels: [u8],
-) -> i32 needs { std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } {
+) -> i32 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } {
     let taken = match std.hot.try_box_take<GraphicSession>(handle) {
         .Some(s) => move s
         .None => {
@@ -154,6 +162,10 @@ priv fn render_graphic_inner(
             .Speaker { ready: parse_speaker_controls(mut p)?.layout(mips) }
         } else if kind == "note" {
             .Note { ready: parse_note_controls(mut p)?.layout() }
+        } else if kind == "prompt" {
+            .Prompt { ready: parse_prompt_controls(mut p)?.layout() }
+        } else if kind == "camera_settings" {
+            .CameraSettings { ready: parse_camera_settings_controls(mut p)?.layout() }
         } else {
             fail bloodshot.err(.InvalidInput, "unknown graphic kind: $kind")
         }

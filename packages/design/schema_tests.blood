@@ -29,6 +29,14 @@ test "design: single schema parses cleanly with exact defaults for all 6 stock p
     let p5 = parse_kv_params("")?
     let nt = parse_note_controls(mut p5)?
     assert nt.role == 0i32
+
+    let p6 = parse_kv_params("")?
+    let pr = parse_prompt_controls(mut p6)?
+    assert pr.box_width == 1560.0 && pr.max_height == 810.0
+
+    let p7 = parse_kv_params("")?
+    let cs = parse_camera_settings_controls(mut p7)?
+    assert cs.top_y == 575.0 && cs.name_size == 54.0
 }
 
 test "design: hex colour parsing and formatting round-trip cleanly" {
@@ -43,6 +51,7 @@ test "design: stock font slots stay strictly disjoint from channel show slots" {
     assert tweet.CHIRP >= STOCK_FONT_SLOT_START && tweet.CHIRP <= STOCK_FONT_SLOT_END
     assert tweet.CHIRP_BOLD >= STOCK_FONT_SLOT_START && tweet.CHIRP_BOLD <= STOCK_FONT_SLOT_END
     assert DISPLAY_FONT >= STOCK_FONT_SLOT_START && DISPLAY_FONT <= STOCK_FONT_SLOT_END
+    assert UI_FONT < STOCK_FONT_SLOT_START && UI_FONT_MEDIUM < STOCK_FONT_SLOT_START
     assert SHOW_FONT_SLOT_START > STOCK_FONT_SLOT_END
 }
 
@@ -70,4 +79,38 @@ test "design: multiply_highlight_color matches SrcOver on white paper and eval_p
     let (v2, sl) = eval_place_stops([0.0, 0.4, 1.0], 0.75)
     assert (v2 - 0.7).abs() < 0.001
     assert (sl - 1.2).abs() < 0.001
+}
+
+test "design: chart bar token matching handles bar: prefix, family suffixes, and case" {
+    assert bar_matches_token("Helios|Family A", "family_a_models")
+    assert bar_matches_token("Kestrel 2|Family B", "bar:kestrel")
+    assert bar_matches_token("Vega 9|Family C", "vega")
+    assert !bar_matches_token("Vega 9|Family C", "family_a_models")
+}
+
+test "design: camera metadata formats raw and graded chip lists cleanly" {
+    let raw = CameraMetadata {
+        camera_name: "Camera Alpha"
+        color_profile: "N-Log"
+        focal_mm: "35mm"
+        aperture: "f/2"
+        shutter: "1/100"
+        iso: "ISO 800"
+        width: 3840u32
+        height: 2160u32
+        fps_num: 25000u32
+        fps_den: 1000u32
+        bit_depth: 10u8
+    }
+    let chips = raw.chips(false)
+    assert chips.len() == 5
+    assert chips[0] == "N-Log"
+    assert chips[1] == "35mm f/2"
+    assert chips[2] == "1/100"
+    assert chips[3] == "ISO 800"
+    assert chips[4] == "4K 25 fps 10-bit"
+
+    let graded = raw.chips(true)
+    assert graded.len() == 2
+    assert graded[0] == "Graded" && graded[1] == "Rec.709"
 }

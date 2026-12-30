@@ -1,10 +1,13 @@
 /// Layer 2 Data Chart Card primitive (`BF Chart`).
-/// Renders animated horizontal or vertical bar charts in 16-bit linear Bloodshot with
-/// CoreText typography, staggered reveal, focus dimming, callout rings (both orientations),
-/// per-bar brand hex colours, and bar-locked verdict pills.
+/// Renders animated horizontal or vertical bar charts in 16-bit linear Bloodshot with:
+/// - Staggered `reveal` (`grow`) counting values up smoothly
+/// - `highlight_bars` + `focus` opacity dimming (no ring and no GOOD/BAD tags unless opted in)
+/// - `keep_bars` + `keep_progress` smooth bar filtering, un-dimming, re-centering, and label/value growth
+/// - Bold top-right `LOWER IS BETTER` direction badge (`lower_is_better: true` or `axis_note`)
+/// - Bar-anchored curved arrow callout (`arrow_label`, `arrow_target`, `arrow_progress`)
 ///
 /// Inline `data_spec` format (directly editable in Resolve's Inspector):
-///   "Label:Value[:focus][:Verdict][:#RRGGBB];Label2:Value2;..."
+///   "Label[|Sublabel]:Value[:focus][:Verdict][:#RRGGBB];Label2:Value2;..."
 namespace design
 
 pub struct Bar {
@@ -55,13 +58,18 @@ pub struct ChartRow {
     pub verdict: str
     pub custom_color: Option<ui.Color> = .None
     pub label_h: str = ""
+    pub label_primary: str = ""
+    pub label_secondary: str = ""
     pub label_v_lines: Vec<str> = []
     pub label_v_ws: Vec<f32> = []
     pub label_w_h: f32 = 0.0
     pub label_w_v: f32 = 0.0
+    pub primary_w: f32 = 0.0
+    pub secondary_w: f32 = 0.0
     pub verdict_w_h: f32 = 0.0
     pub verdict_w_v: f32 = 0.0
     pub val_w_max: f32 = 0.0
+    pub val_w_40: f32 = 0.0
 }
 
 pub struct ReadyChart {
@@ -70,6 +78,56 @@ pub struct ReadyChart {
     pub max_val: f32
     pub max_lbl_w_h: f32
     pub max_right_w_h: f32
+    pub badge_text: str = ""
+    pub badge_w: f32 = 0.0
+    pub badge_pt: f32 = 64.0
+    pub kept_indices: Vec<i32> = []
+    pub kept_count: u64 = 0
+    pub highlighted_flags: Vec<bool> = []
+    pub arrow_bar_idx: i32 = -1i32
+    pub arrow_callout: Option<ReadyArrowCallout> = .None
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+/// Normalize a bar query token (`"bar:beta"`, `"family_a_models"`, `"Model B"`) into a lowercase stem.
+priv fn normalize_bar_token(raw: str) -> str {
+    let s = ascii_lower(raw.trim())
+    let s1 = if s.starts_with("bar:") { s[4..s.len()].trim().clone() } else { s }
+    let s2 = s1.replace("_", " ")
+    if s2.ends_with(" models") {
+        s2[0..(s2.len() - 7)].trim().clone()
+    } else if s2.ends_with(" model") {
+        s2[0..(s2.len() - 6)].trim().clone()
+    } else {
+        s2
+    }
+}
+
+/// Return true if a chart row matches a bar query token by label or sublabel.
+pub fn bar_matches_token(label: str, raw_token: str) -> bool {
+    let tok = normalize_bar_token(raw_token)
+    if tok.is_empty() { return false }
+    let hay = ascii_lower(label.replace("|", " "))
+    hay.contains(tok)
+}
+
+priv fn parse_bar_tokens(spec: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if spec.trim().is_empty() { return out }
+    let norm = spec.replace(";", ",").replace("||", ",")
+    for seg in norm.split(",") {
+        let t = seg.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
 }
 
 pub fn ChartCard.layout(cc: ChartCard) -> ReadyChart needs { bloodshot.TextHost } {
@@ -81,19 +139,19 @@ pub fn ChartCard.layout(cc: ChartCard) -> ReadyChart needs { bloodshot.TextHost 
     for r in raw {
         max_val = std.num.max<f32>(max_val, r.value)
         let label_h = r.label.replace("|", " ")
+        let label_primary = label_h.clone()
+        let label_secondary = ""
         let v_lines: Vec<str> = []
         if r.label.contains("|") {
-            for seg in r.label.split("|") {
-                let s = seg.trim()
-                if !s.is_empty() { v_lines.push(s.clone()) }
+            let segs = r.label.split("|")
+            let p0 = segs[0].trim()
+            label_primary = p0.clone()
+            if !p0.is_empty() { v_lines.push(p0.clone()) }
+            if segs.len() >= 2 {
+                let p1 = segs[1].trim()
+                label_secondary = p1.clone()
+                if !p1.is_empty() { v_lines.push(p1.clone()) }
             }
-        } else if r.label.contains(" ") && r.label.len() > 10 {
-            let words = r.label.split(" ")
-            let mid = (words.len() + 1) / 2
-            let l1 = std.text.join(words.slice(0, mid), " ")
-            let l2 = std.text.join(words.slice(mid, words.len()), " ")
-            if !l1.is_empty() { v_lines.push(l1) }
-            if !l2.is_empty() { v_lines.push(l2) }
         } else {
             v_lines.push(label_h.clone())
         }
@@ -104,21 +162,123 @@ pub fn ChartCard.layout(cc: ChartCard) -> ReadyChart needs { bloodshot.TextHost 
             v_ws.push(w)
             max_vw = std.num.max<f32>(max_vw, w)
         }
+        let primary_w = if label_primary.is_empty() { 0.0 } else { bloodshot.exact_advance(label_primary, 30.0, DISPLAY_FONT) }
+        let secondary_w = if label_secondary.is_empty() { 0.0 } else { bloodshot.exact_advance(label_secondary, 21.0, DISPLAY_FONT) }
         let lw_h = bloodshot.exact_advance(label_h, 30.0, DISPLAY_FONT)
         let vw_h = if r.verdict.is_empty() { 0.0 } else { bloodshot.exact_advance(r.verdict, 20.0, DISPLAY_FONT) }
         let vw_v = if r.verdict.is_empty() { 0.0 } else { bloodshot.exact_advance(r.verdict, 18.0, DISPLAY_FONT) }
-        let val_w_max = bloodshot.exact_advance(format_val_for(r.value, r.value, cc.unit), 28.0, DISPLAY_FONT)
+        let val_s = format_val_for(r.value, r.value, cc.unit)
+        let val_w_max = bloodshot.exact_advance(val_s, 28.0, DISPLAY_FONT)
+        let val_w_40 = bloodshot.exact_advance(val_s, 40.0, DISPLAY_FONT)
         let row_right = 20.0 + val_w_max + if vw_h > 0.0 { 22.0 + vw_h + 28.0 } else { 8.0 }
         max_lbl_w_h = std.num.max<f32>(max_lbl_w_h, lw_h)
         max_right_w_h = std.num.max<f32>(max_right_w_h, row_right)
         rows.push(ChartRow {
             label: r.label.clone(), value: r.value, focus: r.focus, verdict: r.verdict.clone(),
             custom_color: r.custom_color,
-            label_h, label_v_lines: v_lines, label_v_ws: v_ws,
-            label_w_h: lw_h, label_w_v: max_vw, verdict_w_h: vw_h, verdict_w_v: vw_v, val_w_max,
+            label_h, label_primary, label_secondary,
+            label_v_lines: v_lines, label_v_ws: v_ws,
+            label_w_h: lw_h, label_w_v: max_vw,
+            primary_w, secondary_w,
+            verdict_w_h: vw_h, verdict_w_v: vw_v, val_w_max, val_w_40,
         })
     }
-    ReadyChart { card: cc.clone(), rows, max_val, max_lbl_w_h, max_right_w_h }
+
+    // Resolve `highlight_bars` tokens (falling back to `:focus` flags encoded in `data_spec`).
+    let hl_tokens = parse_bar_tokens(cc.highlight_bars)
+    let highlighted_flags: Vec<bool> = []
+    for r in rows {
+        let on = if !hl_tokens.is_empty() {
+            for tk in hl_tokens {
+                if bar_matches_token(r.label, tk) { break true }
+            } else {
+                false
+            }
+        } else {
+            r.focus
+        }
+        highlighted_flags.push(on)
+    }
+
+    // Resolve `keep_bars` order (`-1` means dropped when `keep_progress -> 1`).
+    let keep_tokens = parse_bar_tokens(cc.keep_bars)
+    let kept_indices: Vec<i32> = []
+    let kept_count: u64 = 0
+    for r in rows {
+        if keep_tokens.is_empty() {
+            kept_indices.push(-1i32)
+        } else {
+            let slot: i32 = -1i32
+            for tk in keep_tokens {
+                if bar_matches_token(r.label, tk) {
+                    slot = kept_count.to_i32()
+                    kept_count += 1
+                    break
+                }
+            }
+            kept_indices.push(slot)
+        }
+    }
+
+    // Direction badge text (`LOWER IS BETTER` when `lower_is_better: true`, or custom `axis_note`).
+    let badge_text = if !cc.axis_note.trim().is_empty() {
+        cc.axis_note.trim().clone()
+    } else if cc.lower_is_better {
+        "LOWER IS BETTER"
+    } else {
+        ""
+    }
+    let badge_pt = std.num.clamp<f32>(64.0 * (cc.box_width / 1560.0), 34.0, 64.0)
+    let badge_w = if badge_text.is_empty() { 0.0 } else { bloodshot.exact_advance(badge_text, badge_pt, DISPLAY_FONT) }
+
+    // Resolve arrow target bar index (when `arrow_label` is non-empty).
+    let arrow_bar_idx: i32 = -1i32
+    if !cc.arrow_label.trim().is_empty() && !cc.arrow_target.trim().is_empty() {
+        for i in 0..rows.len() {
+            if bar_matches_token(rows[i].label, cc.arrow_target) {
+                arrow_bar_idx = i.to_i32()
+                break
+            }
+        }
+    }
+
+    // Pre-layout arrow callout text metrics (exact tip/box coordinates are resolved dynamically in `draw`).
+    let arrow_callout: Option<ReadyArrowCallout> = if !cc.arrow_label.trim().is_empty() {
+        let pal = resolve_palette(cc.theme, cc.paper_color, cc.ink_color, cc.accent_color, cc.highlight_color)
+        let sp = ArrowCalloutSpec {
+            label: cc.arrow_label.clone()
+            box_cx: 540.0
+            box_cy: 330.0
+            tip_x: 868.0
+            tip_y: 482.0
+            bend: cc.arrow_bend
+            text_size: 52.0
+            max_box_width: 560.0
+            progress: cc.arrow_progress
+            paper_color: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            accent_color: pal.accent
+            case_color: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        }
+        .Some(sp.layout())
+    } else {
+        .None
+    }
+
+    ReadyChart {
+        card: cc.clone()
+        rows
+        max_val
+        max_lbl_w_h
+        max_right_w_h
+        badge_text
+        badge_w
+        badge_pt
+        kept_indices
+        kept_count
+        highlighted_flags
+        arrow_bar_idx
+        arrow_callout
+    }
 }
 
 pub struct ChartCard {
@@ -128,18 +288,34 @@ pub struct ChartCard {
     pub footnote: str = ""
     pub unit: str = ""
     pub data_spec: str = "Alpha:42;Beta:68;Gamma:94:focus:Fastest;Delta:57"
-    /// Optional 0-based inclusive bar index range to circle with a callout ring (e.g. "0..2").
+    /// Optional 0-based inclusive bar index range to circle with a callout ring (off by default).
     pub ring_range: str = ""
     /// 0 = Horizontal bars, 1 = Vertical columns
     pub orientation: i32 = 0i32
-    pub box_width: f32 = 1360.0
-    pub max_height: f32 = 846.0
+    /// Show bold top-right `LOWER IS BETTER` direction badge.
+    pub lower_is_better: bool = false
+    /// Optional comma-separated bar/family names to keep bright during `focus` (e.g. `"family_a_models"`).
+    pub highlight_bars: str = ""
+    /// Optional comma-separated bar names to keep during `keep_progress` (e.g. `"alpha,beta,gamma"`).
+    pub keep_bars: str = ""
+    /// 0..1 transition filtering down to `keep_bars` and expanding them into centered wide columns.
+    pub keep_progress: f32 = 0.0
+    /// Optional curved arrow callout anchored to a bar (`arrow_target`, e.g. `"bar:beta"`).
+    pub arrow_label: str = ""
+    pub arrow_target: str = ""
+    pub arrow_progress: f32 = 0.0
+    /// Optional nudge offsets for the arrow callout label box (`0, 0` = automatic placement).
+    pub arrow_pos_x: f32 = 0.0
+    pub arrow_pos_y: f32 = 0.0
+    pub arrow_bend: f32 = -0.25
+    pub box_width: f32 = 1560.0
+    pub max_height: f32 = 810.0
     pub pos_x: f32 = 0.0
-    pub pos_y: f32 = -90.0
+    pub pos_y: f32 = -99.0
     pub corners: f32 = 18.0
     pub reveal: f32 = 1.0
     pub focus: f32 = 0.0
-    pub theme: i32 = 1i32
+    pub theme: i32 = 0i32
     pub accent: i32 = 0i32
     pub paper_color: str = ""
     pub ink_color: str = ""
@@ -158,6 +334,16 @@ pub fn parse_chart_controls(mut p: bloodshot.FilmParams) -> ChartCard fails { bl
         data_spec: param_str(pdef, mut p, "data_spec")?
         ring_range: param_str(pdef, mut p, "ring_range")?
         orientation: param_choice_i32(pdef, mut p, "orientation")?
+        lower_is_better: param_bool(pdef, mut p, "lower_is_better")?
+        highlight_bars: param_str(pdef, mut p, "highlight_bars")?
+        keep_bars: param_str(pdef, mut p, "keep_bars")?
+        keep_progress: param_f32(pdef, mut p, "keep_progress")?
+        arrow_label: param_str(pdef, mut p, "arrow_label")?
+        arrow_target: param_str(pdef, mut p, "arrow_target")?
+        arrow_progress: param_f32(pdef, mut p, "arrow_progress")?
+        arrow_pos_x: param_f32(pdef, mut p, "arrow_pos_x")?
+        arrow_pos_y: param_f32(pdef, mut p, "arrow_pos_y")?
+        arrow_bend: param_f32(pdef, mut p, "arrow_bend")?
         box_width: param_f32(pdef, mut p, "box_width")?
         max_height: param_f32(pdef, mut p, "max_height")?
         pos_x: param_f32(pdef, mut p, "pos_x")?
@@ -202,8 +388,7 @@ priv fn parse_rows(spec: str) -> Vec<ChartRow> {
     rows
 }
 
-/// Format displayed value, keeping integer bars as clean integers during/after reveal so
-/// e.g. 64% never shows `63.9%` or widens past its measured label slot.
+/// Format displayed value, keeping integer bars as clean integers during/after reveal.
 priv fn format_val_for(v: f32, target: f32, unit: str) -> str {
     let target_is_int = (target - (target + 0.5).floor()).abs() < 0.05
     if target_is_int {
@@ -230,6 +415,11 @@ priv fn lerp_col(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
     }
 }
 
+priv fn chart_smooth(t: f32) -> f32 {
+    let x = std.num.clamp<f32>(t, 0.0, 1.0)
+    x * x * (3.0 - 2.0 * x)
+}
+
 pub fn ReadyChart.draw(
     rc: ReadyChart,
     mut stage: bloodshot.Stage,
@@ -240,68 +430,89 @@ pub fn ReadyChart.draw(
     let (acc_col, _acc_ink) = resolve_accent(cc.accent, cc.accent_color)
     let rows = rc.rows
     let max_val = rc.max_val
-    let focus_u = bloodshot.ease_at(bloodshot.Ease.whip(), std.num.clamp<f32>(cc.focus, 0.0, 1.0))
+    let focus_e = chart_smooth(cc.focus)
+    let kk = if rc.kept_count > 0 { chart_smooth(cc.keep_progress) } else { 0.0 }
 
     let cx = FRAME_W * 0.5 + cc.pos_x
     let cy = FRAME_H * 0.5 + cc.pos_y
     let card = ui.Rect.new(cx - cc.box_width * 0.5, cy - cc.max_height * 0.5, cc.box_width, cc.max_height)
 
-    let chrome = CardChrome { card_paper: pal.paper, corners: cc.corners, allow_bleed: false }
+    // Track target bar geometry so an explicit `arrow(...)` tracks the bar smoothly through `keep`.
+    let arrow_tip_x: f32 = card.x + card.w * 0.5
+    let arrow_tip_y: f32 = card.y + card.h * 0.5
+    let have_arrow_bar = false
+
+    let chrome = CardChrome { card_paper: pal.paper, corners: cc.corners, shadow_radius: 22.0, allow_bleed: false }
     chrome.paint_card(mut stage, mut v, card, 1.0, false, 0.0) { mut stage, mut v =>
-        let pad_x: f32 = 52.0
-        let pad_top: f32 = 42.0
+        let pad_x: f32 = 56.0
+        let pad_top: f32 = 46.0
         let mut_y = card.y + pad_top
+
         if !cc.title.is_empty() {
+            let title_pt: f32 = if cc.orientation == 1i32 { 46.0 } else { 52.0 }
             bloodshot.draw_text(mut v, mut stage, "ch-title", cc.title, bloodshot.TextSpec {
                 x: card.x + pad_x
                 y: mut_y
-                size_pt: 52.0
+                size_pt: title_pt
                 face: DISPLAY_FONT
                 ink: pal.ink
             })
-            mut_y += 62.0
+            mut_y += title_pt + 12.0
         }
         if !cc.subtitle.is_empty() {
             bloodshot.draw_text(mut v, mut stage, "ch-sub", cc.subtitle, bloodshot.TextSpec {
                 x: card.x + pad_x
                 y: mut_y
                 size_pt: 24.0
-                face: tweet.CHIRP
+                face: UI_FONT
                 ink: pal.quiet
             })
-            mut_y += 38.0
+            mut_y += 36.0
         }
-        if !cc.axis_note.is_empty() {
-            bloodshot.draw_text(mut v, mut stage, "ch-axis-note", cc.axis_note, bloodshot.TextSpec {
-                x: card.x + pad_x
-                y: mut_y
-                size_pt: 20.0
-                face: DISPLAY_FONT
-                ink: pal.accent
+
+        // Top-right bold direction badge (`LOWER IS BETTER`) when requested.
+        if !rc.badge_text.is_empty() {
+            let b_pad_x: f32 = 34.0 * (rc.badge_pt / 64.0)
+            let b_pad_top: f32 = 22.0 * (rc.badge_pt / 64.0)
+            let b_pad_bot: f32 = 16.0 * (rc.badge_pt / 64.0)
+            let bw = rc.badge_w + 2.0 * b_pad_x
+            let bh = rc.badge_pt + b_pad_top + b_pad_bot
+            let bx = card.x + card.w - 50.0 - bw
+            let by = card.y + 38.0
+            let _ = bloodshot.draw_panel(mut v, "ch-badge", ui.Rect.new(bx, by, bw, bh), bloodshot.PanelSpec {
+                radius: 14.0
+                fill: pal.accent
             })
-            mut_y += 30.0
+            bloodshot.draw_text(mut v, mut stage, "ch-badge-tx", rc.badge_text, bloodshot.TextSpec {
+                x: bx + b_pad_x
+                y: by + b_pad_top - 4.0
+                size_pt: rc.badge_pt
+                face: DISPLAY_FONT
+                ink: contrasting_ink(pal.accent)
+            })
         }
-        let _ = bloodshot.draw_panel(mut v, "ch-rule", ui.Rect.new(card.x + pad_x, mut_y + 4.0, card.w - 2.0 * pad_x, 3.0), bloodshot.PanelSpec { fill: pal.ink })
-        let plot_top = mut_y + 32.0
+
         let foot_h: f32 = if cc.footnote.is_empty() { 0.0 } else { 38.0 }
-        let plot_bottom = card.y + card.h - 44.0 - foot_h
         if !cc.footnote.is_empty() {
             bloodshot.draw_text(mut v, mut stage, "ch-foot", cc.footnote, bloodshot.TextSpec {
                 x: card.x + pad_x
                 y: card.y + card.h - 38.0
                 size_pt: 19.0
-                face: tweet.CHIRP
+                face: UI_FONT
                 ink: pal.quiet
             })
         }
-        let plot_h = std.num.max<f32>(120.0, plot_bottom - plot_top)
+
         let n = rows.len()
         if n == 0 { return }
-
         let base_bar = lerp_col(pal.ink, pal.paper, 0.58)
 
         if cc.orientation == 0i32 {
             // Horizontal bar layout
+            let _ = bloodshot.draw_panel(mut v, "ch-rule", ui.Rect.new(card.x + pad_x, mut_y + 4.0, card.w - 2.0 * pad_x, 3.0), bloodshot.PanelSpec { fill: pal.ink })
+            let plot_top = mut_y + 32.0
+            let plot_bottom = card.y + card.h - 44.0 - foot_h
+            let plot_h = std.num.max<f32>(120.0, plot_bottom - plot_top)
             let lbl_col_w = std.num.min<f32>(rc.max_lbl_w_h + 28.0, card.w * 0.32)
             let right_col_w = std.num.min<f32>(rc.max_right_w_h + 12.0, card.w * 0.36)
             let bar_left = card.x + pad_x + lbl_col_w
@@ -316,17 +527,15 @@ pub fn ReadyChart.draw(
                 let grow = bloodshot.ease_at(bloodshot.Ease.snap(), local_t)
                 let row_y = plot_top + i.to_f32() * row_step + (row_step - bar_h) * 0.5
                 let bw = std.num.max<f32>(8.0, bar_max_w * (r.value / max_val) * grow)
+                let is_hl = rc.highlighted_flags[i]
+                let dim = if is_hl { 0.0 } else { focus_e * 0.80 }
 
                 let native_col = match r.custom_color {
                     .Some(c) => c
-                    .None => if r.focus { acc_col } else { base_bar }
+                    .None => if is_hl { acc_col } else { base_bar }
                 }
-                let bar_col = if r.focus {
-                    native_col
-                } else {
-                    lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.55), focus_u)
-                }
-                let lbl_col = if r.focus { pal.ink } else { lerp_col(pal.ink, pal.quiet, focus_u * 0.75) }
+                let bar_col = lerp_col(native_col, pal.paper, dim)
+                let lbl_col = lerp_col(pal.ink, pal.paper, dim)
 
                 let _ = bloodshot.draw_panel(mut v, "tr-$i", ui.Rect.new(bar_left, row_y, bar_max_w, bar_h), bloodshot.PanelSpec {
                     radius: 10.0
@@ -352,12 +561,16 @@ pub fn ReadyChart.draw(
                     face: DISPLAY_FONT
                     ink: lbl_col
                 })
-                if !r.verdict.is_empty() && grow > 0.98 && focus_u > 0.02 {
-                    let vp = focus_u
+                if i.to_i32() == rc.arrow_bar_idx {
+                    arrow_tip_x = bar_left + bw + 8.0
+                    arrow_tip_y = row_y + bar_h * 0.5
+                    have_arrow_bar = true
+                }
+                if !r.verdict.is_empty() && grow > 0.98 && focus_e > 0.02 {
+                    let vp = focus_e
                     let vw = r.verdict_w_h + 24.0
                     let vh: f32 = 34.0
-                    let val_w = r.val_w_max
-                    let vx = std.num.min<f32>(val_x + val_w + 18.0, card.x + card.w - pad_x - vw)
+                    let vx = std.num.min<f32>(val_x + r.val_w_max + 18.0, card.x + card.w - pad_x - vw)
                     let vy = row_y + (bar_h - vh) * 0.5
                     let _ = bloodshot.draw_pill(mut v, "vp-$i", ui.Rect.new(vx, vy, vw, vh), bloodshot.PillSpec {
                         fill: ui.Color { a: vp, ..pal.highlight }
@@ -372,13 +585,10 @@ pub fn ReadyChart.draw(
                 }
             }
 
-            // Callout ring circling a contiguous horizontal bar group (e.g. "0..2").
             if parse_ring_range(cc.ring_range, n) is .Some((r0, r1)) && cc.reveal > 0.75 {
                 let y0 = plot_top + r0.to_f32() * row_step + 2.0
                 let y1 = plot_top + (r1 + 1).to_f32() * row_step - 2.0
-                let ring_x = card.x + pad_x - 14.0
-                let ring_w = card.w - 2.0 * pad_x + 28.0
-                let ring_r = ui.Rect.new(ring_x, y0, ring_w, std.num.max<f32>(24.0, y1 - y0))
+                let ring_r = ui.Rect.new(card.x + pad_x - 14.0, y0, card.w - 2.0 * pad_x + 28.0, std.num.max<f32>(24.0, y1 - y0))
                 let _ = bloodshot.draw_panel(mut v, "ch-ring-h", ring_r, bloodshot.PanelSpec {
                     radius: std.num.min<f32>(26.0, ring_r.h * 0.35)
                     fill: ui.Color { a: 0.08, ..pal.highlight }
@@ -387,71 +597,134 @@ pub fn ReadyChart.draw(
                 })
             }
         } else {
-            // Vertical column layout (stacked 2-line labels + auto-fit font scale so many columns never collide)
-            let plot_left = card.x + pad_x
-            let plot_w = card.w - 2.0 * pad_x
-            let base_y = plot_bottom - 76.0
-            let col_max_h = std.num.max<f32>(120.0, base_y - plot_top - 78.0)
-            let slot_w = plot_w / n.to_f32()
-            let col_w = std.num.clamp<f32>(slot_w * 0.60, 38.0, 96.0)
-            let max_col_lbl_w: f32 = 1.0
-            for r in rows { max_col_lbl_w = std.num.max<f32>(max_col_lbl_w, r.label_w_v) }
-            let lbl_fit = std.num.min<f32>(1.0, (slot_w - 12.0) / max_col_lbl_w)
-            let col_lbl_pt = std.num.clamp<f32>(19.0 * lbl_fit, 13.0, 19.0)
+            // Clean vertical column layout:
+            // pure paper, crisp 5px baseline, staggered grow, smooth opacity focus, smooth keep expansion.
+            let card_scale = card.w / 1560.0
+            let plot_left = card.x + 90.0 * card_scale
+            let plot_w = card.w - 180.0 * card_scale
+            let base_y = card.y + card.h - 134.0 - foot_h
+            let col_max_h = std.num.max<f32>(120.0, (base_y - (card.y + 150.0)) * 0.72)
 
-            for g in 1..4 {
-                let gy = base_y - col_max_h * (g.to_f32() / 3.0)
-                let _ = bloodshot.draw_panel(mut v, "grid-$g", ui.Rect.new(plot_left, gy, plot_w, 1.5), bloodshot.PanelSpec { fill: pal.rule })
-            }
-            let _ = bloodshot.draw_panel(mut v, "axis", ui.Rect.new(plot_left, base_y, plot_w, 3.0), bloodshot.PanelSpec { fill: pal.ink })
+            let slot_w = plot_w / n.to_f32()
+            let w_all = std.num.clamp<f32>(slot_w * 0.73, 44.0, 118.0 * card_scale)
+
+            let m_kept = std.num.max<u64>(1, rc.kept_count)
+            let kept_step = std.num.min<f32>(390.0 * card_scale, plot_w / m_kept.to_f32())
+            let w_kept = std.num.min<f32>(300.0 * card_scale, kept_step * 0.77)
+
+            // Fit base label font cleanly if many columns are packed tightly.
+            let max_p_w: f32 = 1.0
+            for r in rows { max_p_w = std.num.max<f32>(max_p_w, r.primary_w) }
+            let lbl_fit = std.num.min<f32>(1.0, (slot_w - 10.0) / max_p_w)
+            let base_p_pt = std.num.clamp<f32>(30.0 * lbl_fit, 16.0, 30.0)
+            let base_s_pt = std.num.clamp<f32>(21.0 * lbl_fit, 12.0, 21.0)
+            let base_val_pt = std.num.clamp<f32>(40.0 * card_scale, 24.0, 40.0)
+            let kept_val_pt = std.num.clamp<f32>(84.0 * card_scale, 44.0, 84.0)
+
+            // Stagger span: at `reveal = 1.0` every bar finishes cleanly; at `reveal = 0.6` right bars trail left bars.
+            let stagger_step: f32 = 0.08
+            let stagger_gain: f32 = 1.0 + stagger_step * (n - 1).to_f32()
 
             for i in 0..n {
                 let r = rows[i]
-                let stagger = i.to_f32() * 0.045
-                let local_t = std.num.clamp<f32>((cc.reveal - stagger) / std.num.max<f32>(0.25, 1.0 - n.to_f32() * 0.04), 0.0, 1.0)
-                let grow = bloodshot.ease_at(bloodshot.Ease.snap(), local_t)
-                let ch = std.num.max<f32>(8.0, col_max_h * (r.value / max_val) * grow)
-                let col_x = plot_left + i.to_f32() * slot_w + (slot_w - col_w) * 0.5
+                let q = rc.kept_indices[i]
+                let is_kept = q >= 0i32
+                let is_hl = rc.highlighted_flags[i]
+
+                let gi = chart_smooth(cc.reveal * stagger_gain - i.to_f32() * stagger_step)
+                let x_all = plot_left + slot_w * (i.to_f32() + 0.5)
+                let x_kept = card.x + card.w * 0.5 + (q.to_f32() - (m_kept - 1).to_f32() * 0.5) * kept_step
+
+                let col_cx = if is_kept { x_all + (x_kept - x_all) * kk } else { x_all }
+                let col_w = if is_kept { w_all + (w_kept - w_all) * kk } else { w_all * (1.0 - kk) }
+                let dim = if is_hl { 0.0 } else { focus_e * (1.0 - kk) * 0.80 }
+                let drop_o: f32 = if is_kept { 1.0 } else { 1.0 - std.num.min<f32>(1.0, kk * 2.0) }
+                let eff_alpha = (1.0 - dim) * drop_o
+
+                if eff_alpha <= 0.005 || col_w <= 1.0 { continue }
+
+                let ch = col_max_h * (r.value / max_val) * gi
+                let col_x = col_cx - col_w * 0.5
                 let col_y = base_y - ch
 
                 let native_col = match r.custom_color {
                     .Some(c) => c
-                    .None => if r.focus { acc_col } else { base_bar }
+                    .None => if is_hl { acc_col } else { base_bar }
                 }
-                let bar_col = if r.focus { native_col } else { lerp_col(native_col, lerp_col(pal.rule, pal.paper, 0.62), focus_u) }
-                let lbl_col = if r.focus { pal.ink } else { lerp_col(pal.ink, pal.quiet, focus_u * 0.80) }
+                let bar_col = lerp_col(pal.paper, native_col, eff_alpha)
+                let ink_col = lerp_col(pal.paper, pal.ink, eff_alpha)
+                let sub_col = lerp_col(pal.paper, pal.quiet, eff_alpha)
 
-                let _ = bloodshot.draw_panel(mut v, "col-$i", ui.Rect.new(col_x, col_y, col_w, ch), bloodshot.PanelSpec {
-                    radius: 10.0
-                    fill: bar_col
-                })
-                let val_str = format_val_for(r.value * grow, r.value, cc.unit)
-                let vw = r.val_w_max * 0.86
+                if ch > 1.5 {
+                    let top_rad = std.num.min<f32>(10.0, ch * 0.45)
+                    let _ = bloodshot.draw_panel(mut v, "col-$i", ui.Rect.new(col_x, col_y, col_w, ch), bloodshot.PanelSpec {
+                        radius: top_rad
+                        fill: bar_col
+                    })
+                    if ch > 12.0 {
+                        let _ = bloodshot.draw_panel(mut v, "colb-$i", ui.Rect.new(col_x, base_y - 10.0, col_w, 10.0), bloodshot.PanelSpec {
+                            radius: 0.0
+                            fill: bar_col
+                        })
+                    }
+                }
+
+                // Value label above bar (scales smoothly from 40pt -> 84pt on kept bars).
+                let val_pt = if is_kept { base_val_pt + (kept_val_pt - base_val_pt) * kk } else { base_val_pt }
+                let val_str = format_val_for(r.value * gi, r.value, cc.unit)
+                // Scale exact measured width proportionally for smooth zero-jitter centering.
+                let val_ratio = val_str.len().to_f32() / std.num.max<u64>(1, format_val_for(r.value, r.value, cc.unit).len()).to_f32()
+                let est_vw = r.val_w_40 * (val_pt / 40.0) * std.num.clamp<f32>(val_ratio, 0.55, 1.05)
+                let val_y = col_y - val_pt * 1.12 - 6.0
                 bloodshot.draw_text(mut v, mut stage, "cval-$i", val_str, bloodshot.TextSpec {
-                    x: col_x + (col_w - vw) * 0.5
-                    y: col_y - 34.0
-                    size_pt: 24.0
+                    x: col_cx - est_vw * 0.5
+                    y: val_y
+                    size_pt: val_pt
                     face: DISPLAY_FONT
-                    ink: lbl_col
+                    ink: ink_col
                 })
-                let col_cx = col_x + col_w * 0.5
-                for li in 0..r.label_v_lines.len() {
-                    let lw = r.label_v_ws[li] * (col_lbl_pt / 19.0)
-                    bloodshot.draw_text(mut v, mut stage, "clbl-$i-$li", r.label_v_lines[li], bloodshot.TextSpec {
-                        x: col_cx - lw * 0.5
-                        y: base_y + 12.0 + li.to_f32() * (col_lbl_pt * 1.18)
-                        size_pt: col_lbl_pt
+
+                // Two-line label below baseline (`Name` + muted `Family`), scaling 1.0x -> 1.55x on kept bars.
+                let lbl_sc: f32 = if is_kept { 1.0 + 0.55 * kk } else { 1.0 }
+                let p_pt = base_p_pt * lbl_sc
+                let s_pt = base_s_pt * lbl_sc
+                let p_w = r.primary_w * (p_pt / 30.0)
+                let lbl_y = base_y + 14.0
+                if !r.label_primary.is_empty() {
+                    bloodshot.draw_text(mut v, mut stage, "clbl1-$i", r.label_primary, bloodshot.TextSpec {
+                        x: col_cx - p_w * 0.5
+                        y: lbl_y
+                        size_pt: p_pt
                         face: DISPLAY_FONT
-                        ink: lbl_col
+                        ink: ink_col
                     })
                 }
-                if !r.verdict.is_empty() && grow > 0.98 && focus_u > 0.02 {
-                    let vp = focus_u
+                if !r.label_secondary.is_empty() {
+                    let s_w = r.secondary_w * (s_pt / 21.0)
+                    bloodshot.draw_text(mut v, mut stage, "clbl2-$i", r.label_secondary, bloodshot.TextSpec {
+                        x: col_cx - s_w * 0.5
+                        y: lbl_y + p_pt * 1.18 + 2.0
+                        size_pt: s_pt
+                        face: DISPLAY_FONT
+                        ink: sub_col
+                    })
+                }
+
+                // Record arrow target coordinates on the matching bar.
+                if i.to_i32() == rc.arrow_bar_idx {
+                    arrow_tip_x = col_cx - col_w * 0.30
+                    arrow_tip_y = col_y - val_pt * 0.48
+                    have_arrow_bar = true
+                }
+
+                // Optional verdict pill (only rendered if caller explicitly supplied verdict text).
+                if !r.verdict.is_empty() && gi > 0.98 && focus_e > 0.02 && kk < 0.1 {
+                    let vp = focus_e * (1.0 - kk * 10.0)
                     if vp > 0.02 {
                         let pw = r.verdict_w_v + 20.0
                         let ph: f32 = 30.0
-                        let px = col_x + (col_w - pw) * 0.5
-                        let py = col_y - 72.0
+                        let px = col_cx - pw * 0.5
+                        let py = val_y - ph - 8.0
                         let _ = bloodshot.draw_pill(mut v, "cvp-$i", ui.Rect.new(px, py, pw, ph), bloodshot.PillSpec {
                             fill: ui.Color { a: vp, ..pal.highlight }
                         })
@@ -465,8 +738,14 @@ pub fn ReadyChart.draw(
                     }
                 }
             }
-            // Callout ring circling a contiguous vertical column group (e.g. "0..2").
-            if parse_ring_range(cc.ring_range, n) is .Some((r0, r1)) && cc.reveal > 0.75 {
+
+            // Crisp 5px dark baseline drawn right over the bar bases.
+            let _ = bloodshot.draw_panel(mut v, "axis", ui.Rect.new(card.x + pad_x, base_y, card.w - 2.0 * pad_x, 5.0), bloodshot.PanelSpec {
+                fill: pal.ink
+            })
+
+            // Optional callout ring (only drawn when `ring_range` is explicitly populated).
+            if parse_ring_range(cc.ring_range, n) is .Some((r0, r1)) && cc.reveal > 0.75 && kk < 0.1 {
                 let x0 = plot_left + r0.to_f32() * slot_w + 4.0
                 let x1 = plot_left + (r1 + 1).to_f32() * slot_w - 4.0
                 let max_grp: f32 = 0.0
@@ -484,5 +763,29 @@ pub fn ReadyChart.draw(
                 })
             }
         }
+    }
+
+    // Explicit arrow callout drawn cleanly above the chart card (`arrow(label, bar(...))`).
+    if rc.arrow_callout is .Some(base_arw) && cc.arrow_progress > 0.005 {
+        let (auto_cx, auto_cy, auto_bend) = auto_callout_placement(arrow_tip_x, arrow_tip_y, base_arw.box_w, base_arw.box_h, true)
+        let box_cx = if cc.arrow_pos_x.abs() > 0.5 { FRAME_W * 0.5 + cc.arrow_pos_x } else { auto_cx }
+        let box_cy = if cc.arrow_pos_y.abs() > 0.5 { FRAME_H * 0.5 + cc.arrow_pos_y } else { auto_cy }
+        let eff_bend = if cc.arrow_bend.abs() > 0.001 { cc.arrow_bend } else { auto_bend }
+        let tip_x = if have_arrow_bar { arrow_tip_x } else { card.x + card.w * 0.5 }
+        let tip_y = if have_arrow_bar { arrow_tip_y } else { card.y + card.h * 0.5 }
+        let live_arw = ReadyArrowCallout {
+            spec: ArrowCalloutSpec {
+                box_cx
+                box_cy
+                tip_x
+                tip_y
+                bend: eff_bend
+                progress: cc.arrow_progress
+                accent_color: pal.accent
+                ..base_arw.spec.clone()
+            }
+            ..base_arw.clone()
+        }
+        live_arw.draw(mut stage, mut v, "ch-arw")
     }
 }

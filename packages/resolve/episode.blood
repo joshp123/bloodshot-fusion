@@ -80,12 +80,34 @@ pub fn thing_several(move things: Vec<Thing>, arrange: Arrange = Arrange {}) -> 
     .Several { things: move things, arrange }
 }
 
+/// Chart dataset registered in `EpisodeAssets.charts` by short name.
+pub struct ChartAsset {
+    pub title: str
+    pub subtitle: str = ""
+    pub unit: str = ""
+    pub bars: Vec<design.Bar>
+    pub orientation: i32 = 1i32
+}
+
+/// Default model/composer styling for `prompt(...)` blocks supplied by the show/episode.
+pub struct PromptDefaults {
+    pub model_name: str = "Model"
+    pub model_effort: str = "High"
+    pub model_icon: i32 = 0i32
+    pub model_color: str = "#D97757"
+    pub placeholder: str = "Ask anything. @ files, $ skills, / commands"
+}
+
 /// Asset lookup table mapping short names (e.g. `"hero_post"`) to URLs/IDs or file paths.
 pub struct EpisodeAssets {
     pub tweets: Map<str, str> = Map.new()
     pub pictures: Map<str, str> = Map.new()
     pub clips: Map<str, str> = Map.new()
+    /// Optional clip-name -> graded flag map (`true` shows `Graded | Rec.709` under `under=camera_settings`).
+    pub graded_clips: Map<str, bool> = Map.new()
     pub pages: Map<str, str> = Map.new()
+    pub charts: Map<str, ChartAsset> = Map.new()
+    pub prompt_defaults: PromptDefaults = PromptDefaults {}
 }
 
 /// Default animation timing policy for unpinned and spoken-word-pinned moves.
@@ -94,6 +116,9 @@ pub struct MoveTiming {
     pub scroll_duration_s: f64 = 1.2
     pub highlight_duration_s: f64 = 0.65
     pub push_in_duration_s: f64 = 1.0
+    pub grow_duration_s: f64 = 1.5
+    pub keep_duration_s: f64 = 0.9
+    pub arrow_duration_s: f64 = 0.4
     pub lead_in_s: f64 = 0.6
     pub step_gap_s: f64 = 0.85
     pub tail_hold_s: f64 = 1.4
@@ -104,6 +129,10 @@ pub enum MoveAction {
     ScrollTo { place: tweet.PlaceSpec, offset_s: f64, pinned: bool }
     Highlight { place: tweet.PlaceSpec, offset_s: f64, pinned: bool }
     PushIn { place: tweet.PlaceSpec, offset_s: f64, pinned: bool }
+    Grow { offset_s: f64, pinned: bool }
+    Keep { bars: Vec<str>, offset_s: f64, pinned: bool }
+    Arrow { label: str, to: tweet.PlaceSpec, offset_s: f64, pinned: bool }
+    Note { head: str, rest: str, at: AtPos, offset_s: f64, pinned: bool }
 }
 
 /// Collects moves inside `Moment.animate(...)`, resolving inner `when(speaker, said)` against the
@@ -157,6 +186,29 @@ pub fn MoveTrack.push_in(mut t: MoveTrack, to: tweet.PlaceSpec) {
     t.actions.push(.PushIn { place: to.clone(), offset_s: off, pinned })
 }
 
+pub fn MoveTrack.grow(mut t: MoveTrack) {
+    let (off, pinned) = t.next_offset(t.timing.grow_duration_s)
+    t.actions.push(.Grow { offset_s: off, pinned })
+}
+
+pub fn MoveTrack.keep(mut t: MoveTrack, bars: Vec<str>) {
+    let (off, pinned) = t.next_offset(t.timing.keep_duration_s)
+    t.actions.push(.Keep { bars: bars.clone(), offset_s: off, pinned })
+}
+
+/// Add a label with an explicit curved arrow pointing at `to` (bar, words, or place).
+pub fn MoveTrack.arrow(mut t: MoveTrack, label: str, to: tweet.PlaceSpec) {
+    if to is .Undecided { return }
+    let (off, pinned) = t.next_offset(t.timing.arrow_duration_s)
+    t.actions.push(.Arrow { label: label.clone(), to: to.clone(), offset_s: off, pinned })
+}
+
+/// Place a torn-paper note overlay timed to the current moment inside `animate(...)`.
+pub fn MoveTrack.note(mut t: MoveTrack, words: str, rest: str = "", at: AtPos = .Right) {
+    let (off, pinned) = t.next_offset(0.35)
+    t.actions.push(.Note { head: words.clone(), rest: rest.clone(), at, offset_s: off, pinned })
+}
+
 /// Pin nested moves to a spoken phrase inside the clip.
 pub fn MoveTrack.when(mut t: MoveTrack, speaker: str, said: str, body: (mut MoveTrack) -> ()) {
     let found: Result<SpokenSpan, str> = try {
@@ -182,6 +234,19 @@ pub fn MoveTrack.when(mut t: MoveTrack, speaker: str, said: str, body: (mut Move
     }
 }
 
+pub struct PlannedOverlayNote {
+    pub head: str
+    pub rest: str
+    pub at: AtPos
+    pub offset_s: f64
+}
+
+pub struct PlannedOverlayArrow {
+    pub label: str
+    pub to: tweet.PlaceSpec
+    pub offset_s: f64
+}
+
 pub struct CompiledMoves {
     pub scroll_target: str
     pub scroll_stops: Vec<Cue>
@@ -189,6 +254,16 @@ pub struct CompiledMoves {
     pub highlight_stops: Vec<Cue>
     pub push_in_target: str
     pub push_in_stops: Vec<Cue>
+    pub grow: Option<Cue> = .None
+    pub chart_highlight_bars: str = ""
+    pub chart_focus: Option<Cue> = .None
+    pub keep_bars: str = ""
+    pub keep: Option<Cue> = .None
+    pub chart_arrow_label: str = ""
+    pub chart_arrow_target: str = ""
+    pub chart_arrow: Option<Cue> = .None
+    pub overlay_arrows: Vec<PlannedOverlayArrow> = []
+    pub overlay_notes: Vec<PlannedOverlayNote> = []
     pub min_duration_s: f64
 }
 
@@ -200,6 +275,16 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
     let hl_times: Vec<(f64, f64)> = []
     let push_places: Vec<tweet.PlaceSpec> = [.Top]
     let push_times: Vec<(f64, f64)> = []
+    let grow_cue: Option<Cue> = .None
+    let bar_hl_names: Vec<str> = []
+    let chart_focus: Option<Cue> = .None
+    let keep_bars = ""
+    let keep_cue: Option<Cue> = .None
+    let chart_arrow_label = ""
+    let chart_arrow_target = ""
+    let chart_arrow: Option<Cue> = .None
+    let overlay_arrows: Vec<PlannedOverlayArrow> = []
+    let overlay_notes: Vec<PlannedOverlayNote> = []
     let max_end_s: f64 = 0.0
 
     for act in actions {
@@ -211,15 +296,54 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
                 if end_s > max_end_s { max_end_s = end_s }
             }
             .Highlight { place, offset_s, .. } => {
-                hl_places.push(place.clone())
-                let end_s = offset_s + timing.highlight_duration_s
-                hl_times.push((offset_s, end_s))
-                if end_s > max_end_s { max_end_s = end_s }
+                match place {
+                    .Bar { name } => {
+                        bar_hl_names.push(name.clone())
+                        let end_s = offset_s + timing.highlight_duration_s
+                        if chart_focus.is_none() {
+                            chart_focus = .Some(Cue.glide(offset_s, end_s))
+                        }
+                        if end_s > max_end_s { max_end_s = end_s }
+                    }
+                    _ => {
+                        hl_places.push(place.clone())
+                        let end_s = offset_s + timing.highlight_duration_s
+                        hl_times.push((offset_s, end_s))
+                        if end_s > max_end_s { max_end_s = end_s }
+                    }
+                }
             }
             .PushIn { place, offset_s, .. } => {
                 push_places.push(place.clone())
                 let end_s = offset_s + timing.push_in_duration_s
                 push_times.push((offset_s, end_s))
+                if end_s > max_end_s { max_end_s = end_s }
+            }
+            .Grow { offset_s, .. } => {
+                let end_s = offset_s + timing.grow_duration_s
+                grow_cue = .Some(Cue.glide(offset_s, end_s))
+                if end_s > max_end_s { max_end_s = end_s }
+            }
+            .Keep { bars, offset_s, .. } => {
+                keep_bars = std.text.join(bars, ",")
+                let end_s = offset_s + timing.keep_duration_s
+                keep_cue = .Some(Cue.glide(offset_s, end_s))
+                if end_s > max_end_s { max_end_s = end_s }
+            }
+            .Arrow { label, to, offset_s, .. } => {
+                let end_s = offset_s + timing.arrow_duration_s
+                if to is .Bar { name } {
+                    chart_arrow_label = label.clone()
+                    chart_arrow_target = "bar:$name"
+                    chart_arrow = .Some(Cue.glide(offset_s, end_s))
+                } else {
+                    overlay_arrows.push(PlannedOverlayArrow { label: label.clone(), to: to.clone(), offset_s })
+                }
+                if end_s > max_end_s { max_end_s = end_s }
+            }
+            .Note { head, rest, at, offset_s, .. } => {
+                overlay_notes.push(PlannedOverlayNote { head: head.clone(), rest: rest.clone(), at, offset_s })
+                let end_s = offset_s + 1.5
                 if end_s > max_end_s { max_end_s = end_s }
             }
         }
@@ -268,6 +392,16 @@ pub fn compile_moves(actions: Vec<MoveAction>, timing: MoveTiming) -> CompiledMo
         highlight_stops
         push_in_target
         push_in_stops
+        grow: grow_cue
+        chart_highlight_bars: std.text.join(bar_hl_names, ",")
+        chart_focus
+        keep_bars
+        keep: keep_cue
+        chart_arrow_label
+        chart_arrow_target
+        chart_arrow
+        overlay_arrows
+        overlay_notes
         min_duration_s: min_dur
     }
 }
@@ -438,8 +572,21 @@ priv fn Moment.place_thing(
         }
         .Text { head, rest } => {
             let id = m.next_id("txt", "note")
-            let pos_x: f32 = match put.at { .Left => -480.0, .Right => 480.0, _ => 0.0 }
-            let pos_y: f32 = match put.at { .Top => -340.0, _ => -220.0 }
+            let is_torn = put.on == .TornPaper
+            let anchor: i32 = match put.at { .Left => 0i32, .Right => 1i32, .Top => 2i32, .Middle => 3i32 }
+            let box_w: f32 = if is_torn {
+                if put.at == .Top { 1500.0 } else if rest.is_empty() { 560.0 } else { 780.0 }
+            } else {
+                520.0
+            }
+            let pos_x: f32 = if is_torn { 0.0 } else { match put.at { .Left => -480.0, .Right => 480.0, _ => 0.0 } }
+            let pos_y: f32 = if is_torn {
+                if put.over == .LastThing && put.at == .Right && rest.is_empty() { -410.0 }
+                else if put.over == .Camera && put.at != .Top { 30.0 }
+                else { 0.0 }
+            } else {
+                match put.at { .Top => -340.0, _ => -220.0 }
+            }
             m.ep.show.note(NotePlacement {
                 id: id.clone()
                 name: head.clone()
@@ -448,12 +595,148 @@ priv fn Moment.place_thing(
                 track: if put.over == .LastThing || put.over == .Camera { m.ep.track + 1u32 } else { m.ep.track }
                 text: head.clone()
                 subtext: rest.clone()
+                role: if is_torn { 5i32 } else { 0i32 }
+                anchor
                 pos_x
                 pos_y
+                box_width: box_w
+                text_size: if is_torn { if rest.is_empty() { 46.0 } else { 52.0 } } else { 56.0 }
+                tilt_deg: 0.0
+                reveal: .Some(Cue.glide(0.0, 0.35))
             })?
         }
+        .Prompt { words } => {
+            let id = m.next_id("prm", "prompt")
+            let pd = m.ep.assets.prompt_defaults
+            let type_end = std.num.clamp<f64>(words.len().to_f64() * 0.045, 1.4, 3.0)
+            let send_at = type_end + 0.5
+            let clip_dur = std.num.max<f64>(dur_s, send_at + 2.4)
+            m.ep.show.prompt(PromptPlacement {
+                id: id.clone()
+                name: "Prompt"
+                at
+                seconds: clip_dur
+                track: m.ep.track
+                prompt_text: words.clone()
+                model_name: pd.model_name.clone()
+                model_effort: pd.model_effort.clone()
+                model_icon: pd.model_icon
+                model_color: pd.model_color.clone()
+                placeholder: pd.placeholder.clone()
+                type_cue: .Some(Cue.glide(0.4, 0.4 + type_end))
+                send_cue: .Some(Cue.glide(send_at, send_at + 0.65))
+                elapsed_cue: .Some(Cue.range(send_at, clip_dur, 1.0, std.num.max<f32>(2.0, (clip_dur - send_at).to_f32())))
+            })?
+            m.ep.last_clip_id = id
+        }
+        .Chart { name, look } => {
+            let id = m.next_id("ch", name)
+            let (title, subtitle, unit, bars, orientation): (str, str, str, Vec<design.Bar>, i32) = match m.ep.assets.charts.lookup(name) {
+                .Some(ca) => (ca.title.clone(), ca.subtitle.clone(), ca.unit.clone(), ca.bars.clone(), ca.orientation)
+                .None => (name.clone(), "", "", [], 1i32)
+            }
+            let (rev_cue, hl_bars, foc_cue, kp_bars, kp_cue, arw_lbl, arw_tgt, arw_cue): (Option<Cue>, str, Option<Cue>, str, Option<Cue>, str, str, Option<Cue>) = match compiled {
+                .Some(cm) => (cm.grow, cm.chart_highlight_bars.clone(), cm.chart_focus, cm.keep_bars.clone(), cm.keep, cm.chart_arrow_label.clone(), cm.chart_arrow_target.clone(), cm.chart_arrow)
+                .None => (.None, "", .None, "", .None, "", "", .None)
+            }
+            m.ep.show.chart(ChartPlacement {
+                id: id.clone()
+                name: title.clone()
+                at
+                seconds: dur_s
+                track: m.ep.track
+                title
+                subtitle
+                unit
+                bars
+                orientation
+                lower_is_better: look.lower_is_better
+                highlight_bars: hl_bars
+                keep_bars: kp_bars
+                keep: kp_cue
+                arrow_label: arw_lbl
+                arrow_target: arw_tgt
+                arrow: arw_cue
+                reveal: rev_cue
+                focus: foc_cue
+            })?
+            m.ep.last_clip_id = id
+        }
+        .Several { things, arrange } => {
+            if arrange.under == .CameraSettings {
+                let paths: Vec<str> = []
+                let graded: Vec<bool> = []
+                for th in things {
+                    if th is .Clip { name } {
+                        paths.push(m.ep.assets.clips.lookup(name) ?? name.clone())
+                        graded.push(m.ep.assets.graded_clips.lookup(name) ?? false)
+                    }
+                }
+                if !paths.is_empty() {
+                    let id = m.next_id("camset", "row")
+                    m.ep.show.camera_settings(CameraSettingsPlacement {
+                        id: id.clone()
+                        name: "Camera settings"
+                        at
+                        seconds: dur_s
+                        track: m.ep.track + 1u32
+                        video_paths: paths
+                        graded_flags: graded
+                    })?
+                }
+            }
+        }
         _ => {
-            // Extension point for later primitives (`Page`, `Chart`, `Prompt`, `Several`).
+            // Extension point for layout primitives (`Page`, `Several` rows/piles).
+        }
+    }
+
+    // Place any child overlay notes (`t.note(...)`, `p.note(...)`) and non-chart arrows (`p.arrow(...)`).
+    if compiled is .Some(cm) {
+        let host_img = match thing {
+            .Picture { name } => m.ep.assets.pictures.lookup(name) ?? name.clone()
+            _ => ""
+        }
+        for oa in cm.overlay_arrows {
+            let aid = m.next_id("arw", "callout")
+            let rem_s = std.num.max<f64>(1.2, dur_s - oa.offset_s)
+            m.ep.show.note(NotePlacement {
+                id: aid
+                name: oa.label.clone()
+                at: At.seconds(tl_s + oa.offset_s)
+                seconds: rem_s
+                track: m.ep.track + 1u32
+                text: oa.label.clone()
+                role: 6i32
+                pos_x: -640.0
+                pos_y: -380.0
+                text_size: 50.0
+                target_image: host_img.clone()
+                target_place: tweet.encode_place(oa.to)
+                reveal: .Some(Cue.glide(0.0, 0.35))
+            })?
+        }
+        for on in cm.overlay_notes {
+            let nid = m.next_id("ovnote", "torn")
+            let rem_s = std.num.max<f64>(1.2, dur_s - on.offset_s)
+            let anchor: i32 = match on.at { .Left => 0i32, .Right => 1i32, .Top => 2i32, .Middle => 3i32 }
+            m.ep.show.note(NotePlacement {
+                id: nid
+                name: on.head.clone()
+                at: At.seconds(tl_s + on.offset_s)
+                seconds: rem_s
+                track: m.ep.track + 1u32
+                text: on.head.clone()
+                subtext: on.rest.clone()
+                role: 5i32
+                anchor
+                pos_x: 0.0
+                pos_y: 0.0
+                box_width: if on.rest.is_empty() { 560.0 } else { 640.0 }
+                text_size: if on.rest.is_empty() { 48.0 } else { 52.0 }
+                tilt_deg: 0.0
+                reveal: .Some(Cue.glide(0.0, 0.35))
+            })?
         }
     }
 }

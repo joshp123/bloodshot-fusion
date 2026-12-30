@@ -11,7 +11,7 @@ priv struct OverlaysRig {
 }
 
 priv fn build_overlays_rig(mut seq: bloodshot.Seq, start_ns: u64, earth: tweet.MipSet) -> OverlaysRig
-    needs { bloodshot.TextHost }
+    needs { bloodshot.TextHost, tweet.MipHost }
 {
     let p_label = seq.prop("ov.label", 0.0)
     let p_credit = seq.prop("ov.credit", 0.0)

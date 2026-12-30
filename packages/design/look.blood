@@ -7,10 +7,13 @@ pub const FRAME_W: f32 = 1920.0
 pub const FRAME_H: f32 = 1080.0
 
 /// Central font-slot registry so stock primitives and channel extensions never collide:
+///   0..=15  built-in system UI faces (`ui.FACE_REGULAR` / `ui.FACE_MEDIUM`, i.e. `-apple-system`)
 ///   16..=31 reserved for stock `tweet` + `design` (16=CHIRP, 17=CHIRP_BOLD, 18=DISPLAY_FONT)
 ///   32..=63 available for downstream show extensions (custom operator/brand typefaces)
 pub const STOCK_FONT_SLOT_START: u8 = 16u8
 pub const DISPLAY_FONT: u8 = 18u8
+pub const UI_FONT: u8 = ui.FACE_REGULAR
+pub const UI_FONT_MEDIUM: u8 = ui.FACE_MEDIUM
 pub const STOCK_FONT_SLOT_END: u8 = 31u8
 pub const SHOW_FONT_SLOT_START: u8 = 32u8
 

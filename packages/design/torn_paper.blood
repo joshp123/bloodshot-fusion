@@ -1,0 +1,347 @@
+/// Procedural torn-paper overlay primitive used for speaker badges and editorial notes.
+/// Grows vertically to fit any wrapped length of `head` and optional `rest` text, renders
+/// seam-free centroid-fanned 4K vector polygons (white border + colored paper + 4-point star),
+/// and bleeds cleanly off-screen on the anchored side (`Left` / `Right`) or floats at `Top`.
+namespace design
+
+/// Anchor edge for torn-paper badges and notes.
+@derive(Copy, Eq)
+pub enum TornAnchor {
+    Left
+    Right
+    Top
+    Middle
+}
+
+pub fn torn_anchor_from_i32(v: i32) -> TornAnchor {
+    if v == 1i32 { .Right }
+    else if v == 2i32 { .Top }
+    else if v == 3i32 { .Middle }
+    else { .Left }
+}
+
+pub struct TornPaperSpec {
+    pub head: str
+    pub rest: str = ""
+    pub anchor: TornAnchor = .Left
+    /// Explicit card width in 1920x1080 logical px (`<= 0.0` picks a sensible width per anchor).
+    pub width: f32 = 0.0
+    pub text_size: f32 = 54.0
+    /// Optional fine-tune offset from the anchor default position (or absolute center offset for `Middle`).
+    pub pos_x: f32 = 0.0
+    pub pos_y: f32 = 0.0
+    /// Rotation angle in degrees (`0.0` uses the anchor default when `use_default_tilt` is true).
+    pub tilt_deg: f32 = 0.0
+    pub use_default_tilt: bool = true
+    pub show_star: bool = true
+    pub progress: f32 = 1.0
+    pub paper_color: ui.Color = ui.Color.srgb(37u8, 65u8, 220u8, 1.0)
+    pub border_color: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub head_ink: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub rest_ink: ui.Color = ui.Color.srgb(183u8, 253u8, 0u8, 1.0)
+    pub seed: u32 = 3u32
+}
+
+pub struct ReadyTornPaper {
+    pub spec: TornPaperSpec
+    pub head_lines: Vec<str>
+    pub head_ws: Vec<f32>
+    pub rest_lines: Vec<str>
+    pub rest_ws: Vec<f32>
+    pub box_w: f32
+    pub box_h: f32
+    pub head_pt: f32
+    pub rest_pt: f32
+}
+
+/// Exact CoreText word wrapper for display text (`\n` and `\\n` force explicit line breaks).
+pub fn wrap_display_lines(text: str, size_pt: f32, max_w: f32, face: u8) -> (Vec<str>, Vec<f32>)
+    needs { bloodshot.TextHost }
+{
+    let clean = text.replace("\\n", "\n")
+    let out_lines: Vec<str> = []
+    let out_ws: Vec<f32> = []
+    if clean.trim().is_empty() { return (out_lines, out_ws) }
+    let eff_max = std.num.max<f32>(80.0, max_w)
+    for para in clean.split("\n") {
+        let p = para.trim()
+        if p.is_empty() {
+            out_lines.push("")
+            out_ws.push(0.0)
+            continue
+        }
+        let words = p.split(" ")
+        let cur = ""
+        for raw_w in words {
+            let w = raw_w.trim()
+            if w.is_empty() { continue }
+            if cur.is_empty() {
+                cur = w.clone()
+            } else {
+                let candidate = "$cur $w"
+                let cw = bloodshot.exact_advance(candidate, size_pt, face)
+                if cw <= eff_max {
+                    cur = candidate
+                } else {
+                    out_ws.push(bloodshot.exact_advance(cur, size_pt, face))
+                    out_lines.push(cur)
+                    cur = w.clone()
+                }
+            }
+        }
+        if !cur.is_empty() {
+            out_ws.push(bloodshot.exact_advance(cur, size_pt, face))
+            out_lines.push(cur)
+        }
+    }
+    (out_lines, out_ws)
+}
+
+pub fn TornPaperSpec.layout(spec: TornPaperSpec) -> ReadyTornPaper needs { bloodshot.TextHost } {
+    let head_pt = std.num.clamp<f32>(spec.text_size, 20.0, 120.0)
+    let rest_pt = head_pt * 0.80
+    let box_w: f32 = if spec.width > 80.0 {
+        spec.width
+    } else {
+        match spec.anchor {
+            .Top => 1500.0
+            .Left => 760.0
+            .Right => 640.0
+            .Middle => 760.0
+        }
+    }
+    let pad_x: f32 = 74.0
+    let inner_w = std.num.max<f32>(160.0, box_w - 2.0 * pad_x)
+    let (head_lines, head_ws) = wrap_display_lines(spec.head, head_pt, inner_w, DISPLAY_FONT)
+    let (rest_lines, rest_ws) = wrap_display_lines(spec.rest, rest_pt, inner_w, DISPLAY_FONT)
+
+    let head_lh = head_pt * 1.12
+    let rest_lh = rest_pt * 1.20
+    let head_h = head_lines.len().to_f32() * head_lh
+    let rest_h = rest_lines.len().to_f32() * rest_lh
+    let gap_h: f32 = if !head_lines.is_empty() && !rest_lines.is_empty() { 18.0 } else { 0.0 }
+    let pad_y: f32 = 52.0
+    let box_h = std.num.max<f32>(120.0, head_h + gap_h + rest_h + 2.0 * pad_y)
+
+    ReadyTornPaper {
+        spec: spec.clone()
+        head_lines
+        head_ws
+        rest_lines
+        rest_ws
+        box_w
+        box_h
+        head_pt
+        rest_pt
+    }
+}
+
+/// Deterministic integer hash mapped to `[-amp, +amp]` for reproducible torn paper teeth.
+@overflow(wrap)
+priv fn torn_jitter(seed: u32, idx: u32, amp: f32) -> f32 {
+    let x = seed * 747796405u32 + idx * 2891336453u32 + 1013904223u32
+    let y = ((x >> ((x >> 28u32) + 4u32)) ^ x) * 277803737u32
+    let z = (y >> 22u32) ^ y
+    let u = (z & 0xFFFFu32).to_f32() / 65535.0
+    (u * 2.0 - 1.0) * amp
+}
+
+/// Build the clockwise perimeter of a torn-paper sheet inside `(ox, oy, w, h)`.
+/// `open_side`: 0 = closed on all sides, 1 = open left edge, 2 = open right edge.
+priv fn build_torn_perimeter(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    inset: f32,
+    amp: f32,
+    step: f32,
+    open_side: i32,
+    seed: u32,
+) -> Vec<ui.canvas.Pt> {
+    let x0 = ox + inset
+    let y0 = oy + inset
+    let x1 = ox + w - inset
+    let y1 = oy + h - inset
+    let pts: Vec<ui.canvas.Pt> = []
+    let idx: u32 = 0u32
+    let st = std.num.max<f32>(8.0, step)
+
+    // Top edge: left -> right
+    let x = x0
+    while x < x1 {
+        let j = torn_jitter(seed, idx, amp)
+        pts.push(ui.canvas.Pt.new(x, y0 + j))
+        idx += 1u32
+        x += st
+    }
+    // Right edge: top -> bottom
+    let y = y0
+    while y < y1 {
+        let j = if open_side == 2i32 { 44.0 } else { torn_jitter(seed, idx, amp) }
+        pts.push(ui.canvas.Pt.new(x1 + j, y))
+        idx += 1u32
+        y += st
+    }
+    // Bottom edge: right -> left
+    let bx = x1
+    while bx > x0 {
+        let j = torn_jitter(seed, idx, amp)
+        pts.push(ui.canvas.Pt.new(bx, y1 + j))
+        idx += 1u32
+        bx -= st
+    }
+    // Left edge: bottom -> top
+    let by = y1
+    while by > y0 {
+        let j = if open_side == 1i32 { -44.0 } else { torn_jitter(seed, idx, amp) }
+        pts.push(ui.canvas.Pt.new(x0 + j, by))
+        idx += 1u32
+        by -= st
+    }
+    pts
+}
+
+/// Fill any star-shaped polygon (torn paper sheet, 4-point star) via a centroid triangle fan
+/// with sharp interior seams and sub-pixel anti-aliased outer edges.
+pub fn fill_star_polygon(
+    mut stage: bloodshot.Stage,
+    cx: f32,
+    cy: f32,
+    pts: [ui.canvas.Pt],
+    ink: ui.Color,
+    alpha: f32,
+) {
+    let a = std.num.clamp<f32>(alpha, 0.0, 1.0)
+    if pts.len < 3 || a <= 0.001 { return }
+    let flags = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
+    for i in 0..pts.len {
+        let p1 = pts[i]
+        let p2 = pts[(i + 1) % pts.len]
+        stage.tri(ui.engine.tri_solid(cx, cy, p1.x, p1.y, p2.x, p2.y, ink, a, ui.engine.NO_CLIP, flags))
+    }
+}
+
+/// Draw a 4-point sparkle star centered at `(cx, cy)` with outer radius `r_out` and inner radius `r_in`.
+priv fn draw_sparkle_star(
+    mut stage: bloodshot.Stage,
+    cx: f32,
+    cy: f32,
+    r_out: f32,
+    r_in: f32,
+    ink: ui.Color,
+    alpha: f32,
+) {
+    let pts: [ui.canvas.Pt; 8] = [
+        ui.canvas.Pt.new(cx, cy - r_out),
+        ui.canvas.Pt.new(cx + r_in, cy - r_in),
+        ui.canvas.Pt.new(cx + r_out, cy),
+        ui.canvas.Pt.new(cx + r_in, cy + r_in),
+        ui.canvas.Pt.new(cx, cy + r_out),
+        ui.canvas.Pt.new(cx - r_in, cy + r_in),
+        ui.canvas.Pt.new(cx - r_out, cy),
+        ui.canvas.Pt.new(cx - r_in, cy - r_in),
+    ]
+    fill_star_polygon(mut stage, cx, cy, pts, ink, alpha)
+}
+
+pub fn ReadyTornPaper.draw(
+    rtp: ReadyTornPaper,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    key_prefix: str = "tp",
+) {
+    let sp = rtp.spec
+    let p = bloodshot.ease_at(bloodshot.Ease.snap(), std.num.clamp<f32>(sp.progress, 0.0, 1.0))
+    if p <= 0.005 { return }
+
+    let w = rtp.box_w
+    let h = rtp.box_h
+
+    // Base placement: Left/Right center vertically at `pos_y = 0` so `pos_y` in `-540..540`
+    // reaches anywhere from upper corner (`Link in description`) to lower corner seamlessly.
+    let (base_x, base_y, open_side, def_rot, slide_x, slide_y): (f32, f32, i32, f32, f32, f32) = match sp.anchor {
+        .Left => (-14.0, (FRAME_H - h) * 0.5, 1i32, -2.5, -(1.0 - p) * 90.0, 0.0)
+        .Right => (FRAME_W - w + 14.0, (FRAME_H - h) * 0.5, 2i32, 2.5, (1.0 - p) * 90.0, 0.0)
+        .Top => ((FRAME_W - w) * 0.5, 22.0, 0i32, -1.2, 0.0, -(1.0 - p) * 60.0)
+        .Middle => ((FRAME_W - w) * 0.5, (FRAME_H - h) * 0.5, 0i32, -1.5, 0.0, (1.0 - p) * 32.0)
+    }
+
+    let ox = base_x + sp.pos_x
+    let oy = base_y + sp.pos_y
+    let cx = ox + w * 0.5
+    let cy = oy + h * 0.5
+    let rot = if sp.use_default_tilt && sp.tilt_deg.abs() < 0.001 { def_rot } else { sp.tilt_deg }
+
+    let outer_pts = build_torn_perimeter(ox, oy, w, h, 0.0, 5.2, 11.0, open_side, sp.seed)
+    let inner_pts = build_torn_perimeter(ox, oy, w, h, 10.0, 4.0, 13.0, open_side, sp.seed + 5u32)
+    let px_scale = stage.output.scale.factor().to_f32()
+
+    stage.layer_begin(v, bloodshot.gpu.LayerTransform {
+        tx: slide_x
+        ty: slide_y
+        rotate_deg: rot
+        anchor_x: cx
+        anchor_y: cy
+        opacity: p
+    })
+    stage.bleed_begin(v)
+
+    // Outer white torn paper border + inner show-colored paper.
+    fill_star_polygon(mut stage, cx, cy, outer_pts.view_of(), sp.border_color, 1.0)
+    fill_star_polygon(mut stage, cx, cy, inner_pts.view_of(), sp.paper_color, 1.0)
+
+    if sp.show_star {
+        let star_cx = if sp.anchor == .Right { ox + 58.0 } else { ox + w - 58.0 }
+        let star_cy = oy + 46.0
+        draw_sparkle_star(mut stage, star_cx, star_cy, 17.0, 4.5, sp.head_ink, 1.0)
+    }
+
+    // Center wrapped head & rest vertically inside the torn sheet.
+    let head_lh = rtp.head_pt * 1.12
+    let rest_lh = rtp.rest_pt * 1.20
+    let head_h = rtp.head_lines.len().to_f32() * head_lh
+    let rest_h = rtp.rest_lines.len().to_f32() * rest_lh
+    let gap_h: f32 = if !rtp.head_lines.is_empty() && !rtp.rest_lines.is_empty() { 18.0 } else { 0.0 }
+    let total_text_h = head_h + gap_h + rest_h
+    let cur_y = oy + (h - total_text_h) * 0.5
+
+    for i in 0..rtp.head_lines.len() {
+        let ln = rtp.head_lines[i]
+        if !ln.is_empty() {
+            bloodshot.draw_text(mut v, mut stage, "$key_prefix-hd-$i", ln, bloodshot.TextSpec {
+                x: cx - rtp.head_ws[i] * 0.5
+                y: cur_y + i.to_f32() * head_lh
+                size_pt: rtp.head_pt
+                face: DISPLAY_FONT
+                ink: sp.head_ink
+            })
+        }
+    }
+
+    if !rtp.rest_lines.is_empty() {
+        let rest_y = cur_y + head_h + gap_h
+        for i in 0..rtp.rest_lines.len() {
+            let ln = rtp.rest_lines[i]
+            if !ln.is_empty() {
+                bloodshot.draw_text(mut v, mut stage, "$key_prefix-rs-$i", ln, bloodshot.TextSpec {
+                    x: cx - rtp.rest_ws[i] * 0.5
+                    y: rest_y + i.to_f32() * rest_lh
+                    size_pt: rtp.rest_pt
+                    face: DISPLAY_FONT
+                    ink: sp.rest_ink
+                })
+            }
+        }
+    }
+
+    stage.bleed_end(v)
+    stage.layer_effect(bloodshot.gpu.LayerEffect.drop_shadow(bloodshot.gpu.DropShadow {
+        radius_px: 10.0 * px_scale
+        spread_px: 0.0
+        dx_px: 0.0
+        dy_px: 8.0 * px_scale
+        tint: ui.Color.srgb(0u8, 0u8, 0u8, 0.35)
+    }))
+    stage.layer_end(v)
+}
