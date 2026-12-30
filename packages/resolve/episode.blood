@@ -1421,10 +1421,16 @@ priv fn Moment.place_thing(
             })?
         }
         let note_track = if cm.overlay_arrows.is_empty() { ov_track } else { ov_track + 1u32 }
+        let note_pos_y: f32 = match thing {
+            .Picture { .. } => 170.0
+            .Tweet { .. } => 95.0
+            _ => 110.0
+        }
         for ni in 0..cm.overlay_notes.len() {
             let on = cm.overlay_notes[ni]
             let rem_s = std.num.max<f64>(1.2, dur_s - on.offset_s)
             let anchor: i32 = match on.at { .Left => 0i32, .Right => 1i32, .Top => 2i32, .Middle => 3i32 }
+            let eff_y: f32 = match on.at { .Top => 0.0, .Middle => 0.0, _ => note_pos_y }
             m.ep.show.note(NotePlacement {
                 id: "$id.note.$ni"
                 name: on.head.clone()
@@ -1436,7 +1442,7 @@ priv fn Moment.place_thing(
                 role: 5i32
                 anchor
                 pos_x: 0.0
-                pos_y: 0.0
+                pos_y: eff_y
                 box_width: if on.rest.is_empty() { 560.0 } else { 640.0 }
                 text_size: if on.rest.is_empty() { 48.0 } else { 52.0 }
                 tilt_deg: 0.0
@@ -1478,7 +1484,7 @@ pub fn Moment.animate(mut m: Moment, move thing: Thing, put: Put = Put {}, moves
     if res is .Err(msg) && m.error.is_none() { m.error = .Some(msg) }
 }
 
-pub fn Episode.finish(move ep: Episode) -> EditPlan {
+pub fn Episode.finish(move ep: Episode) -> EditPlan fails { bloodshot.Error } {
     // Emit coalesced static backdrop spans on `dots_track` (V2) strictly under `.Dots` graphics.
     if !ep.dots_path.is_empty() {
         let spans: Vec<(i64, i64)> = []
@@ -1508,14 +1514,14 @@ pub fn Episode.finish(move ep: Episode) -> EditPlan {
         for i in 0..merged.len() {
             let (f0, f1) = merged[i]
             let dur_s = (f1 - f0).to_f64() / fps_f
-            let _ = try ep.show.media(MediaPlacement {
+            ep.show.media(MediaPlacement {
                 id: "dots.span.${i + 1}"
                 name: "Dots · ${i + 1}"
                 path: ep.dots_path.clone()
                 at: .frame(f0)
                 seconds: dur_s
                 track: ep.dots_track
-            })
+            })?
         }
     }
     let plan = (move ep.show).finish()

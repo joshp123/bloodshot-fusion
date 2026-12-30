@@ -235,7 +235,7 @@ test "resolve: Episode enforces when start time, clip-local nested when, stable 
         ep.when("HostA", "quick cut") { s =>
             s.show(thing_picture("img_d"), Put { then: true })
         }?
-        let plan = (move ep).finish()
+        let plan = (move ep).finish()?
         assert plan.generators.len() == 4
         assert plan.generators[1].at_frame == 400
         assert plan.generators[1].splines_json.contains("[75,0")
@@ -251,7 +251,7 @@ test "resolve: Episode enforces when start time, clip-local nested when, stable 
         ep2.when("HostA", "later topic") { s =>
             s.show(thing_picture("img_c"))
         }?
-        let plan2 = (move ep2).finish()
+        let plan2 = (move ep2).finish()?
         assert plan2.generators[0].id == plan.generators[2].id
 
         let ep3 = Episode.new(Show.new(design.Look {}, 25u32), tr.clone(), EpisodeAssets { pictures: pics })
@@ -325,7 +325,7 @@ test "resolve: chained page clips stay trim-isolated and several compiles row, s
             ))
         }?
 
-        let plan = (move ep).finish()
+        let plan = (move ep).finish()?
         assert plan.generators.len() == 6
         assert plan.generators[0].generator == "BF Page"
         assert plan.generators[0].inputs_json.contains("section:Builders")
@@ -386,7 +386,7 @@ test "resolve: Episode wires picture_layout and fit_whole on tweet placements" {
                     t.scroll_to(tweet.PlaceSpec.bottom())
                 }
             }?
-            (move ep).finish()
+            (move ep).finish()?
         }
         tmp.close()?
         let plan = planned?
@@ -517,7 +517,7 @@ test "resolve: then holds prior clip across short gap but returns to camera acro
             ep.when("HostA", "second") { s => s.show(thing_tweet("a"), Put { then: true }) }?
             // 116.5s after clip 2 ends (7.5 + 6.0 = 13.5 -> 130.0): must NOT hold across a 2-minute gap
             ep.when("HostA", "third") { s => s.show(thing_tweet("a"), Put { then: true }) }?
-            (move ep).finish()
+            (move ep).finish()?
         }
         tmp.close()?
         let plan = planned?
@@ -550,7 +550,7 @@ test "resolve: page preserves pinned and multi-highlight timing, and unsupported
                 p.when("HostA", "beta") { p => p.highlight(tweet.PlaceSpec.section("Intro")) }
             }
         }?
-        let plan1 = (move ep1).finish()
+        let plan1 = (move ep1).finish()?
         assert plan1.generators[0].splines_json.contains("[75,0")
         assert !plan1.generators[0].splines_json.contains("[20,0")
 
@@ -616,7 +616,7 @@ test "resolve: sync IDs survive changed spoken cues, reordering, and repeated pa
             ep_a.when("HostA", "cue two") { s =>
                 s.animate(thing_page("article")) { p => p.scroll_to(tweet.PlaceSpec.section("Adults")) }
             }?
-            (move ep_a).finish()
+            (move ep_a).finish()?
         }
 
         // Now move `hero` to a DIFFERENT phrase ("alt phrase") and add another picture block before it.
@@ -638,7 +638,7 @@ test "resolve: sync IDs survive changed spoken cues, reordering, and repeated pa
                 s.show(thing_tweet("hero"))
                 s.show(thing_text("Link in description"), Put { over: .LastThing, on: .TornPaper, at: .Right })
             }?
-            (move ep_b).finish()
+            (move ep_b).finish()?
         }
         tmp.close()?
         let pa = plan_a?

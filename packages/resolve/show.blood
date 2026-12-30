@@ -1189,9 +1189,9 @@ pub fn Show.note(mut show: Show, np: NotePlacement) fails { bloodshot.Error } {
     if end_f > show.total_frames { show.total_frames = end_f }
     show.clip_ends.insert(np.id.clone(), end_f)
 
-    let fill_col = np.fill_color ?? (if np.role == 1i32 { show.look.palette.paper } else { show.look.palette.accent })
-    let ink_col = np.ink_color ?? (if np.role == 1i32 { show.look.palette.accent } else { show.look.palette.paper })
-    let acc_col = np.accent_color ?? (if np.role == 1i32 { show.look.palette.accent } else { show.look.palette.highlight })
+    let fill_col = np.fill_color ?? (if np.role == 6i32 { show.look.palette.paper } else if np.role == 5i32 { show.look.palette.accent } else { show.look.palette.highlight })
+    let ink_col = np.ink_color ?? (if np.role == 6i32 { show.look.palette.accent } else if np.role == 5i32 { show.look.palette.paper } else { show.look.palette.ink })
+    let acc_col = np.accent_color ?? (if np.role == 6i32 { show.look.palette.accent } else if np.role == 5i32 { show.look.palette.highlight } else { show.look.palette.accent })
     let border_col = np.border_color ?? show.look.palette.paper
     let inputs = json_obj([
         j_str("InputFontsDir", show.look.fonts_dir),
