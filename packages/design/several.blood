@@ -12,8 +12,8 @@ namespace design
 /// Duration (in seconds) of each individual card's landing in a pile (11 frames at 25 fps).
 pub const PILE_LAND_S: f32 = 0.44
 priv const PILE_DROP_Y: f32 = 150.0
-priv const SPLIT_NAME_PT: f32 = 42.0
-priv const SPLIT_CHIP_PT: f32 = 26.0
+priv const SPLIT_NAME_PT: f32 = 56.0
+priv const SPLIT_CHIP_PT: f32 = 38.0
 
 /// Parsed item specification inside `SeveralCard.items` / `swap_items`.
 /// Inspector syntax (`;` or newline separated):
