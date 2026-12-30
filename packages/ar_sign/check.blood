@@ -60,6 +60,30 @@ priv fn grain_tri(fxu: u32, fyu: u32, salt: u32) -> f32 {
     u1 - u2
 }
 
+pub fn eval_repair_gain(keys: Vec<Vec<f32>>, src_frame: f32) -> [f32; 3] {
+    let n = keys.len()
+    if n == 0 || keys[0].len() < 4 { return [1.0, 1.0, 1.0] }
+    if src_frame <= keys[0][0] { return [keys[0][1], keys[0][2], keys[0][3]] }
+    if keys[n - 1].len() >= 4 && src_frame >= keys[n - 1][0] {
+        return [keys[n - 1][1], keys[n - 1][2], keys[n - 1][3]]
+    }
+    for i in 0..(n - 1) {
+        if keys[i].len() >= 4 && keys[i + 1].len() >= 4 {
+            let x0 = keys[i][0]
+            let x1 = keys[i + 1][0]
+            if src_frame >= x0 && src_frame <= x1 {
+                let t = if x1 - x0 > 1.0e-5 { (src_frame - x0) / (x1 - x0) } else { 0.0 }
+                return [
+                    keys[i][1] + (keys[i + 1][1] - keys[i][1]) * t,
+                    keys[i][2] + (keys[i + 1][2] - keys[i][2]) * t,
+                    keys[i][3] + (keys[i + 1][3] - keys[i][3]) * t,
+                ]
+            }
+        }
+    }
+    [1.0, 1.0, 1.0]
+}
+
 priv fn eval_shift_x(keys: Vec<Vec<f32>>, clip_off: f32) -> f32 {
     let n = keys.len()
     if n == 0 || keys[0].len() < 2 { return 0.0 }
@@ -233,13 +257,20 @@ pub fn check_ar_sign_frame_with_pair(
     } else if sign_spec.cue_duration > 0.0 {
         std.f32.clamp((source_frame.to_f32() - sign_spec.cue_frame) / sign_spec.cue_duration, 0.0, 1.0)
     } else {
-        1.0
+        if source_frame.to_f32() >= sign_spec.cue_frame { 1.0 } else { 0.0 }
     }
+    let rep_gain = eval_repair_gain(sign_spec.repair_gain_keys, source_frame.to_f32())
+    let has_rep_gain = !sign_spec.repair_gain_keys.is_empty() &&
+        (std.f32.abs(rep_gain[0] - 1.0) > 1.0e-4 || std.f32.abs(rep_gain[1] - 1.0) > 1.0e-4 || std.f32.abs(rep_gain[2] - 1.0) > 1.0e-4)
+    // Match OpenFX Metal parity: settled frames use the 2-texture cached split (`ref + (gain - 1) * rep_contrib`),
+    // while animated reveals (`progress < 0.999`) apply gain inside the single Bloodshot shader pass!
+    let use_split_gain = has_rep_gain && prog >= 0.999
     let need_pair = !pair_out_path.is_empty()
     let bgra = Vec.filled<u8>(canvas_spec.frame_bytes(), 0u8)
+    let bgra_contrib = if use_split_gain { Vec.filled<u8>(canvas_spec.frame_bytes(), 0u8) } else { [] }
     let bgra_rep = if need_pair { Vec.filled<u8>(canvas_spec.frame_bytes(), 0u8) } else { [] }
     let render_res: Result<(), bloodshot.Error> = try {
-        let (fields, fid) = build_sign_field_table(sdf_w, sdf_h, move cached_sdf, move cached_view_input)?
+        let (fields, fid) = build_sign_field_table(sdf_w, sdf_h, cached_sdf.clone(), cached_view_input.clone())?
         let scene = bloodshot.Scene<ArSignRig> {
             title: "BF AR Check"
             duration_ns: bloodshot.sec(1.0)
@@ -252,7 +283,12 @@ pub fn check_ar_sign_frame_with_pair(
             fields: move fields
             rig: ArSignRig {
                 spec: sign_spec.clone()
-                ov: ArSignOverrides { progress: prog }
+                ov: ArSignOverrides {
+                    progress: prog
+                    repair_gain_r: if has_rep_gain && !use_split_gain { rep_gain[0] } else { 1.0 }
+                    repair_gain_g: if has_rep_gain && !use_split_gain { rep_gain[1] } else { 1.0 }
+                    repair_gain_b: if has_rep_gain && !use_split_gain { rep_gain[2] } else { 1.0 }
+                }
                 field: fid
                 canvas_w: canvas_spec.width_px.to_f32()
                 canvas_h: canvas_spec.height_px.to_f32()
@@ -260,7 +296,31 @@ pub fn check_ar_sign_frame_with_pair(
             }
         }
         reader.read_bgra(scene, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, mut bgra)?
+        if use_split_gain {
+            let (fields_c, fid_c) = build_sign_field_table(sdf_w, sdf_h, cached_sdf.clone(), cached_view_input.clone())?
+            let scene_c = bloodshot.Scene<ArSignRig> {
+                title: "BF AR Check Repair Contrib"
+                duration_ns: bloodshot.sec(1.0)
+                tl: tl.clone()
+                spec: canvas_spec
+                auto_glide: false
+                audio: []
+                images: images.clone()
+                fonts: fonts.clone()
+                fields: move fields_c
+                rig: ArSignRig {
+                    spec: sign_spec.clone()
+                    ov: ArSignOverrides { progress: prog, repair_contrib_only: true }
+                    field: fid_c
+                    canvas_w: canvas_spec.width_px.to_f32()
+                    canvas_h: canvas_spec.height_px.to_f32()
+                    layer_slots: layer_slots.clone()
+                }
+            }
+            reader.read_bgra(scene_c, 0u64, bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }, mut bgra_contrib)?
+        }
         if need_pair {
+            let (fields_r, fid_r) = build_sign_field_table(sdf_w, sdf_h, move cached_sdf, move cached_view_input)?
             let scene_rep = bloodshot.Scene<ArSignRig> {
                 title: "BF AR Check Repair Only"
                 duration_ns: bloodshot.sec(1.0)
@@ -270,11 +330,17 @@ pub fn check_ar_sign_frame_with_pair(
                 audio: []
                 images: images.clone()
                 fonts: fonts.clone()
-                fields: scene.fields
+                fields: move fields_r
                 rig: ArSignRig {
                     spec: sign_spec.clone()
-                    ov: ArSignOverrides { progress: prog, hide_text: true }
-                    field: fid
+                    ov: ArSignOverrides {
+                        progress: prog
+                        hide_text: true
+                        repair_gain_r: rep_gain[0]
+                        repair_gain_g: rep_gain[1]
+                        repair_gain_b: rep_gain[2]
+                    }
+                    field: fid_r
                     canvas_w: canvas_spec.width_px.to_f32()
                     canvas_h: canvas_spec.height_px.to_f32()
                     layer_slots: layer_slots.clone()
@@ -436,6 +502,42 @@ pub fn check_ar_sign_frame_with_pair(
                         + 0.04 * (q1[c] + q2[c] + q3[c] + q4[c])
                 }
                 res
+            }
+            if use_split_gain {
+                let rc_s = if blur_px <= 0.18 {
+                    sample_slab_lin(bgra_contrib.view_of(), sw, sh, su, sv)
+                } else {
+                    let dux = (h_inv[0] - h_inv[6] * su) / pw
+                    let dvx = (h_inv[3] - h_inv[6] * sv) / pw
+                    let duy = (h_inv[1] - h_inv[7] * su) / pw
+                    let dvy = (h_inv[4] - h_inv[7] * sv) / pw
+                    let s0 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su, sv)
+                    let r1 = 0.95 * blur_px
+                    let r2 = 1.06 * blur_px
+                    let r3 = 2.10 * blur_px
+                    let p1 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su + dux * r1, sv + dvx * r1)
+                    let p2 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su - dux * r1, sv - dvx * r1)
+                    let p3 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su + duy * r1, sv + dvy * r1)
+                    let p4 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su - duy * r1, sv - dvy * r1)
+                    let d1 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su + (dux + duy) * r2, sv + (dvx + dvy) * r2)
+                    let d2 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su - (dux + duy) * r2, sv - (dvx + dvy) * r2)
+                    let d3 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su + (dux - duy) * r2, sv + (dvx - dvy) * r2)
+                    let d4 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su - (dux - duy) * r2, sv - (dvx - dvy) * r2)
+                    let q1 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su + dux * r3, sv + dvx * r3)
+                    let q2 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su - dux * r3, sv - dvx * r3)
+                    let q3 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su + duy * r3, sv + dvy * r3)
+                    let q4 = sample_slab_lin(bgra_contrib.view_of(), sw, sh, su - duy * r3, sv - dvy * r3)
+                    let res = [0.0f32; 4]
+                    for c in 0..4u64 {
+                        res[c] = 0.20 * s0[c] + 0.10 * (p1[c] + p2[c] + p3[c] + p4[c])
+                            + 0.06 * (d1[c] + d2[c] + d3[c] + d4[c])
+                            + 0.04 * (q1[c] + q2[c] + q3[c] + q4[c])
+                    }
+                    res
+                }
+                for c in 0..3u64 {
+                    s[c] = std.f32.max(0.0, s[c] + (rep_gain[c] - 1.0) * rc_s[c])
+                }
             }
             let sr = if need_pair { sample_slab_lin(bgra_rep.view_of(), sw, sh, su, sv) } else { [0.0f32; 4] }
             let a = std.f32.clamp(s[3], 0.0, 1.0)

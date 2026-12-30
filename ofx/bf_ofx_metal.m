@@ -113,6 +113,8 @@ static const char *kBFLinearKernelSrc =
 "    int hasMatte;\n"
 "    float occlStrength, parallaxSplitV, subShiftU, focusMatch;\n"
 "    float scaleX, scaleY;\n"
+"    float gainR, gainG, gainB;\n"
+"    int hasRepairContrib;\n"
 "};\n"
 "inline float3 bfPerceptualRgb(const device float* p_Input, int srcOffX, int srcOffY, int srcRowFloats, int texOffX, int texOffY, int texHeight, int rwW, int rwH, int fx, int fy) {\n"
 "    int ix = clamp(fx - texOffX, 0, rwW - 1);\n"
@@ -210,6 +212,7 @@ static const char *kBFLinearKernelSrc =
 "    texture2d<float, access::sample> p_Sign [[texture(0)]],\n"
 "    texture2d<float, access::sample> p_W    [[texture(1)]],\n"
 "    texture2d<float, access::sample> p_F    [[texture(2)]],\n"
+"    texture2d<float, access::sample> p_RepC [[texture(3)]],\n"
 "    uint2 id                                [[thread_position_in_grid]])\n"
 "{\n"
 "    if (int(id.x) >= u.rwWidth || int(id.y) >= u.rwHeight) return;\n"
@@ -246,6 +249,24 @@ static const char *kBFLinearKernelSrc =
 "        px += 0.10f * (p_Sign.sample(s, uv0 + r1x) + p_Sign.sample(s, uv0 - r1x) + p_Sign.sample(s, uv0 + r1y) + p_Sign.sample(s, uv0 - r1y));\n"
 "        px += 0.06f * (p_Sign.sample(s, uv0 + r2d) + p_Sign.sample(s, uv0 - r2d) + p_Sign.sample(s, uv0 + r2a) + p_Sign.sample(s, uv0 - r2a));\n"
 "        px += 0.04f * (p_Sign.sample(s, uv0 + r3x) + p_Sign.sample(s, uv0 - r3x) + p_Sign.sample(s, uv0 + r3y) + p_Sign.sample(s, uv0 - r3y));\n"
+"    }\n"
+"    if (u.hasRepairContrib != 0) {\n"
+"        float4 rpx;\n"
+"        if (blurPx <= 0.18f) {\n"
+"            rpx = (su >= 0.0f && su <= 1.0f && sv >= 0.0f && sv <= 1.0f) ? p_RepC.sample(s, float2(su, sv)) : float4(0.0f);\n"
+"        } else {\n"
+"            float2 du_dx = float2((u.h00 - u.h20 * su) / pw, (u.h10 - u.h20 * sv) / pw);\n"
+"            float2 du_dy = float2((u.h01 - u.h21 * su) / pw, (u.h11 - u.h21 * sv) / pw);\n"
+"            float2 uv0 = float2(su, sv);\n"
+"            float2 r1x = du_dx * (0.95f * blurPx), r1y = du_dy * (0.95f * blurPx);\n"
+"            float2 r2d = (du_dx + du_dy) * (1.06f * blurPx), r2a = (du_dx - du_dy) * (1.06f * blurPx);\n"
+"            float2 r3x = du_dx * (2.10f * blurPx), r3y = du_dy * (2.10f * blurPx);\n"
+"            rpx  = 0.20f * p_RepC.sample(s, uv0);\n"
+"            rpx += 0.10f * (p_RepC.sample(s, uv0 + r1x) + p_RepC.sample(s, uv0 - r1x) + p_RepC.sample(s, uv0 + r1y) + p_RepC.sample(s, uv0 - r1y));\n"
+"            rpx += 0.06f * (p_RepC.sample(s, uv0 + r2d) + p_RepC.sample(s, uv0 - r2d) + p_RepC.sample(s, uv0 + r2a) + p_RepC.sample(s, uv0 - r2a));\n"
+"            rpx += 0.04f * (p_RepC.sample(s, uv0 + r3x) + p_RepC.sample(s, uv0 - r3x) + p_RepC.sample(s, uv0 + r3y) + p_RepC.sample(s, uv0 - r3y));\n"
+"        }\n"
+"        px.rgb = max(float3(0.0f), px.rgb + (float3(u.gainR, u.gainG, u.gainB) - 1.0f) * rpx.rgb);\n"
 "    }\n"
 "    const float a = clamp(px.a, 0.0f, 1.0f);\n"
 "    if (a <= 1e-5f) {\n"
@@ -308,6 +329,8 @@ typedef struct {
     int hasMatte;
     float occlStrength, parallaxSplitV, subShiftU, focusMatch;
     float scaleX, scaleY;
+    float gainR, gainG, gainB;
+    int hasRepairContrib;
 } BFArUniforms;
 
 typedef struct {
@@ -453,6 +476,7 @@ static void bfLogPerf(const char *kind, double time, int w, int h, BOOL hit, dou
 @property (nonatomic, assign) double cueDuration;
 @property (nonatomic, assign) float parallaxSplitV;
 @property (nonatomic, strong) NSArray<NSArray<NSNumber *> *> *shiftKeys;
+@property (nonatomic, strong) NSArray<NSArray<NSNumber *> *> *gainKeys;
 @end
 @implementation BFArSpecMeta
 @end
@@ -491,10 +515,11 @@ static BFArSpecMeta *bfLoadSpecMeta(NSString *specPath) {
     m.refW = [d[@"ref_w"] floatValue] ?: 1024.0f;
     m.clipStart = [d[@"clip_start"] doubleValue];
     m.cueFrame = [d[@"cue_frame"] doubleValue];
-    m.cueDuration = [d[@"cue_duration"] doubleValue] ?: 24.0;
+    m.cueDuration = (d[@"cue_duration"] != nil) ? [d[@"cue_duration"] doubleValue] : 24.0;
     NSDictionary *par = [d[@"parallax"] isKindOfClass:[NSDictionary class]] ? d[@"parallax"] : nil;
     m.parallaxSplitV = par ? [par[@"split_v"] floatValue] : 0.0f;
     m.shiftKeys = (par && [par[@"shift_x_keys"] isKindOfClass:[NSArray class]]) ? par[@"shift_x_keys"] : nil;
+    m.gainKeys = [d[@"repair_gain_keys"] isKindOfClass:[NSArray class]] ? d[@"repair_gain_keys"] : nil;
     pthread_mutex_lock(&gAuxMu);
     if (gSpecMetaCache.count >= 32) [gSpecMetaCache removeAllObjects];
     gSpecMetaCache[specPath] = m;
@@ -519,6 +544,34 @@ static float bfEvalShiftX(NSArray<NSArray<NSNumber *> *> *keys, double clipOffse
         }
     }
     return 0.0f;
+}
+
+static void bfEvalRepairGain(NSArray<NSArray<NSNumber *> *> *keys, double srcFrame, float outGain[3]) {
+    outGain[0] = 1.0f; outGain[1] = 1.0f; outGain[2] = 1.0f;
+    NSUInteger n = keys.count;
+    if (n == 0 || keys[0].count < 4) return;
+    if (srcFrame <= [keys[0][0] doubleValue]) {
+        outGain[0] = [keys[0][1] floatValue]; outGain[1] = [keys[0][2] floatValue]; outGain[2] = [keys[0][3] floatValue];
+        return;
+    }
+    NSArray<NSNumber *> *last = keys[n - 1];
+    if (last.count >= 4 && srcFrame >= [last[0] doubleValue]) {
+        outGain[0] = [last[1] floatValue]; outGain[1] = [last[2] floatValue]; outGain[2] = [last[3] floatValue];
+        return;
+    }
+    for (NSUInteger i = 0; i + 1 < n; ++i) {
+        NSArray<NSNumber *> *a = keys[i], *b = keys[i + 1];
+        if (a.count >= 4 && b.count >= 4) {
+            double x0 = [a[0] doubleValue], x1 = [b[0] doubleValue];
+            if (srcFrame >= x0 && srcFrame <= x1) {
+                double t = (x1 - x0 > 1e-5) ? ((srcFrame - x0) / (x1 - x0)) : 0.0;
+                outGain[0] = (float)([a[1] doubleValue] + ([b[1] doubleValue] - [a[1] doubleValue]) * t);
+                outGain[1] = (float)([a[2] doubleValue] + ([b[2] doubleValue] - [a[2] doubleValue]) * t);
+                outGain[2] = (float)([a[3] doubleValue] + ([b[3] doubleValue] - [a[3] doubleValue]) * t);
+                return;
+            }
+        }
+    }
 }
 
 static BFBsocFile *bfLoadBsocFile(NSString *bsocPath) {
@@ -1107,7 +1160,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
             double cFrame = (cueFrame >= 0.0) ? cueFrame : meta.cueFrame;
             double cDur = (cueDur > 0.0) ? cueDur : meta.cueDuration;
             int32_t srcFrame = (int32_t)llround(cStart + time + srcOffset);
-            double progress = (progOv >= 0.0) ? progOv : ((cDur > 0.0) ? ((double)srcFrame - cFrame) / cDur : 1.0);
+            double progress = (progOv >= 0.0) ? progOv : ((cDur > 0.0) ? ((double)srcFrame - cFrame) / cDur : (((double)srcFrame >= cFrame) ? 1.0 : 0.0));
             if (progress < 0.0) progress = 0.0; if (progress > 1.0) progress = 1.0;
             int64_t rel = (int64_t)srcFrame - (int64_t)bsoc.frameStart;
             const uint8_t *ep = (rel >= 0 && (uint64_t)rel < (uint64_t)bsoc.numFrames && (bsoc.tableOffset + (uint64_t)rel * 64uLL + 64uLL <= bsoc.size))
@@ -1135,7 +1188,15 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
             int rw = (int)bfReadU16LE(ep + 44), rh = (int)bfReadU16LE(ep + 46);
             uint64_t dataOff = bfReadU64LE(ep + 48);
             uint32_t compBytes = bfReadU32LE(ep + 56);
+            float repGain[3] = {1.0f, 1.0f, 1.0f};
+            bfEvalRepairGain(meta.gainKeys, (double)srcFrame, repGain);
+            BOOL wantGain = (meta.gainKeys.count > 0 && (fabsf(repGain[0] - 1.0f) > 1e-4f || fabsf(repGain[1] - 1.0f) > 1e-4f || fabsf(repGain[2] - 1.0f) > 1e-4f));
+            BOOL splitCached = (meta.gainKeys.count > 0 && progress >= 0.999);
             [kv appendFormat:@"progress=%.3f\n", progress];
+            if (wantGain && !splitCached) {
+                // During animated reveals, apply gain directly in the existing single Bloodshot render!
+                [kv appendFormat:@"repair_gain_r=%.4f\nrepair_gain_g=%.4f\nrepair_gain_b=%.4f\n", repGain[0], repGain[1], repGain[2]];
+            }
             NSString *salt = [NSString stringWithFormat:@"%llu", meta.mtime];
             id<MTLTexture> signTex = nil; dispatch_group_t signGrp = nil; BOOL arHit = NO;
             if (!bfRenderOrFetchTexture(pdef, salt, @"", @"", @"", assetOrUrl, @"", kv, meta.renderW, meta.renderH, queue.device, &signTex, &signGrp, &arHit) || !signTex || !signGrp) {
@@ -1145,6 +1206,20 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
                 gEffectSuite->clipReleaseImage(dstImg);
                 return kOfxStatFailed;
+            }
+            id<MTLTexture> repTex = pipes.dummyF; dispatch_group_t repGrp = nil; BOOL repHit = NO;
+            int hasRepContrib = 0;
+            if (splitCached && wantGain) {
+                NSString *repSalt = [NSString stringWithFormat:@"%llu_repc", meta.mtime];
+                NSString *repKv = [NSString stringWithFormat:@"%@repair_contrib_only=1.0\n", kv];
+                if (!bfRenderOrFetchTexture(pdef, repSalt, @"", @"", @"", assetOrUrl, @"", repKv, meta.renderW, meta.renderH, queue.device, &repTex, &repGrp, &repHit) || !repTex || !repGrp) {
+                    if (repGrp) dispatch_group_leave(repGrp);
+                    dispatch_group_leave(signGrp);
+                    if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+                    gEffectSuite->clipReleaseImage(dstImg);
+                    return kOfxStatFailed;
+                }
+                hasRepContrib = 1;
             }
             id<MTLTexture> wTex = pipes.dummyW, fTex = pipes.dummyF;
             int hasMatte = 0;
@@ -1157,6 +1232,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 if (wrote < (uint64_t)planarLen) {
                     fprintf(stderr, "bf_ofx_metal: ar_sign matte decode failed t=%.2f wrote=%llu need=%zu\n", time, (unsigned long long)wrote, planarLen);
                     fflush(stderr);
+                    if (repGrp) dispatch_group_leave(repGrp);
                     dispatch_group_leave(signGrp);
                     if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
                     gEffectSuite->clipReleaseImage(dstImg);
@@ -1168,7 +1244,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:(NSUInteger)hw height:(NSUInteger)hh mipmapped:NO];
                 fd.usage = MTLTextureUsageShaderRead;
                 id<MTLTexture> ft = [queue.device newTextureWithDescriptor:fd];
-                if (!wt || !ft) { dispatch_group_leave(signGrp); if (srcImg) gEffectSuite->clipReleaseImage(srcImg); gEffectSuite->clipReleaseImage(dstImg); return kOfxStatFailed; }
+                if (!wt || !ft) { if (repGrp) dispatch_group_leave(repGrp); dispatch_group_leave(signGrp); if (srcImg) gEffectSuite->clipReleaseImage(srcImg); gEffectSuite->clipReleaseImage(dstImg); return kOfxStatFailed; }
                 [wt replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)rw, (NSUInteger)rh) mipmapLevel:0 withBytes:dec.bytes bytesPerRow:(NSUInteger)rw];
                 const uint8_t *fSrc = (const uint8_t *)dec.bytes + wBytes;
                 NSMutableData *fRgba = [NSMutableData dataWithLength:hw * hh * 4];
@@ -1192,11 +1268,12 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 .rx = rx, .ry = ry, .rw = rw, .rh = rh, .hasMatte = hasMatte,
                 .occlStrength = (float)occlStr, .parallaxSplitV = meta.parallaxSplitV, .subShiftU = subShiftU, .focusMatch = (float)focusMatch,
                 .scaleX = scaleX, .scaleY = scaleY,
+                .gainR = repGain[0], .gainG = repGain[1], .gainB = repGain[2], .hasRepairContrib = hasRepContrib,
             };
             id<MTLBuffer> focusBuf = [queue.device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             id<MTLComputeCommandEncoder> enc = (cb && focusBuf) ? [cb computeCommandEncoder] : nil;
-            if (!cb || !enc) { dispatch_group_leave(signGrp); if (srcImg) gEffectSuite->clipReleaseImage(srcImg); gEffectSuite->clipReleaseImage(dstImg); return kOfxStatFailed; }
+            if (!cb || !enc) { if (repGrp) dispatch_group_leave(repGrp); dispatch_group_leave(signGrp); if (srcImg) gEffectSuite->clipReleaseImage(srcImg); gEffectSuite->clipReleaseImage(dstImg); return kOfxStatFailed; }
             cb.label = @"BFArWarpOccludeKernel";
             [enc setComputePipelineState:pipes.focusPipe];
             [enc setBuffer:srcBuf offset:0 atIndex:0];
@@ -1206,15 +1283,15 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
             [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc setComputePipelineState:pipes.arPipe];
             [enc setBuffer:srcBuf offset:0 atIndex:0]; [enc setBuffer:dstBuf offset:0 atIndex:8]; [enc setBuffer:focusBuf offset:0 atIndex:12];
-            [enc setTexture:signTex atIndex:0]; [enc setTexture:wTex atIndex:1]; [enc setTexture:fTex atIndex:2];
+            [enc setTexture:signTex atIndex:0]; [enc setTexture:wTex atIndex:1]; [enc setTexture:fTex atIndex:2]; [enc setTexture:repTex atIndex:3];
             [enc setBytes:&auni length:sizeof(auni) atIndex:11];
             NSUInteger exeW = pipes.arPipe.threadExecutionWidth;
             [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)rwW + exeW - 1) / exeW, (NSUInteger)rwH, 1) threadsPerThreadgroup:MTLSizeMake(exeW, 1, 1)];
             [enc endEncoding];
-            id<MTLTexture> keepS = signTex, keepW = wTex, keepF = fTex;
+            id<MTLTexture> keepS = signTex, keepW = wTex, keepF = fTex, keepR = repTex;
             id<MTLBuffer> keepFB = focusBuf;
-            dispatch_group_t keepG = signGrp;
-            [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) { (void)keepS; (void)keepW; (void)keepF; (void)keepFB; dispatch_group_leave(keepG); }];
+            dispatch_group_t keepG = signGrp, keepRG = repGrp;
+            [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> completed) { (void)keepS; (void)keepW; (void)keepF; (void)keepR; (void)keepFB; if (keepRG) dispatch_group_leave(keepRG); dispatch_group_leave(keepG); }];
             [cb commit];
             if (bfPerfLogPath()) bfLogPerf("ar_sign", time, rwW, rwH, arHit, (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0);
             if (srcImg) gEffectSuite->clipReleaseImage(srcImg);

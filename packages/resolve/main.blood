@@ -276,8 +276,19 @@ priv fn cmd_ar(args: Vec<str>) needs {
             out_dir
         })?
         say(std.json.encode(rep))
+    } else if verb == "fit-exposure" {
+        let spec = arg_value(args, "--spec", "")
+        let bsoc = arg_value(args, "--bsoc", "")
+        let video = arg_value(args, "--video", "")
+        if spec.is_empty() || bsoc.is_empty() || video.is_empty() {
+            fail bloodshot.err(.Cli, "usage: bf ar fit-exposure --spec <sign.json> --bsoc <sign.bsoc> --video <mp4> [--ref-frame N] [--samples 9] [--fps 50] [--write]")
+        }
+        let ref_f = parse_i64_or(arg_value(args, "--ref-frame", "-1"), -1).to_i32()
+        let samples = parse_i64_or(arg_value(args, "--samples", "9"), 9).to_u32()
+        let rep = ar_sign.ar_fit_exposure(spec, bsoc, video, ref_f, samples, fps, has_flag(args, "--write"))?
+        say(std.json.encode(rep))
     } else {
-        fail bloodshot.err(.Cli, "unknown bf ar verb '$verb' (expected scout, init, or check)")
+        fail bloodshot.err(.Cli, "unknown bf ar verb '$verb' (expected scout, init, check, or fit-exposure)")
     }
 }
 

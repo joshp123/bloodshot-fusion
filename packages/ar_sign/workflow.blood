@@ -125,7 +125,7 @@ priv fn unwarp_rect_rgba(
 ) -> Vec<u8> {
     let sw = src.w.to_i64()
     let sh = src.h.to_i64()
-    let rect_px: Vec<u8> = Vec.filled<u8>(rw * rh * 4, 255u8)
+    let rect_px: Vec<u8> = Vec.filled<u8>(rw * rh * 4, 0u8)
     for y in 0..rh {
         let v = v0 + ((y.to_f64() + 0.5) / rh.to_f64()) * (v1 - v0)
         for x in 0..rw {
@@ -133,6 +133,10 @@ priv fn unwarp_rect_rgba(
             let (sx, sy) = proj_uv(h_fwd, u, v)
             let fx = sx - 0.5
             let fy = sy - 0.5
+            // Mark offscreen pixels transparent black instead of clamping/smearing frame-border stripes!
+            if fx < 0.0 || fy < 0.0 || fx > (sw - 1).to_f64() || fy > (sh - 1).to_f64() {
+                continue
+            }
             let ix0 = std.num.clamp<i64>(fx.floor().to_i64(), 0, sw - 1)
             let iy0 = std.num.clamp<i64>(fy.floor().to_i64(), 0, sh - 1)
             let ix1 = std.num.min<i64>(sw - 1, ix0 + 1)
@@ -421,44 +425,62 @@ pub fn ar_init(
     for dt in drift_tmps { std.sys.Fs.remove(dt) catch { _ => fail bloodshot.err(.Io, "failed removing $dt") } }
 
     // Build clean feathered starter repair board using vertical-only top/bottom fascia strip interpolation
-    // (smoothed horizontally with a 9-tap box filter along the top/bottom margins to suppress edge noise
-    // without smearing horizontal lettering or side brackets across the interior!).
+    // (skipping transparent offscreen source pixels, keeping offscreen regions transparent, and preserving
+    // an untouched border ring so `bf ar fit-exposure` always has clean reference samples).
     let rep_px: Vec<u8> = Vec.filled<u8>(rw * rh * 4, 0u8)
     let feather = 20.0f64
+    let border_inset = if rh >= 160 && rw >= 320 { 12.0f64 } else { 4.0f64 }
     let by_m = std.num.min<u64>(rh - 1, 6u64)
     let top_row: Vec<f64> = Vec.filled<f64>(rw * 3, 0.0)
     let bot_row: Vec<f64> = Vec.filled<f64>(rw * 3, 0.0)
+    let top_ok: Vec<bool> = Vec.filled<bool>(rw, false)
+    let bot_ok: Vec<bool> = Vec.filled<bool>(rw, false)
     for x in 0..rw {
         let acc_t = [0.0f64; 3]
         let acc_b = [0.0f64; 3]
-        let cnt = 0.0f64
+        let cnt_t = 0.0f64
+        let cnt_b = 0.0f64
         let x0 = if x >= 4 { x - 4 } else { 0u64 }
         let x1 = std.num.min<u64>(rw - 1, x + 4)
         for xx in x0..(x1 + 1) {
             let it = (by_m * rw + xx) * 4
             let ib = ((rh - 1 - by_m) * rw + xx) * 4
-            for c in 0..3u64 {
-                acc_t[c] += rect_px[it + c].to_f64()
-                acc_b[c] += rect_px[ib + c].to_f64()
+            if rect_px[it + 3] >= 128u8 {
+                for c in 0..3u64 { acc_t[c] += rect_px[it + c].to_f64() }
+                cnt_t += 1.0
             }
-            cnt += 1.0
+            if rect_px[ib + 3] >= 128u8 {
+                for c in 0..3u64 { acc_b[c] += rect_px[ib + c].to_f64() }
+                cnt_b += 1.0
+            }
         }
-        for c in 0..3u64 {
-            top_row[x * 3 + c] = acc_t[c] / cnt
-            bot_row[x * 3 + c] = acc_b[c] / cnt
+        if cnt_t > 0.0 {
+            top_ok[x] = true
+            for c in 0..3u64 { top_row[x * 3 + c] = acc_t[c] / cnt_t }
+        }
+        if cnt_b > 0.0 {
+            bot_ok[x] = true
+            for c in 0..3u64 { bot_row[x * 3 + c] = acc_b[c] / cnt_b }
         }
     }
     for y in 0..rh {
         let v = y.to_f64() / std.f64.max(1.0, (rh - 1).to_f64())
         let dy = std.f64.min(y.to_f64(), (rh - 1 - y).to_f64())
         for x in 0..rw {
+            let d = (y * rw + x) * 4
+            if rect_px[d + 3] < 128u8 || (!top_ok[x] && !bot_ok[x]) { continue }
             let dx = std.f64.min(x.to_f64(), (rw - 1 - x).to_f64())
             let edge = std.f64.min(dx, dy)
-            let af = std.f64.clamp((edge - 4.0) / feather, 0.0, 1.0)
+            let af = std.f64.clamp((edge - border_inset) / feather, 0.0, 1.0)
             let a_smooth = af * af * (3.0 - 2.0 * af)
-            let d = (y * rw + x) * 4
             for c in 0..3u64 {
-                let vert = top_row[x * 3 + c] * (1.0 - v) + bot_row[x * 3 + c] * v
+                let vert = if top_ok[x] && bot_ok[x] {
+                    top_row[x * 3 + c] * (1.0 - v) + bot_row[x * 3 + c] * v
+                } else if top_ok[x] {
+                    top_row[x * 3 + c]
+                } else {
+                    bot_row[x * 3 + c]
+                }
                 rep_px[d + c] = std.f64.clamp(vert + 0.5, 0.0, 255.0).to_u8()
             }
             rep_px[d + 3] = std.f64.clamp(a_smooth * 255.0 + 0.5, 0.0, 255.0).to_u8()
@@ -622,6 +644,30 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
     if spec.cue_frame.to_i32() < first_valid || spec.cue_frame.to_i32() > last_valid {
         warnings.push("cue_frame ${spec.cue_frame.to_i32()} outside valid bsoc span [$first_valid..$last_valid]")
     }
+    if spec.cue_duration <= 0.0 {
+        warnings.push("cue_duration <= 0 (${spec.cue_duration}): instant step cut instead of reveal")
+    }
+    // Check whether the sign is still well inside the 4K frame at last_valid (catches premature cache cutoffs!)
+    let bsoc_w_f = rd_u32_le(bsoc.view_of(), 8).to_f64()
+    let bsoc_h_f = rd_u32_le(bsoc.view_of(), 12).to_f64()
+    if bsoc_w_f > 64.0 && bsoc_h_f > 64.0 {
+        let le = table_off + (last_valid - frame_start).to_u64() * 64u64
+        let lh_inv = [0.0f32; 9]
+        for k in 0..9u64 { lh_inv[k] = rd_f32_le(bsoc.view_of(), le + 4 + k * 4) }
+        if invert_h3x3(lh_inv) is .Some(lh_fwd) {
+            let cs = [proj_uv(lh_fwd, 0.0, 0.0), proj_uv(lh_fwd, 1.0, 0.0), proj_uv(lh_fwd, 1.0, 1.0), proj_uv(lh_fwd, 0.0, 1.0)]
+            let all_inside = true
+            for k in 0..4u64 {
+                let (cx, cy) = cs[k]
+                if cx < 24.0 || cx > bsoc_w_f - 24.0 || cy < 24.0 || cy > bsoc_h_f - 24.0 {
+                    all_inside = false
+                }
+            }
+            if all_inside {
+                warnings.push("sign quad is still fully inside frame at cache end f$last_valid (extend track/bsoc until sign exits or confirm intentional end)")
+            }
+        }
+    }
 
     // Resolve target diagnostic frames (never silently drop peak_occl when occluded!)
     let targets: Vec<(str, i32)> = []
@@ -715,4 +761,310 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
         warnings
         frames: items
     }
+}
+
+@derive(std.Json)
+pub struct ArExposureKeyReport {
+    pub source_frame: i32
+    pub gain: Vec<f32>
+    pub fit_samples: u64
+    pub val_samples: u64
+    pub val_mae_before: f32
+    pub val_mae_after: f32
+    pub accepted: bool
+}
+
+@derive(std.Json)
+pub struct ArFitExposureReport {
+    pub ref_frame: i32
+    pub wrote_spec: bool
+    pub keys: Vec<ArExposureKeyReport>
+}
+
+priv fn median_f32_vec(mut xs: Vec<f32>) -> f32 {
+    let n = xs.len()
+    if n == 0 { return 1.0 }
+    // Insertion sort on bounded sample vectors (<= 4096)
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+    if (n & 1u64) == 1u64 { xs[n / 2] } else { 0.5 * (xs[n / 2 - 1] + xs[n / 2]) }
+}
+
+priv fn sample_exposure_grid_frame(
+    video: str,
+    fps: f64,
+    bsoc: [u8],
+    frame_start: i32,
+    table_off: u64,
+    grid_uv: [(f64, f64, bool)],
+    tmp_dir: str,
+    f: i32,
+) -> Vec<(bool, [f32; 3])> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodshot.Error } {
+    let out: Vec<(bool, [f32; 3])> = Vec.filled<(bool, [f32; 3])>(grid_uv.len(), (false, [0.0f32; 3]))
+    let e = table_off + (f - frame_start).to_u64() * 64u64
+    if rd_u32_le(bsoc, e) == 0u32 { return out }
+    let h_inv = [0.0f32; 9]
+    for k in 0..9u64 { h_inv[k] = rd_f32_le(bsoc, e + 4 + k * 4) }
+    let h_fwd = match invert_h3x3(h_inv) { .Some(h) => h, .None => return out }
+    let tmp_png = "$tmp_dir/f_${f}.png"
+    extract_frame_rgb24(video, fps, f, tmp_png)?
+    let fb = std.sys.Fs.read(tmp_png) catch { _ => fail bloodshot.err(.Io, "cannot read extracted exposure frame $tmp_png") }
+    std.sys.Fs.remove(tmp_png) catch {
+        err => std.sys.Stdio.eprintln("bf ar fit-exposure remove warning: ${err.kind}")
+    }
+    let fim = image.decode(fb.view_of(), image.Caps {}) catch { _ => fail bloodshot.err(.InvalidInput, "cannot decode extracted exposure frame $tmp_png") }
+    let sw = fim.w.to_i64()
+    let sh = fim.h.to_i64()
+
+    let rx_e = rd_u16_le(bsoc, e + 40).to_i64()
+    let ry_e = rd_u16_le(bsoc, e + 42).to_i64()
+    let rw_e = rd_u16_le(bsoc, e + 44).to_i64()
+    let rh_e = rd_u16_le(bsoc, e + 46).to_i64()
+    let doff = rd_u64_le(bsoc, e + 48)
+    let clen = rd_u32_le(bsoc, e + 56).to_u64()
+    let has_w = false
+    let w_buf: Vec<u8> = []
+    if clen > 0 && rw_e > 0 && rh_e > 0 && doff + clen <= bsoc.len() {
+        let w_len = rw_e.to_u64() * rh_e.to_u64()
+        let hw_e = (rw_e.to_u64() + 1) / 2
+        let hh_e = (rh_e.to_u64() + 1) / 2
+        let planar: Vec<u8> = Vec.filled<u8>(w_len + hw_e * hh_e * 3, 255u8)
+        if decode_bsoc_v2_tile(bsoc[doff..(doff + clen)], mut planar) >= w_len {
+            w_buf = planar[0..w_len].to_vec()
+            has_w = true
+        }
+    }
+    for gi in 0..grid_uv.len() {
+        let (u, v, _) = grid_uv[gi]
+        let (sx, sy) = proj_uv(h_fwd, u, v)
+        let ix = sx.round().to_i64()
+        let iy = sy.round().to_i64()
+        if ix < 4 || ix >= sw - 4 || iy < 4 || iy >= sh - 4 { continue }
+        if has_w {
+            let mx = ix - rx_e
+            let my = iy - ry_e
+            if mx >= 0 && mx < rw_e && my >= 0 && my < rh_e {
+                if w_buf[my.to_u64() * rw_e.to_u64() + mx.to_u64()] < 204u8 { continue }
+            }
+        }
+        let pidx = (iy.to_u64() * fim.w.to_u64() + ix.to_u64()) * 4
+        let r = srgb_u8_to_lin(fim.pixels[pidx + 0])
+        let g = srgb_u8_to_lin(fim.pixels[pidx + 1])
+        let b = srgb_u8_to_lin(fim.pixels[pidx + 2])
+        if r > 0.01 && r < 0.97 && g > 0.01 && g < 0.97 && b > 0.004 && b < 0.97 {
+            out[gi] = (true, [r, g, b])
+        }
+    }
+    out
+}
+
+/// Fit source-frame linear RGB exposure gain keys (`repair_gain_keys`) from tracked, untouched pixels
+/// inside the sign quad (`repair_alpha < 8` and `W > 204`), validated against a 50/50 withheld split!
+pub fn ar_fit_exposure(
+    spec_path: str,
+    bsoc_path: str,
+    video: str,
+    ref_frame_in: i32,
+    num_samples: u32,
+    fps: f64,
+    write_spec: bool,
+) -> ArFitExposureReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodshot.Error } {
+    let spec = load_sign_spec(spec_path)?
+    if spec.repair_png.is_empty() {
+        fail bloodshot.err(.InvalidInput, "spec has no repair_png to fit exposure against")
+    }
+    let rep_bytes = std.sys.Fs.read(spec.repair_png) catch { _ => fail bloodshot.err(.Io, "cannot read repair_png ${spec.repair_png}") }
+    let rep_img = image.decode(rep_bytes.view_of(), image.Caps {}) catch { _ => fail bloodshot.err(.InvalidInput, "cannot decode repair_png ${spec.repair_png}") }
+    let bsoc = std.sys.Fs.read(bsoc_path) catch { _ => fail bloodshot.err(.Io, "cannot read bsoc $bsoc_path") }
+    if bsoc.len() < 64 || bsoc[0] != 66u8 || bsoc[1] != 83u8 || bsoc[2] != 79u8 || bsoc[3] != 67u8 {
+        fail bloodshot.err(.InvalidInput, "invalid BSOC header in $bsoc_path")
+    }
+    let frame_start = rd_u32_le(bsoc.view_of(), 16).to_i32()
+    let num_frames = rd_u32_le(bsoc.view_of(), 20)
+    let table_off = rd_u64_le(bsoc.view_of(), 40)
+
+    let first_valid = -1i32
+    let last_valid = -1i32
+    for i in 0..num_frames.to_u64() {
+        let e = table_off + i * 64u64
+        if rd_u32_le(bsoc.view_of(), e) != 0u32 {
+            let f = frame_start + i.to_i32()
+            if first_valid < 0 { first_valid = f }
+            last_valid = f
+        }
+    }
+    if first_valid < 0 { fail bloodshot.err(.InvalidInput, "bsoc has zero valid frames") }
+    let ref_f = if ref_frame_in >= first_valid && ref_frame_in <= last_valid {
+        ref_frame_in
+    } else {
+        (first_valid + last_valid) / 2
+    }
+
+    let gw = 64u64
+    let gh = 32u64
+    let rw = rep_img.w.to_u64()
+    let rh = rep_img.h.to_u64()
+    let grid_uv: Vec<(f64, f64, bool)> = []
+    for gy in 0..gh {
+        let v = (gy.to_f64() + 0.5) / gh.to_f64()
+        let ry = std.num.min<u64>(rh - 1, (v * rh.to_f64()).to_u64())
+        for gx in 0..gw {
+            let u = (gx.to_f64() + 0.5) / gw.to_f64()
+            let rx = std.num.min<u64>(rw - 1, (u * rw.to_f64()).to_u64())
+            let a = rep_img.pixels[(ry * rw + rx) * 4 + 3]
+            if a < 8u8 {
+                let is_val = ((gx + gy) & 1u64) == 1u64
+                grid_uv.push((u, v, is_val))
+            }
+        }
+    }
+    if grid_uv.len() < 24 {
+        fail bloodshot.err(.InvalidInput, "too few untouched pixels (repair alpha < 8) inside sign quad (${grid_uv.len()}) to fit exposure")
+    }
+
+    let ns_now = std.perf.now_ns()
+    let tag = spec_path.len() * 131u64 + bsoc_path.len() * 31u64 + (ref_f.to_i64() & 0xffff).to_u64()
+    let tmp_dir = "/tmp/bf_ar_fit_exp_${ns_now}_${tag}"
+    try { std.sys.Fs.make_dir_all(tmp_dir)? } catch { _ => fail bloodshot.err(.Io, "cannot create $tmp_dir") }
+
+    let ref_pts_res: Result<Vec<(bool, [f32; 3])>, bloodshot.Error> = try {
+        .Ok(sample_exposure_grid_frame(video, fps, bsoc.view_of(), frame_start, table_off, grid_uv.view_of(), tmp_dir, ref_f)?)
+    } catch { e => .Err(e) }
+    let ref_pts = match move ref_pts_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Fs.remove_tree(tmp_dir) catch {
+                err => std.sys.Stdio.eprintln("bf ar fit-exposure cleanup warning: ${err.kind}")
+            }
+            fail e
+        },
+    }
+    let ref_valid_n = 0u64
+    for gi in 0..ref_pts.len() {
+        let (ok0, _) = ref_pts[gi]
+        if ok0 { ref_valid_n += 1 }
+    }
+    if ref_valid_n < 12 {
+        std.sys.Fs.remove_tree(tmp_dir) catch {
+            err => std.sys.Stdio.eprintln("bf ar fit-exposure cleanup warning: ${err.kind}")
+        }
+        fail bloodshot.err(.InvalidInput, "too few valid untouched pixels at ref_frame $ref_f ($ref_valid_n < 12); refusing to overwrite repair_gain_keys")
+    }
+    let ns = std.num.clamp<u32>(num_samples, 3u32, 17u32).to_u64()
+    let sample_fs: Vec<i32> = []
+    let inserted_ref = false
+    for k in 0..ns {
+        let f = first_valid + (((last_valid - first_valid).to_u64() * k) / (ns - 1)).to_i32()
+        if !inserted_ref && f >= ref_f {
+            if f > ref_f && (sample_fs.is_empty() || sample_fs[sample_fs.len() - 1] != ref_f) {
+                sample_fs.push(ref_f)
+            }
+            inserted_ref = true
+        }
+        if sample_fs.is_empty() || sample_fs[sample_fs.len() - 1] != f {
+            sample_fs.push(f)
+        }
+    }
+    if !inserted_ref && (sample_fs.is_empty() || sample_fs[sample_fs.len() - 1] != ref_f) {
+        sample_fs.push(ref_f)
+    }
+
+    let reports: Vec<ArExposureKeyReport> = []
+    let out_keys: Vec<Vec<f32>> = []
+    for f in sample_fs {
+        if f == ref_f {
+            reports.push(ArExposureKeyReport {
+                source_frame: f, gain: [1.0, 1.0, 1.0], fit_samples: 0, val_samples: 0,
+                val_mae_before: 0.0, val_mae_after: 0.0, accepted: true,
+            })
+            out_keys.push([f.to_f32(), 1.0, 1.0, 1.0])
+            continue
+        }
+        let cur_pts_res: Result<Vec<(bool, [f32; 3])>, bloodshot.Error> = try {
+            .Ok(sample_exposure_grid_frame(video, fps, bsoc.view_of(), frame_start, table_off, grid_uv.view_of(), tmp_dir, f)?)
+        } catch { e => .Err(e) }
+        let cur_pts = match move cur_pts_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Fs.remove_tree(tmp_dir) catch {
+                    err => std.sys.Stdio.eprintln("bf ar fit-exposure cleanup warning: ${err.kind}")
+                }
+                fail e
+            },
+        }
+        let rr: Vec<f32> = []; let rg: Vec<f32> = []; let rb: Vec<f32> = []
+        for gi in 0..grid_uv.len() {
+            let (_, _, is_val) = grid_uv[gi]
+            if is_val { continue }
+            let (ok0, c0) = ref_pts[gi]
+            let (ok1, c1) = cur_pts[gi]
+            if ok0 && ok1 {
+                rr.push(std.f32.clamp(c1[0] / c0[0], 0.35, 2.5))
+                rg.push(std.f32.clamp(c1[1] / c0[1], 0.35, 2.5))
+                rb.push(std.f32.clamp(c1[2] / c0[2], 0.35, 2.5))
+            }
+        }
+        let fit_n = rr.len()
+        let gr = if fit_n >= 12 { median_f32_vec(mut rr) } else { 1.0 }
+        let gg = if fit_n >= 12 { median_f32_vec(mut rg) } else { 1.0 }
+        let gb = if fit_n >= 12 { median_f32_vec(mut rb) } else { 1.0 }
+        // Validate on disjoint withheld 50% checkerboard pixels in 8-bit sRGB MAE!
+        let val_n = 0u64
+        let mae_before = 0.0f64
+        let mae_after = 0.0f64
+        for gi in 0..grid_uv.len() {
+            let (_, _, is_val) = grid_uv[gi]
+            if !is_val { continue }
+            let (ok0, c0) = ref_pts[gi]
+            let (ok1, c1) = cur_pts[gi]
+            if ok0 && ok1 {
+                let g_arr = [gr, gg, gb]
+                for ch in 0..3u64 {
+                    let s0 = lin_to_srgb_u8(c0[ch]).to_f64()
+                    let s1 = lin_to_srgb_u8(c1[ch]).to_f64()
+                    let s0g = lin_to_srgb_u8(c0[ch] * g_arr[ch]).to_f64()
+                    mae_before += (s1 - s0).abs()
+                    mae_after += (s1 - s0g).abs()
+                }
+                val_n += 1
+            }
+        }
+        let mb = if val_n > 0 { (mae_before / (val_n * 3).to_f64()).to_f32() } else { 0.0 }
+        let ma = if val_n > 0 { (mae_after / (val_n * 3).to_f64()).to_f32() } else { 0.0 }
+        let accepted = fit_n >= 12 && val_n >= 12 && ma + 0.35 < mb
+        let final_g: [f32; 3] = if accepted { [gr, gg, gb] } else { [1.0f32, 1.0, 1.0] }
+        reports.push(ArExposureKeyReport {
+            source_frame: f, gain: [final_g[0], final_g[1], final_g[2]],
+            fit_samples: fit_n, val_samples: val_n, val_mae_before: mb, val_mae_after: ma, accepted,
+        })
+        // Skip pushing a dummy [1,1,1] key when a partly-offscreen frame had too few valid pixels,
+        // so eval_repair_gain holds the adjacent measured exposure instead of snapping back!
+        if accepted || fit_n >= 12 {
+            out_keys.push([f.to_f32(), final_g[0], final_g[1], final_g[2]])
+        }
+    }
+
+    std.sys.Fs.remove_tree(tmp_dir) catch {
+        err => std.sys.Stdio.eprintln("bf ar fit-exposure cleanup warning: ${err.kind}")
+    }
+
+    let wrote = false
+    if write_spec {
+        let raw_txt = std.sys.Fs.read_text(spec_path) catch { _ => fail bloodshot.err(.Io, "cannot re-read $spec_path") }
+        let raw_spec = std.json.decode<SignSpec>(raw_txt) catch { _ => fail bloodshot.err(.InvalidInput, "invalid JSON in $spec_path") }
+        let updated = SignSpec { repair_gain_keys: move out_keys, ..raw_spec }
+        std.sys.Fs.write(spec_path, std.bytes.of_str(std.json.encode(updated))) catch {
+            _ => fail bloodshot.err(.Io, "failed writing updated $spec_path")
+        }
+        wrote = true
+    }
+
+    ArFitExposureReport { ref_frame: ref_f, wrote_spec: wrote, keys: reports }
 }
