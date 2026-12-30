@@ -13,6 +13,7 @@ pub const PAD: f32 = 16.0
 priv const TEXT_INK: ui.Color = ui.Color.srgb(15u8, 20u8, 25u8, 1.0)
 priv const QUIET_INK: ui.Color = ui.Color.srgb(83u8, 100u8, 113u8, 1.0)
 priv const RULE_INK: ui.Color = ui.Color.srgb(207u8, 217u8, 222u8, 1.0)
+priv const GOLD_INK: ui.Color = ui.Color.srgb(226u8, 183u8, 25u8, 1.0)
 priv const NOTE_BG: ui.Color = ui.Color.srgb(247u8, 249u8, 249u8, 1.0)
 priv const QUOTE_LINE_LIMIT: u64 = 5
 
@@ -22,6 +23,7 @@ pub struct Picture {
     pub width: f32
     pub height: f32
     pub thumb: str = ""
+    pub is_video: bool = false
 }
 
 /// Frozen post structure loaded from a local JSON bundle.
@@ -33,6 +35,8 @@ pub struct Post {
     pub avatar: str
     pub verified: bool = true
     pub government: bool = false
+    pub business: bool = false
+    pub affiliate_badge: str = ""
     /// Place two photos alongside one another at their original aspect ratios.
     pub pair_photos: bool = false
     pub text: str
@@ -48,6 +52,34 @@ pub struct Post {
     pub note: str = ""
     pub pictures: Vec<Picture> = []
     pub quoted: Vec<Post> = []
+}
+
+/// Normalize Unicode line/paragraph separators (U+2028, U+2029) and CR/CRLF into `\n`
+/// so X composer Shift+Enter line breaks never collapse into concatenated words.
+pub fn normalize_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 13u8 {
+            out.push_byte(10u8)
+            if i + 1 < s.len() && s.byte(i + 1) == 10u8 { i += 2 } else { i += 1 }
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let dec = std.text.decode_char(s, i)
+            let cp = dec.c
+            if cp == 0x2028u32 || cp == 0x2029u32 {
+                out.push_byte(10u8)
+            } else {
+                let end = std.num.min<u64>(s.len(), i + std.num.max<u64>(1, dec.len))
+                for k in i..end { out.push_byte(s.byte(k)) }
+            }
+            i += std.num.max<u64>(1, dec.len)
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
 }
 
 /// Which sections of a post to include.
@@ -132,10 +164,25 @@ pub fn PictureShelf.avatar_slot(mut shelf: PictureShelf, file: str) -> MipSet ne
     }
 }
 
+/// Rounded-square anti-aliased company badge mip chain (bit `0x200` in `ensure_mip` divisor).
+pub fn PictureShelf.badge_slot(mut shelf: PictureShelf, file: str) -> MipSet needs { MipHost } {
+    let (p1, native_w, native_h) = ensure_mip_path(file, 0x201u32)
+    let (p2, _, _) = ensure_mip_path(file, 0x202u32)
+    let (p4, _, _) = ensure_mip_path(file, 0x204u32)
+    MipSet {
+        full: shelf.slot(p1)
+        half: shelf.slot(p2)
+        quarter: shelf.slot(p4)
+        native_w
+        native_h
+    }
+}
+
 pub struct ImageBox {
     pub file: str
     pub rect: ui.Rect
     pub is_quoted: bool
+    pub is_video: bool = false
 }
 
 pub struct TextRegion {
@@ -155,6 +202,17 @@ pub struct HighlightMark {
     pub frac_hi: f32
     pub radius: f32
     pub group: u32
+    pub pic_y0: f32 = 0.0
+    pub pic_y1: f32 = 0.0
+}
+
+/// Atomic vertical extent in CSS px so lines, headers, and pictures are never sliced through
+/// at the top or bottom edge of the card when at rest.
+@derive(Copy)
+pub struct RestBand {
+    pub y0: f32
+    pub y1: f32
+    pub structural: bool = false
 }
 
 pub enum Mark {
@@ -171,6 +229,7 @@ pub enum Mark {
 /// A post laid out at one CSS column width, with semantic scroll anchors and named place rects.
 pub struct Tweet {
     pub marks: Vec<Mark> = []
+    pub bands: Vec<RestBand> = []
     pub width: f32
     pub height: f32 = 0.0
     pub header_bottom: f32 = 0.0
@@ -246,12 +305,20 @@ pub fn saved(folder: str, url_or_id: str) -> Post needs { std.sys.Fs } fails { b
 }
 
 priv fn Post.resolve_paths(mut post: Post, folder: str) needs { std.sys.Fs } {
+    post.text = normalize_text(post.text)
+    post.community_note = normalize_text(post.community_note)
     if !post.avatar.is_empty() && !post.avatar.starts_with("/") {
         post.avatar = "$folder/${post.avatar}"
+    }
+    if !post.affiliate_badge.is_empty() && !post.affiliate_badge.starts_with("/") {
+        post.affiliate_badge = "$folder/${post.affiliate_badge}"
     }
     for i in 0..post.pictures.len() {
         if !post.pictures[i].file.starts_with("/") {
             post.pictures[i].file = "$folder/${post.pictures[i].file}"
+        }
+        if !post.pictures[i].is_video && post.pictures[i].file.contains("-vid-thumb.") {
+            post.pictures[i].is_video = true
         }
         let candidate = post.pictures[i].file.replace(".png", "-thumb.png")
         let has_thumb = std.sys.Fs.exists(candidate) ?? false
@@ -260,6 +327,11 @@ priv fn Post.resolve_paths(mut post: Post, folder: str) needs { std.sys.Fs } {
     for i in 0..post.quoted.len() {
         post.quoted[i].resolve_paths(folder)
     }
+}
+
+priv fn Tweet.push_mark(mut t: Tweet, move m: Mark, y0: f32, y1: f32, structural: bool = false) {
+    t.marks.push(move m)
+    t.bands.push(RestBand { y0, y1, structural })
 }
 
 pub struct TrackedLine {
@@ -348,13 +420,14 @@ priv fn Tweet.emit_span_highlights(
             let x_rel = bloodshot.exact_advance(pre, size, CHIRP) - 2.0
             let w_full = bloodshot.exact_advance(mid, size, CHIRP) + 4.0
             let ly = y0 + i.to_f32() * line_step
-            t.marks.push(.Highlight {
-                rect: ui.Rect.new(x + x_rel, ly - 1.5, w_full, size * 1.24)
+            let r = ui.Rect.new(x + x_rel, ly - 1.5, w_full, size * 1.24)
+            t.push_mark(.Highlight {
+                rect: r
                 frac_lo: (ov0 - h0).to_f32() / total
                 frac_hi: (ov1 - h0).to_f32() / total
                 radius: 3.0
                 group
-            })
+            }, r.y, r.y + r.h)
         }
     }
 }
@@ -389,13 +462,14 @@ priv fn Tweet.emit_place_highlights(
                 if lines[i].text.trim().is_empty() { continue }
                 let w = widths[i]
                 let ly = y0 + i.to_f32() * line_step
-                t.marks.push(.Highlight {
-                    rect: ui.Rect.new(x - 2.0, ly - 1.5, w, size * 1.24)
+                let r = ui.Rect.new(x - 2.0, ly - 1.5, w, size * 1.24)
+                t.push_mark(.Highlight {
+                    rect: r
                     frac_lo: acc / denom
                     frac_hi: (acc + w) / denom
                     radius: 3.0
                     group: g.to_u32()
-                })
+                }, r.y, r.y + r.h)
                 acc += std.num.max<f32>(1.0, w)
             }
             matched[g] = true
@@ -439,23 +513,42 @@ priv fn Tweet.styled_line(mut t: Tweet, text: str, x: f32, y: f32, size: f32) ne
     }
 }
 
-priv fn Tweet.line(mut t: Tweet, text: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color) -> f32 needs { bloodshot.TextHost } {
-    t.marks.push(.Line { text: text.clone(), x, y, size, face, ink })
+priv fn Tweet.line_band(mut t: Tweet, text: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color, by0: f32, by1: f32) -> f32 needs { bloodshot.TextHost } {
+    t.push_mark(.Line { text: text.clone(), x, y, size, face, ink }, by0, by1)
     x + bloodshot.exact_advance(text, size, face)
 }
 
-priv fn Tweet.badge(mut t: Tweet, post: Post, x: f32, y: f32) -> f32 {
-    if !post.verified { return x }
-    let ink = if post.government { ui.Color.srgb(130, 154, 171, 1.0) } else { X_BLUE }
-    t.marks.push(.Icon { icon: BADGE, rect: ui.Rect.new(x + 4.0, y + 2.0, 15.0, 15.0), ink })
-    x + 19.0
+priv fn Tweet.line(mut t: Tweet, text: str, x: f32, y: f32, size: f32, face: u8, ink: ui.Color) -> f32 needs { bloodshot.TextHost } {
+    t.line_band(text, x, y, size, face, ink, y - 1.5, y + size * 1.22)
 }
 
-priv fn Tweet.byline(mut t: Tweet, post: Post, x: f32, y: f32) needs { bloodshot.TextHost } {
-    let after_name = t.line(post.name, x, y, 15.0, CHIRP_BOLD, TEXT_INK)
-    let after_badge = t.badge(post, after_name, y)
+priv fn Tweet.badge(mut t: Tweet, post: Post, x: f32, y: f32, by0: f32, by1: f32, mut shelf: PictureShelf) -> f32 needs { MipHost } {
+    let cx = x
+    if post.verified {
+        let ink = if post.government {
+            ui.Color.srgb(130u8, 154u8, 171u8, 1.0)
+        } else if post.business {
+            GOLD_INK
+        } else {
+            X_BLUE
+        }
+        t.push_mark(.Icon { icon: BADGE, rect: ui.Rect.new(cx + 4.0, y + 2.0, 15.0, 15.0), ink }, by0, by1)
+        cx += 19.0
+    }
+    if !post.affiliate_badge.is_empty() {
+        let brect = ui.Rect.new(cx + 3.0, y + 2.0, 15.0, 15.0)
+        t.push_mark(.Image { mips: shelf.badge_slot(post.affiliate_badge), rect: brect }, by0, by1)
+        t.push_mark(.Outline { rect: brect, radius: 3.3 }, by0, by1)
+        cx += 18.0
+    }
+    cx
+}
+
+priv fn Tweet.byline(mut t: Tweet, post: Post, x: f32, y: f32, by0: f32, by1: f32, mut shelf: PictureShelf) needs { bloodshot.TextHost, MipHost } {
+    let after_name = t.line_band(post.name, x, y, 15.0, CHIRP_BOLD, TEXT_INK, by0, by1)
+    let after_badge = t.badge(post, after_name, y, by0, by1, mut shelf)
     let meta = if post.day.is_empty() { post.handle.clone() } else { "${post.handle} · ${post.day}" }
-    let _ = t.line(meta, after_badge + 4.0, y, 15.0, CHIRP, QUIET_INK)
+    let _ = t.line_band(meta, after_badge + 4.0, y, 15.0, CHIRP, QUIET_INK, by0, by1)
 }
 
 priv fn Tweet.quote_box(
@@ -467,20 +560,23 @@ priv fn Tweet.quote_box(
     full_quote: bool,
     mut shelf: PictureShelf,
 ) -> f32 needs { bloodshot.TextHost, MipHost } {
+    let qtext = normalize_text(post.text)
     let left = PAD + 12.0
     let inner = t.width - 2.0 * left
+    let hdr_y0 = top + 10.0
+    let hdr_y1 = top + 36.0
     if !post.avatar.is_empty() {
-        t.marks.push(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(left, top + 12.0, 22.0, 22.0) })
+        t.push_mark(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(left, top + 12.0, 22.0, 22.0) }, hdr_y0, hdr_y1)
     }
-    t.byline(post, left + 28.0, top + 14.0)
+    t.byline(post, left + 28.0, top + 14.0, hdr_y0, hdr_y1, mut shelf)
     let y0 = top + 40.0
-    let lines = wrap_tracked(post.text, inner, 15.0)
+    let lines = wrap_tracked(qtext, inner, 15.0)
     let shown = if full_quote { lines.len() } else { std.num.min<u64>(lines.len(), QUOTE_LINE_LIMIT) }
     t.text_regions.push(TextRegion {
-        source_text: post.text.clone(), lines: lines.clone(), max_lines: shown,
+        source_text: qtext.clone(), lines: lines.clone(), max_lines: shown,
         x: left, y0, line_step: 20.0, size: 15.0
     })
-    t.emit_place_highlights(post.text, lines, shown, left, y0, 20.0, 15.0, hl_places, mut matched, false)
+    t.emit_place_highlights(qtext, lines, shown, left, y0, 20.0, 15.0, hl_places, mut matched, false)
     let y = y0
     for i in 0..shown {
         let cut = !full_quote && i + 1 == shown && lines.len() > shown
@@ -492,8 +588,8 @@ priv fn Tweet.quote_box(
         y += 10.0
         let height = inner * picture.height / std.num.max<f32>(1.0, picture.width)
         let rect = ui.Rect.new(left, y, inner, height)
-        t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect })
-        t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: true })
+        t.push_mark(.Image { mips: shelf.mip_slot(picture.file), rect }, rect.y, rect.y + rect.h)
+        t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: true, is_video: picture.is_video })
         if t.quoted_picture_rect.h <= 0.0 { t.quoted_picture_rect = rect }
         y += height
     }
@@ -502,7 +598,7 @@ priv fn Tweet.quote_box(
     }
     let bottom = y + 12.0
     let qbox = ui.Rect.new(PAD, top, t.width - 2.0 * PAD, bottom - top)
-    t.marks.push(.Outline { rect: qbox, radius: 14.0 })
+    t.push_mark(.Outline { rect: qbox, radius: 14.0 }, top, hdr_y1, true)
     if t.quote_rect.h <= 0.0 { t.quote_rect = qbox }
     bottom
 }
@@ -518,34 +614,37 @@ priv fn Tweet.quote_strip(
     full_quote: bool,
     mut shelf: PictureShelf,
 ) -> f32 needs { bloodshot.TextHost, MipHost } {
+    let qtext = normalize_text(post.text)
     let x = left + 14.0
+    let hdr_y0 = top + 2.0
+    let hdr_y1 = top + 26.0
     if !post.avatar.is_empty() {
-        t.marks.push(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(x, top + 4.0, 20.0, 20.0) })
+        t.push_mark(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(x, top + 4.0, 20.0, 20.0) }, hdr_y0, hdr_y1)
     }
-    t.byline(post, x + 24.0, top + 4.0)
+    t.byline(post, x + 24.0, top + 4.0, hdr_y0, hdr_y1, mut shelf)
     let text_x = x
     for picture in post.pictures {
         let thumb_path = if !picture.thumb.is_empty() { picture.thumb.clone() } else { picture.file.clone() }
         let rect = ui.Rect.new(x, top + 30.0, 60.0, 60.0)
-        t.marks.push(.Image { mips: shelf.mip_slot(thumb_path), rect })
-        t.marks.push(.Outline { rect, radius: 8.0 })
-        t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: true })
+        t.push_mark(.Image { mips: shelf.mip_slot(thumb_path), rect }, rect.y, rect.y + rect.h)
+        t.push_mark(.Outline { rect, radius: 8.0 }, rect.y, rect.y + rect.h)
+        t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: true, is_video: picture.is_video })
         text_x = x + 68.0
     }
-    let wrapped = wrap_tracked(post.text, left + width - text_x, 15.0)
+    let wrapped = wrap_tracked(qtext, left + width - text_x, 15.0)
     let shown = if full_quote { wrapped.len() } else { std.num.min<u64>(wrapped.len(), 2) }
     t.text_regions.push(TextRegion {
-        source_text: post.text.clone(), lines: wrapped.clone(), max_lines: shown,
+        source_text: qtext.clone(), lines: wrapped.clone(), max_lines: shown,
         x: text_x, y0: top + 40.0, line_step: 20.0, size: 15.0
     })
-    t.emit_place_highlights(post.text, wrapped, shown, text_x, top + 40.0, 20.0, 15.0, hl_places, mut matched, false)
+    t.emit_place_highlights(qtext, wrapped, shown, text_x, top + 40.0, 20.0, 15.0, hl_places, mut matched, false)
     for i in 0..shown {
         let cut = !full_quote && i + 1 == shown && wrapped.len() > shown
         let line_text = if cut { "${wrapped[i].text.trim()}…" } else { wrapped[i].text.clone() }
         t.styled_line(line_text, text_x, top + 40.0 + 20.0 * i.to_f32(), 15.0)
     }
     let strip_h = std.num.max<f32>(96.0, 40.0 + shown.to_f32() * 20.0 + 12.0)
-    t.marks.push(.Bar { rect: ui.Rect.new(left, top, 3.0, strip_h) })
+    t.push_mark(.Bar { rect: ui.Rect.new(left, top, 3.0, strip_h) }, top, hdr_y1, true)
     top + strip_h
 }
 
@@ -556,21 +655,22 @@ priv fn Tweet.community_note_box(
     hl_places: Vec<PlaceSpec>,
     mut matched: Vec<bool>,
 ) -> f32 needs { bloodshot.TextHost } {
+    let clean_note = normalize_text(note)
     let left = PAD + 14.0
     let inner = t.width - 2.0 * left
-    let lines = wrap_tracked(note, inner, 15.0)
+    let lines = wrap_tracked(clean_note, inner, 15.0)
     let box_h = 40.0 + lines.len().to_f32() * 20.0 + 14.0
     let rect = ui.Rect.new(PAD, top, t.width - 2.0 * PAD, box_h)
     t.note_rect = rect
-    t.marks.push(.FillBox { rect, radius: 12.0, ink: NOTE_BG })
-    t.marks.push(.Outline { rect, radius: 12.0 })
+    t.push_mark(.FillBox { rect, radius: 12.0, ink: NOTE_BG }, top, top + 34.0, true)
+    t.push_mark(.Outline { rect, radius: 12.0 }, top, top + 34.0, true)
     let _ = t.line("Readers added context", left, top + 12.0, 15.0, CHIRP_BOLD, TEXT_INK)
     let y0 = top + 38.0
     t.text_regions.push(TextRegion {
-        source_text: note.clone(), lines: lines.clone(), max_lines: lines.len(),
+        source_text: clean_note.clone(), lines: lines.clone(), max_lines: lines.len(),
         x: left, y0, line_step: 20.0, size: 15.0
     })
-    t.emit_place_highlights(note, lines, lines.len(), left, y0, 20.0, 15.0, hl_places, mut matched, true)
+    t.emit_place_highlights(clean_note, lines, lines.len(), left, y0, 20.0, 15.0, hl_places, mut matched, true)
     let y = y0
     for ln in lines {
         t.styled_line(ln.text, left, y, 15.0)
@@ -589,6 +689,8 @@ priv fn Tweet.metrics(
     let y = top
     if !post.time.is_empty() || !post.day.is_empty() || !post.views.is_empty() {
         let x = PAD
+        let row_y0 = y - 2.0
+        let row_y1 = y + 20.0
         let date_str = if !post.time.is_empty() && !post.day.is_empty() {
             "${post.time} · ${post.day}"
         } else if !post.day.is_empty() {
@@ -597,9 +699,9 @@ priv fn Tweet.metrics(
             post.time.clone()
         }
         if !date_str.is_empty() {
-            x = t.line(date_str, x, y, 15.0, CHIRP, QUIET_INK)
+            x = t.line_band(date_str, x, y, 15.0, CHIRP, QUIET_INK, row_y0, row_y1)
             if !post.views.is_empty() {
-                x = t.line(" · ", x, y, 15.0, CHIRP, QUIET_INK)
+                x = t.line_band(" · ", x, y, 15.0, CHIRP, QUIET_INK, row_y0, row_y1)
             }
         }
         if !post.views.is_empty() {
@@ -609,33 +711,35 @@ priv fn Tweet.metrics(
             t.views_rect = vrect
             for g in 0..hl_places.len() {
                 if hl_places[g] is .Views {
-                    t.marks.push(.Highlight {
+                    t.push_mark(.Highlight {
                         rect: vrect
                         frac_lo: 0.0
                         frac_hi: 1.0
                         radius: 3.0
                         group: g.to_u32()
-                    })
+                    }, row_y0, row_y1)
                     matched[g] = true
                 }
             }
-            x = t.line(post.views, x, y, 15.0, CHIRP_BOLD, TEXT_INK)
-            let _ = t.line(" Views", x, y, 15.0, CHIRP, QUIET_INK)
+            x = t.line_band(post.views, x, y, 15.0, CHIRP_BOLD, TEXT_INK, row_y0, row_y1)
+            let _ = t.line_band(" Views", x, y, 15.0, CHIRP, QUIET_INK, row_y0, row_y1)
         }
         y += 28.0
     }
-    t.marks.push(.Rule { rect: ui.Rect.new(PAD, y, t.width - 2.0 * PAD, 1.0) })
     let row = y + 12.0
+    let eng_y0 = y
+    let eng_y1 = row + 20.0
+    t.push_mark(.Rule { rect: ui.Rect.new(PAD, y, t.width - 2.0 * PAD, 1.0) }, eng_y0, eng_y1)
     let step = (t.width - 2.0 * PAD - 96.0) / 4.0
     let counts = [post.replies.clone(), post.reposts.clone(), post.likes.clone(), post.bookmarks.clone()]
     for i in 0..4 {
         let left = PAD + 4.0 + step * i.to_f32()
-        t.marks.push(.Icon { icon: REPLY + i, rect: ui.Rect.new(left, row, 19.0, 19.0), ink: QUIET_INK })
+        t.push_mark(.Icon { icon: REPLY + i, rect: ui.Rect.new(left, row, 19.0, 19.0), ink: QUIET_INK }, eng_y0, eng_y1)
         if !counts[i].is_empty() {
-            let _ = t.line(counts[i], left + 24.0, row + 1.0, 14.0, CHIRP, QUIET_INK)
+            let _ = t.line_band(counts[i], left + 24.0, row + 1.0, 14.0, CHIRP, QUIET_INK, eng_y0, eng_y1)
         }
     }
-    t.marks.push(.Icon { icon: SHARE, rect: ui.Rect.new(t.width - PAD - 20.0, row, 19.0, 19.0), ink: QUIET_INK })
+    t.push_mark(.Icon { icon: SHARE, rect: ui.Rect.new(t.width - PAD - 20.0, row, 19.0, 19.0), ink: QUIET_INK }, eng_y0, eng_y1)
     row + 30.0
 }
 
@@ -653,25 +757,28 @@ priv fn locate_place_in_ocr(doc: OcrDoc, place: PlaceSpec) -> Vec<OcrBox> {
 /// (`@views`, `@community_note`), passages (`first … last`), and OCR words inside embedded pictures.
 pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, mut shelf: PictureShelf) -> Tweet needs { bloodshot.TextHost, MipHost } {
     let col_w = std.num.max<f32>(220.0, width)
+    let body_text = normalize_text(post.text)
     let hl_places = parse_place_list(highlight_phrase)
     let matched: Vec<bool> = std.Vec.filled<bool>(hl_places.len(), false)
     let t = Tweet { width: col_w, highlight_group_count: hl_places.len().to_u32() }
 
+    let hdr_y0: f32 = 10.0
+    let hdr_y1: f32 = 56.0
     if !post.avatar.is_empty() {
-        t.marks.push(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(PAD, 12.0, 40.0, 40.0) })
+        t.push_mark(.Image { mips: shelf.avatar_slot(post.avatar), rect: ui.Rect.new(PAD, 12.0, 40.0, 40.0) }, hdr_y0, hdr_y1)
     }
-    let after_name = t.line(post.name, PAD + 48.0, 12.0, 15.0, CHIRP_BOLD, TEXT_INK)
-    let _ = t.badge(post, after_name, 12.0)
-    let _ = t.line(post.handle, PAD + 48.0, 32.0, 15.0, CHIRP, QUIET_INK)
+    let after_name = t.line_band(post.name, PAD + 48.0, 12.0, 15.0, CHIRP_BOLD, TEXT_INK, hdr_y0, hdr_y1)
+    let _ = t.badge(post, after_name, 12.0, hdr_y0, hdr_y1, mut shelf)
+    let _ = t.line_band(post.handle, PAD + 48.0, 32.0, 15.0, CHIRP, QUIET_INK, hdr_y0, hdr_y1)
     t.header_bottom = 62.0
 
     let y0: f32 = 66.0
-    let body_lines = wrap_tracked(post.text, col_w - 2.0 * PAD, X_BODY_PX)
+    let body_lines = wrap_tracked(body_text, col_w - 2.0 * PAD, X_BODY_PX)
     t.text_regions.push(TextRegion {
-        source_text: post.text.clone(), lines: body_lines.clone(), max_lines: body_lines.len(),
+        source_text: body_text.clone(), lines: body_lines.clone(), max_lines: body_lines.len(),
         x: PAD, y0, line_step: 24.0, size: X_BODY_PX
     })
-    t.emit_place_highlights(post.text, body_lines, body_lines.len(), PAD, y0, 24.0, X_BODY_PX, hl_places, mut matched, false)
+    t.emit_place_highlights(body_text, body_lines, body_lines.len(), PAD, y0, 24.0, X_BODY_PX, hl_places, mut matched, false)
     let y = y0
     for ln in body_lines {
         for word in ln.text.split(" ") {
@@ -704,10 +811,10 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
             let x1 = x0 + height * a + 2.0
             let r0 = ui.Rect.new(x0, y, height * a, height)
             let r1 = ui.Rect.new(x1, y, height * b, height)
-            t.marks.push(.Image { mips: shelf.mip_slot(left.file), rect: r0 })
-            t.marks.push(.Image { mips: shelf.mip_slot(right.file), rect: r1 })
-            t.pictures.push(ImageBox { file: left.file.clone(), rect: r0, is_quoted: false })
-            t.pictures.push(ImageBox { file: right.file.clone(), rect: r1, is_quoted: false })
+            t.push_mark(.Image { mips: shelf.mip_slot(left.file), rect: r0 }, r0.y, r0.y + r0.h)
+            t.push_mark(.Image { mips: shelf.mip_slot(right.file), rect: r1 }, r1.y, r1.y + r1.h)
+            t.pictures.push(ImageBox { file: left.file.clone(), rect: r0, is_quoted: false, is_video: left.is_video })
+            t.pictures.push(ImageBox { file: right.file.clone(), rect: r1, is_quoted: false, is_video: right.is_video })
             t.picture_rect = ui.Rect.new(x0, y, total_w, height)
             y += height
         } else {
@@ -719,9 +826,9 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
                 let draw_w = std.num.min<f32>(inner, height * aspect)
                 let draw_x = PAD + std.num.max<f32>(0.0, (inner - draw_w) * 0.5)
                 let rect = ui.Rect.new(draw_x, y, draw_w, height)
-                t.marks.push(.Image { mips: shelf.mip_slot(picture.file), rect })
-                t.marks.push(.Outline { rect, radius: 2.0 })
-                t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: false })
+                t.push_mark(.Image { mips: shelf.mip_slot(picture.file), rect }, rect.y, rect.y + rect.h)
+                t.push_mark(.Outline { rect, radius: 2.0 }, rect.y, rect.y + rect.h)
+                t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: false, is_video: picture.is_video })
                 if t.picture_rect.h <= 0.0 { t.picture_rect = rect }
                 y += height
             }
@@ -778,6 +885,8 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
                         frac_hi: (acc + w_norm) / total_w
                         radius: 3.0
                         group: g.to_u32()
+                        pic_y0: pic.rect.y
+                        pic_y1: pic.rect.y + pic.rect.h
                     })
                     acc += w_norm
                 }
@@ -855,6 +964,40 @@ pub fn Tweet.resolve_place_rect(t: Tweet, place: PlaceSpec) -> Option<ui.Rect> n
     }
 }
 
+/// Nudge a resting scroll offset `raw_y` so it never slices an atomic line, header, or picture
+/// at the top edge of the card, while keeping `must_keep` comfortably visible inside the card.
+priv fn Tweet.snap_top_clean(t: Tweet, raw_y: f32, window_css: f32, must_keep: Option<ui.Rect>) -> f32 {
+    let scroll_range = std.num.max<f32>(0.0, t.height - window_css)
+    let y = std.num.clamp<f32>(raw_y, 0.0, scroll_range)
+    if y <= 1.0 || y >= scroll_range - 1.0 { return y }
+    for b in t.bands {
+        if b.structural { continue }
+        let bh = b.y1 - b.y0
+        if bh <= 0.0 || bh > window_css - 18.0 { continue }
+        if b.y0 < y + 3.0 && b.y1 > y + 3.0 {
+            let opt_above = std.num.clamp<f32>(b.y0 - 8.0, 0.0, scroll_range)
+            let opt_below = std.num.clamp<f32>(b.y1 + 4.0, 0.0, scroll_range)
+            let above_ok = match must_keep {
+                .Some(kr) => kr.y >= opt_above + 6.0 && kr.y + kr.h <= opt_above + window_css - 10.0
+                .None => true
+            }
+            let below_ok = match must_keep {
+                .Some(kr) => kr.y >= opt_below + 6.0 && kr.y + kr.h <= opt_below + window_css - 10.0
+                .None => true
+            }
+            if above_ok && below_ok {
+                return if (y - opt_above).abs() <= (opt_below - y).abs() { opt_above } else { opt_below }
+            } else if above_ok {
+                return opt_above
+            } else if below_ok {
+                return opt_below
+            }
+            break
+        }
+    }
+    y
+}
+
 /// Resolve a named `PlaceSpec` into the ideal normalized scroll fraction `0.0 .. 1.0` for `window_css`.
 pub fn Tweet.scroll_frac_for_place(t: Tweet, place: PlaceSpec, window_css: f32) -> f32 needs { bloodshot.TextHost, MipHost } {
     let scroll_range = std.num.max<f32>(0.0, t.height - window_css)
@@ -864,7 +1007,8 @@ pub fn Tweet.scroll_frac_for_place(t: Tweet, place: PlaceSpec, window_css: f32) 
         .Bottom | .Views => 1.0
         .QuotedTweet => {
             if t.quote_rect.h > 0.0 {
-                std.num.clamp<f32>((t.quote_rect.y - 12.0) / scroll_range, 0.0, 1.0)
+                let y = std.num.clamp<f32>(t.quote_rect.y - 12.0, 0.0, scroll_range)
+                y / scroll_range
             } else {
                 0.0
             }
@@ -872,24 +1016,26 @@ pub fn Tweet.scroll_frac_for_place(t: Tweet, place: PlaceSpec, window_css: f32) 
         .PictureInside => {
             let pr = if t.picture_rect.h > 0.0 { t.picture_rect } else { t.quoted_picture_rect }
             if pr.h > 0.0 {
-                let target_y = if pr.h < window_css * 0.85 {
+                let raw_y = if pr.h < window_css * 0.85 {
                     pr.y - (window_css - pr.h) * 0.42
                 } else {
                     pr.y - 24.0
                 }
-                std.num.clamp<f32>(target_y / scroll_range, 0.0, 1.0)
+                let y = t.snap_top_clean(raw_y, window_css, .Some(pr))
+                std.num.clamp<f32>(y / scroll_range, 0.0, 1.0)
             } else {
                 0.0
             }
         }
         .CommunityNote => {
             if t.note_rect.h > 0.0 {
-                let target_y = if t.note_rect.h < window_css * 0.85 {
+                let raw_y = if t.note_rect.h < window_css * 0.85 {
                     t.note_rect.y - (window_css - t.note_rect.h) * 0.42
                 } else {
                     t.note_rect.y - 24.0
                 }
-                std.num.clamp<f32>(target_y / scroll_range, 0.0, 1.0)
+                let y = t.snap_top_clean(raw_y, window_css, .Some(t.note_rect))
+                std.num.clamp<f32>(y / scroll_range, 0.0, 1.0)
             } else {
                 1.0
             }
@@ -898,13 +1044,52 @@ pub fn Tweet.scroll_frac_for_place(t: Tweet, place: PlaceSpec, window_css: f32) 
             match t.resolve_place_rect(place) {
                 .Some(r) => {
                     let target_y = r.y - window_css * 0.22
-                    std.num.clamp<f32>(target_y / scroll_range, 0.0, 1.0)
+                    // Keep the main post's body filling the card rather than scrolling past its end
+                    // into a quoted tweet below just to push the final line to the top.
+                    if r.y + r.h <= t.body_bottom + 4.0 && t.body_bottom < t.height - 80.0 {
+                        let max_body_y = std.num.max<f32>(0.0, t.body_bottom + 20.0 - window_css)
+                        if target_y > max_body_y && r.y >= max_body_y + 10.0 && r.y + r.h <= max_body_y + window_css - 12.0 {
+                            target_y = max_body_y
+                        }
+                    } else if t.quote_rect.h > 0.0 && r.y >= t.quote_rect.y && r.y + r.h <= t.quote_rect.y + t.quote_rect.h + 4.0 {
+                        let q_bot = t.quote_rect.y + t.quote_rect.h
+                        let max_q_y = std.num.max<f32>(t.quote_rect.y - 12.0, q_bot + 18.0 - window_css)
+                        if target_y > max_q_y && r.y >= max_q_y + 10.0 && r.y + r.h <= max_q_y + window_css - 12.0 {
+                            target_y = max_q_y
+                        }
+                    }
+                    let y = t.snap_top_clean(target_y, window_css, .Some(r))
+                    std.num.clamp<f32>(y / scroll_range, 0.0, 1.0)
                 }
                 .None => 0.0
             }
         }
         .Bar { .. } => 0.0
     }
+}
+
+priv fn rest_alpha_for_band(
+    b: RestBand,
+    vis_lo: f32,
+    vis_hi: f32,
+    total_h: f32,
+    rest_blend: f32,
+) -> f32 {
+    if rest_blend <= 0.01 { return 1.0 }
+    let win_h = vis_hi - vis_lo
+    let bh = b.y1 - b.y0
+    if bh <= 0.0 || bh > win_h - 18.0 { return 1.0 }
+    let clipped_top = vis_lo > 1.0 && b.y0 < vis_lo + 3.0 && b.y1 > vis_lo + 3.0
+    let clipped_bot = vis_hi < total_h - 2.0 && b.y0 < vis_hi - 4.0 && b.y1 > vis_hi - 4.0
+    if b.structural {
+        if clipped_bot { return 1.0 - rest_blend }
+        return 1.0
+    }
+    if clipped_top || clipped_bot { 1.0 - rest_blend } else { 1.0 }
+}
+
+priv fn scale_color_alpha(c: ui.Color, alpha: f32) -> ui.Color {
+    ui.Color { a: c.a * alpha, ..c }
 }
 
 /// Draw a styled panel at signed coordinates (`r.x`, `r.y` may be negative when scrolled above the viewport).
@@ -939,6 +1124,8 @@ priv fn group_wipe_progress(highlight_progress: f32, group: u32, group_count: u3
 
 /// Draw the visible portion of `t` inside `window`, scrolled down by `scroll_css` CSS px.
 /// `scale` is output 1080p points per CSS px.
+/// `rest_blend` (`1.0` at rest, `0.0` in motion) prevents lines and pictures from being sliced
+/// through at the top or bottom edge of the card when the card is at rest.
 pub fn Tweet.draw(
     t: Tweet,
     mut stage: bloodshot.Stage,
@@ -950,11 +1137,20 @@ pub fn Tweet.draw(
     scale: f32,
     highlight_progress: f32,
     highlight_color: ui.Color,
+    rest_blend: f32 = 1.0,
 ) {
     let place = Placement { x: window.x, y: window.y - scroll_css * scale, scale }
-    let vis_top = scroll_css - 32.0
-    let vis_bottom = scroll_css + window.h / scale + 32.0
+    let vis_lo = scroll_css
+    let vis_hi = scroll_css + window.h / scale
+    let vis_top = vis_lo - 32.0
+    let vis_bottom = vis_hi + 32.0
     for i in 0..t.marks.len() {
+        let ra = if i < t.bands.len() {
+            rest_alpha_for_band(t.bands[i], vis_lo, vis_hi, t.height, rest_blend)
+        } else {
+            1.0
+        }
+        if ra <= 0.01 { continue }
         match t.marks[i] {
             .Highlight { rect, frac_lo, frac_hi, radius, group } => {
                 let hl_p = group_wipe_progress(highlight_progress, group, t.highlight_group_count)
@@ -964,7 +1160,7 @@ pub fn Tweet.draw(
                     if seg_p > 0.005 {
                         let sweep = ui.Rect.new(rect.x, rect.y, rect.w * seg_p, rect.h)
                         draw_signed_panel(mut stage, mut v, "$key-hl-$i", place.rect(sweep), bloodshot.PanelSpec {
-                            radius: radius * scale, fill: highlight_color
+                            radius: radius * scale, fill: scale_color_alpha(highlight_color, ra)
                         })
                     }
                 }
@@ -976,7 +1172,7 @@ pub fn Tweet.draw(
                         y: place.y + y * scale
                         size_pt: size * scale
                         face
-                        ink
+                        ink: scale_color_alpha(ink, ra)
                     })
                 }
             }
@@ -992,43 +1188,77 @@ pub fn Tweet.draw(
                     } else {
                         mips.full
                     }
-                    stage.image(slot, dst, 1.0)
+                    stage.image(slot, dst, ra)
                 }
             }
             .FillBox { rect, radius, ink } => {
                 if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
                     draw_signed_panel(mut stage, mut v, "$key-$i", place.rect(rect), bloodshot.PanelSpec {
-                        radius: radius * scale, fill: ink
+                        radius: radius * scale, fill: scale_color_alpha(ink, ra)
                     })
                 }
             }
             .Outline { rect, radius } => {
                 if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
                     draw_signed_panel(mut stage, mut v, "$key-$i", place.rect(rect), bloodshot.PanelSpec {
-                        radius: radius * scale, border: RULE_INK, border_w: std.num.max<f32>(1.0, scale)
+                        radius: radius * scale, border: scale_color_alpha(RULE_INK, ra), border_w: std.num.max<f32>(1.0, scale)
                     })
                 }
             }
             .Bar { rect } => {
                 if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
                     draw_signed_panel(mut stage, mut v, "$key-$i", place.rect(rect), bloodshot.PanelSpec {
-                        radius: 1.5 * scale, fill: RULE_INK
+                        radius: 1.5 * scale, fill: scale_color_alpha(RULE_INK, ra)
                     })
                 }
             }
             .Rule { rect } => {
                 if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
                     draw_signed_panel(mut stage, mut v, "$key-$i", place.rect(rect), bloodshot.PanelSpec {
-                        fill: RULE_INK
+                        fill: scale_color_alpha(RULE_INK, ra)
                     })
                 }
             }
             .Icon { icon, rect, ink } => {
                 if rect.y + rect.h >= vis_top && rect.y <= vis_bottom {
-                    icons.draw(mut stage, mut v, icon, place.rect(rect), ink)
+                    icons.draw(mut stage, mut v, icon, place.rect(rect), scale_color_alpha(ink, ra))
                 }
             }
         }
+    }
+}
+
+/// Return true if any embedded picture in `t` is a video thumbnail.
+pub fn Tweet.has_video(t: Tweet) -> bool {
+    for pic in t.pictures {
+        if pic.is_video { return true }
+    }
+    false
+}
+
+/// Draw circular X video play buttons in a separate overlay layer so they composite above
+/// `stage.image(...)` thumbnails (which Bloodshot renders above `ui.View` inside the same layer).
+pub fn Tweet.draw_play_buttons(
+    t: Tweet,
+    mut stage: bloodshot.Stage,
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    icons: Icons,
+    window: ui.Rect,
+    scroll_css: f32,
+    scale: f32,
+    rest_blend: f32 = 1.0,
+) {
+    let place = Placement { x: window.x, y: window.y - scroll_css * scale, scale }
+    let vis_lo = scroll_css
+    let vis_hi = scroll_css + window.h / scale
+    let vis_top = vis_lo - 32.0
+    let vis_bottom = vis_hi + 32.0
+    for pic in t.pictures {
+        if !pic.is_video { continue }
+        if pic.rect.y + pic.rect.h < vis_top || pic.rect.y > vis_bottom { continue }
+        let ra = rest_alpha_for_band(RestBand { y0: pic.rect.y, y1: pic.rect.y + pic.rect.h }, vis_lo, vis_hi, t.height, rest_blend)
+        if ra <= 0.01 { continue }
+        icons.draw_play_button(mut stage, mut v, place.rect(pic.rect), ra)
     }
 }
 
@@ -1045,21 +1275,33 @@ pub fn Tweet.draw_image_highlights(
     scale: f32,
     highlight_progress: f32,
     multiply_color: ui.Color,
+    rest_blend: f32 = 1.0,
 ) {
     if t.image_highlights.is_empty() { return }
     let place = Placement { x: window.x, y: window.y - scroll_css * scale, scale }
-    let vis_top = scroll_css - 32.0
-    let vis_bottom = scroll_css + window.h / scale + 32.0
+    let vis_lo = scroll_css
+    let vis_hi = scroll_css + window.h / scale
+    let vis_top = vis_lo - 32.0
+    let vis_bottom = vis_hi + 32.0
     for i in 0..t.image_highlights.len() {
         let hm = t.image_highlights[i]
+        let pb = RestBand { y0: hm.pic_y0, y1: hm.pic_y1 }
+        let ra = rest_alpha_for_band(pb, vis_lo, vis_hi, t.height, rest_blend)
+        if ra <= 0.01 { continue }
         let hl_p = group_wipe_progress(highlight_progress, hm.group, t.highlight_group_count)
         if hl_p > 0.005 && hm.rect.y + hm.rect.h >= vis_top && hm.rect.y <= vis_bottom {
             let span = std.num.max<f32>(0.001, hm.frac_hi - hm.frac_lo)
             let seg_p = std.num.clamp<f32>((hl_p - hm.frac_lo) / span, 0.0, 1.0)
             if seg_p > 0.005 {
                 let sweep = ui.Rect.new(hm.rect.x, hm.rect.y, hm.rect.w * seg_p, hm.rect.h)
+                let col = ui.Color {
+                    r: 1.0 - (1.0 - multiply_color.r) * ra
+                    g: 1.0 - (1.0 - multiply_color.g) * ra
+                    b: 1.0 - (1.0 - multiply_color.b) * ra
+                    a: 1.0
+                }
                 draw_signed_panel(mut stage, mut v, "$key-imghl-$i", place.rect(sweep), bloodshot.PanelSpec {
-                    radius: hm.radius * scale, fill: multiply_color
+                    radius: hm.radius * scale, fill: col
                 })
             }
         }
@@ -1103,7 +1345,7 @@ pub fn Tweet.draw_pinned_header(
             fill: ui.Color { a: ra, ..RULE_INK }
         })
     }
-    for i in 0..std.num.min<u64>(t.marks.len(), 6) {
+    for i in 0..std.num.min<u64>(t.marks.len(), 10) {
         match t.marks[i] {
             .Line { text, x, y, size, face, ink } => {
                 if y < t.header_bottom - 4.0 && !text.is_empty() {
@@ -1123,6 +1365,13 @@ pub fn Tweet.draw_pinned_header(
                     let dst_px = dst.w * px_scale
                     let slot = if mips.native_w >= dst_px * 3.2 { mips.quarter } else if mips.native_w >= dst_px * 1.6 { mips.half } else { mips.full }
                     stage.image(slot, dst, 1.0)
+                }
+            }
+            .Outline { rect, radius } => {
+                if rect.y < t.header_bottom - 4.0 {
+                    draw_signed_panel(mut stage, mut v, "$key-pin-out-$i", place.rect(rect), bloodshot.PanelSpec {
+                        radius: radius * scale, border: RULE_INK, border_w: std.num.max<f32>(1.0, scale)
+                    })
                 }
             }
             .Icon { icon, rect, ink } => {

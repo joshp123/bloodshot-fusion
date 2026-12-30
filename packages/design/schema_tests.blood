@@ -6,6 +6,8 @@ test "design: single schema parses cleanly with exact defaults for all 6 stock p
     let tw = parse_tweet_controls(mut p0)?
     assert tw.full_quote
     assert !tw.fit_photo
+    assert !tw.fit_whole
+    assert tw.picture_layout == 0i32
     assert tw.backdrop_mode == .Clear
     assert tw.box_width == 1360.0
     assert tw.text_size == 40.0
