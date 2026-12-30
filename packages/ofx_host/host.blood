@@ -1,4 +1,4 @@
-/// Stock OpenFX C ABI exports wrapping `design.stock_*` inside `provide { bloodshot.FilmHost, tweet.MipHost }`.
+/// Stock OpenFX C ABI exports wrapping `design.stock_*` inside `provide { bloodshot.FilmHost, tweet.MipHost, design.PileCacheHost }`.
 namespace ofx_host
 
 @export("bf_ofx_schema_json")
@@ -55,28 +55,28 @@ pub fn bf_graphic_open(
     width_px: u32,
     height_px: u32,
 ) -> u64 {
-    provide { bloodshot.FilmHost, tweet.MipHost } {
+    provide { bloodshot.FilmHost, tweet.MipHost, design.PileCacheHost } {
         design.stock_graphic_open(kind, asset_path, fonts_dir, display_font, width_px, height_px)
     }
 }
 
 @export("bf_graphic_render")
 pub fn bf_graphic_render(handle: u64, controls: [u8], mut pixels: [u8]) -> i32 {
-    provide { bloodshot.FilmHost, tweet.MipHost } {
+    provide { bloodshot.FilmHost, tweet.MipHost, design.PileCacheHost } {
         design.stock_graphic_render_bgra(handle, controls, mut pixels)
     }
 }
 
 @export("bf_graphic_render_gpu")
 pub fn bf_graphic_render_gpu(handle: u64, controls: [u8], dst_mtl_tex: u64) -> i32 {
-    provide { bloodshot.FilmHost, tweet.MipHost } {
+    provide { bloodshot.FilmHost, tweet.MipHost, design.PileCacheHost } {
         design.stock_graphic_render_gpu(handle, controls, dst_mtl_tex)
     }
 }
 
 @export("bf_graphic_close")
 pub fn bf_graphic_close(handle: u64) -> i32 {
-    provide { bloodshot.FilmHost } {
+    provide { bloodshot.FilmHost, design.PileCacheHost } {
         design.stock_graphic_close(handle)
     }
 }

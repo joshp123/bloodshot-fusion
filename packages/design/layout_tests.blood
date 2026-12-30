@@ -190,3 +190,57 @@ test "design: scroll views and beside push stops interpolate smoothly across mul
     let b100 = eval_beside_stops(stops, 1.0)
     assert (b100.card_x - b100.win_x).abs() < 0.001 && (b100.card_w - b100.win_w).abs() < 0.001
 }
+
+test "design: pile_card_pose tracks landing, blur fade-out, and invariant resting pose" {
+    let ts = pile_drop_times(7)
+    let total = ts[6] + PILE_LAND_S
+    let slot = SlotPlacement { rect: ui.Rect.new(100.0, 120.0, 560.0, 620.0), rot_deg: -2.4 }
+
+    // Before card 6 starts, it stays invisible and not landed.
+    let early = SeveralCard { layout_mode: 1i32, add_mode: 1i32, reveal: 0.25, reveal_vel: 0.015 }
+    let p_early = pile_card_pose(early, ts.view_of(), total, 6, slot, 2.0)
+    assert !p_early.visible && !p_early.landed
+
+    // Mid-drop card 0 is visible, unlanded, offset upward, scaled up, and blurred.
+    let mid = SeveralCard { layout_mode: 1i32, add_mode: 1i32, reveal: 0.08, reveal_vel: 0.015 }
+    let p_mid = pile_card_pose(mid, ts.view_of(), total, 0, slot, 2.0)
+    assert p_mid.visible && !p_mid.landed
+    assert p_mid.ty_pt < -5.0 && p_mid.scale > 1.0 && p_mid.blur_px >= 0.5
+
+    // Settled card reaches exact resting pose with zero blur and landed=true.
+    let done = SeveralCard { layout_mode: 1i32, add_mode: 1i32, reveal: 1.0, reveal_vel: 0.015 }
+    let p_done = pile_card_pose(done, ts.view_of(), total, 6, slot, 2.0)
+    assert p_done.visible && p_done.landed
+    assert p_done.ty_pt.abs() < 0.0001 && (p_done.scale - 1.0).abs() < 0.0001
+    assert (p_done.rot_deg - slot.rot_deg).abs() < 0.0001
+    assert (p_done.opacity - 1.0).abs() < 0.0001 && p_done.blur_px == 0.0
+}
+
+test "design: collect_used_item_images prunes unused mip levels per card" {
+    let mips = tweet.MipSet { full: 1u32, half: 2u32, quarter: 3u32, native_w: 2400.0, native_h: 1600.0 }
+    let all: Vec<bloodshot.ImageSpec> = [
+        bloodshot.ImageSpec { slot: 1u32, path: "/tmp/p_full.png" },
+        bloodshot.ImageSpec { slot: 2u32, path: "/tmp/p_half.png" },
+        bloodshot.ImageSpec { slot: 3u32, path: "/tmp/p_quarter.png" },
+    ]
+    // 500 pt * 2x = 1000 px target -> 2400 / 1000 = 2.4x -> select_mip picks half (slot 2).
+    let used = collect_used_item_images(.Picture { mips }, ui.Rect.new(0.0, 0.0, 500.0, 333.0), 2.0, all.view_of())
+    assert used.len() == 1 && used[0].slot == 2u32
+}
+
+test "design: Metal pile cache lifecycle opens, prepares, commits, resets, and closes cleanly" {
+    provide { PileCacheHost } {
+        let h = pile_cache_open(640u32, 360u32)
+        assert h != 0u64
+        pile_cache_reset(h, 4u32)
+        assert !pile_cache_has_card(h, 0u32)
+        let tex = pile_cache_prepare_card(h, 128u32, 128u32)
+        assert tex != 0u64
+        assert pile_cache_commit_card(h, 0u32, 32u32, 32u32, 128u32, 128u32)
+        assert pile_cache_has_card(h, 0u32)
+        assert !pile_cache_has_card(h, 1u32)
+        pile_cache_reset(h, 4u32)
+        assert !pile_cache_has_card(h, 0u32)
+        pile_cache_close(h)
+    }
+}

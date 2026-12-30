@@ -11,6 +11,7 @@ pub enum GraphicRig {
     Note { ready: ReadyNote }
     Page { ready: ReadyPage, clock: HostClock }
     Several { ready: ReadySeveral, clock: HostClock }
+    SeveralCardBake { ready: ReadySeveral, idx: u64, ox_pt: f32, oy_pt: f32 }
     Prompt { ready: ReadyPrompt }
     CameraSettings { ready: ReadyCameraSettings }
 }
@@ -27,6 +28,7 @@ impl bloodshot.Painter for GraphicRig {
                 .Note { ready } => ready.draw(mut stage, mut v)
                 .Page { ready, clock } => ready.draw(clock, mut stage, mut v)
                 .Several { ready, clock } => ready.draw(clock, mut stage, mut v)
+                .SeveralCardBake { ready, idx, ox_pt, oy_pt } => ready.draw_single_pile_card(idx, ox_pt, oy_pt, mut stage, mut v)
                 .Prompt { ready } => ready.draw(mut stage, mut v)
                 .CameraSettings { ready } => ready.draw(mut stage, mut v)
             }
@@ -51,6 +53,11 @@ priv linear struct GraphicSession {
     sev_cache_key: str
     sev_items: Vec<ResolvedItem>
     sev_swap_items: Vec<ResolvedItem>
+    pile_cache: u64
+    pile_key: str
+    pile_items_key: str
+    pile_items: Vec<ResolvedItem>
+    pile_item_images: Vec<Vec<bloodshot.ImageSpec>>
 }
 
 priv fn ensure_image_mip(
@@ -274,7 +281,120 @@ priv fn open_graphic_session(
         sev_cache_key: ""
         sev_items: []
         sev_swap_items: []
+        pile_cache: 0u64
+        pile_key: ""
+        pile_items_key: ""
+        pile_items: []
+        pile_item_images: []
     }
+}
+
+priv fn resolve_pile_cards(
+    specs: Vec<SeveralItemSpec>,
+    posts_dir: str,
+    mut posts_cache: Map<str, tweet.Post>,
+) -> (Vec<ResolvedItem>, Vec<Vec<bloodshot.ImageSpec>>)
+    needs { std.sys.Fs, bloodshot.TextHost, tweet.MipHost } fails { bloodshot.Error }
+{
+    let items: Vec<ResolvedItem> = []
+    let imgs: Vec<Vec<bloodshot.ImageSpec>> = []
+    for sp in specs {
+        let shelf_i = tweet.PictureShelf { images: [] }
+        match sp {
+            .Picture { path } => {
+                if !path.is_empty() && !(std.sys.Fs.exists(path) ?? false) {
+                    fail bloodshot.err(.Io, "missing asset image: $path")
+                }
+                let m = if path.is_empty() {
+                    tweet.MipSet { full: 0u32, half: 0u32, quarter: 0u32, native_w: 1920.0, native_h: 1080.0 }
+                } else {
+                    shelf_i.mip_slot(path)
+                }
+                items.push(.Picture { mips: m })
+            }
+            .Page { path } => {
+                if !path.is_empty() && !(std.sys.Fs.exists(path) ?? false) {
+                    fail bloodshot.err(.Io, "missing asset image: $path")
+                }
+                let m = if path.is_empty() {
+                    tweet.MipSet { full: 0u32, half: 0u32, quarter: 0u32, native_w: 1920.0, native_h: 1080.0 }
+                } else {
+                    shelf_i.mip_slot(path)
+                }
+                items.push(.Page { mips: m })
+            }
+            .Tweet { url, quoted_tweet, picture, counts } => {
+                let cache_key = "$posts_dir|$url"
+                let post = match posts_cache.lookup(cache_key) {
+                    .Some(p) => p
+                    .None => {
+                        let loaded = tweet.saved(posts_dir, url)?
+                        posts_cache.insert(cache_key, loaded.clone())
+                        loaded
+                    }
+                }
+                let card = TweetCard {
+                    url: url.clone()
+                    box_width: 900.0
+                    text_size: 40.0
+                    max_height: 1060.0
+                    pos_x: 0.0
+                    pos_y: 0.0
+                    include_quoted_tweet: quoted_tweet
+                    full_quote: false
+                    include_picture: picture
+                    fit_photo: true
+                    include_community_note: false
+                    show_view_metrics: counts
+                }
+                let rc = card.layout(post, mut shelf_i)
+                items.push(.Tweet {
+                    laid: rc.laid
+                    base_scale: rc.scale
+                    nat_w: rc.paper.w
+                    nat_h: rc.paper.h
+                })
+            }
+            .Clip { .. } => {
+                items.push(.Missing)
+            }
+        }
+        imgs.push(shelf_i.images)
+    }
+    (items, imgs)
+}
+
+priv fn pile_card_bake_bounds(
+    r: ui.Rect,
+    sc: SeveralCard,
+    px: f32,
+    width_px: u32,
+    height_px: u32,
+    dim_align: u32,
+) -> (u32, u32, u32, u32) {
+    let outline_px = if sc.thin_outline { 3.0 * px } else { 0.0 }
+    let shadow_sigma = if sc.shadow_radius > 0.01 {
+        0.5 * std.num.min<f32>(sc.shadow_radius * px, 250.0)
+    } else {
+        0.0
+    }
+    let shadow_dy = if sc.shadow_radius > 0.01 { 8.0 * px } else { 0.0 }
+    let pad = (outline_px + 3.5 * shadow_sigma + shadow_dy + 16.0).ceil()
+    let fw = width_px.to_f32()
+    let fh = height_px.to_f32()
+    // Align origin down to 16 px so `x0 / px` is an exact point integer AND coarse shadow steps stay in phase.
+    let orig_align: u32 = 16u32
+    let raw_x0 = std.num.clamp<f32>((r.x * px - pad).floor(), 0.0, fw).to_u32()
+    let raw_y0 = std.num.clamp<f32>((r.y * px - pad).floor(), 0.0, fh).to_u32()
+    let x0 = (raw_x0 / orig_align) * orig_align
+    let y0 = (raw_y0 / orig_align) * orig_align
+    let raw_x1 = std.num.clamp<f32>(((r.x + r.w) * px + pad).ceil(), x0.to_f32(), fw).to_u32()
+    let raw_y1 = std.num.clamp<f32>(((r.y + r.h) * px + pad).ceil(), y0.to_f32(), fh).to_u32()
+    let x1 = std.num.min<u32>(width_px, ((raw_x1 + dim_align - 1u32) / dim_align) * dim_align)
+    let y1 = std.num.min<u32>(height_px, ((raw_y1 + dim_align - 1u32) / dim_align) * dim_align)
+    let cw = if x1 > x0 { x1 - x0 } else { 0u32 }
+    let ch = if y1 > y0 { y1 - y0 } else { 0u32 }
+    (x0, y0, cw, ch)
 }
 
 pub fn stock_graphic_open(
@@ -284,7 +404,7 @@ pub fn stock_graphic_open(
     display_font: [u8],
     width_px: u32,
     height_px: u32,
-) -> u64 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } {
+) -> u64 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost, PileCacheHost } {
     let opened = try {
         let k = std.text.from_utf8_slice(kind) catch { _ => fail bloodshot.err(.InvalidInput, "bad kind UTF-8") }
         let a = std.text.from_utf8_slice(asset_path) catch { _ => fail bloodshot.err(.InvalidInput, "bad asset UTF-8") }
@@ -300,7 +420,8 @@ pub fn stock_graphic_open(
     match std.hot.try_box_new_shared(move opened) {
         .Ok(h) => h
         .Err(s) => {
-            let GraphicSession { reader, videos, .. } = move s
+            let GraphicSession { reader, videos, pile_cache, .. } = move s
+            pile_cache_close(pile_cache)
             reader.close()
             videos.drain_with { move v => v.close() }
             0u64
@@ -314,7 +435,7 @@ priv fn render_graphic_inner(
     gpu_mode: bool,
     dst_mtl_tex: u64,
     mut pixels: [u8],
-) -> i32 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost } {
+) -> i32 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost, PileCacheHost } {
     let taken = match std.hot.try_box_take<GraphicSession>(handle) {
         .Some(s) => move s
         .None => {
@@ -324,6 +445,7 @@ priv fn render_graphic_inner(
     }
     let GraphicSession {
         reader, kind, spec, tl, fonts, images, mips, mips_by_path, videos, live_videos, posts_cache, icons_dir, icons, sev_cache_key, sev_items, sev_swap_items,
+        pile_cache, pile_key, pile_items_key, pile_items, pile_item_images,
     } = move taken
 
     let mut_reader = move reader
@@ -338,6 +460,11 @@ priv fn render_graphic_inner(
     let mut_sev_key = move sev_cache_key
     let mut_sev_items = move sev_items
     let mut_sev_swap = move sev_swap_items
+    let mut_pile_cache = pile_cache
+    let mut_pile_key = move pile_key
+    let mut_pile_items_key = move pile_items_key
+    let mut_pile_items = move pile_items
+    let mut_pile_item_images = move pile_item_images
 
     let status: i32 = try {
         let txt = std.text.from_utf8_slice(controls) catch { _ => fail bloodshot.err(.InvalidInput, "bad controls UTF-8") }
@@ -350,6 +477,7 @@ priv fn render_graphic_inner(
         let cam_ax: f32 = FRAME_W * 0.5
         let cam_ay: f32 = 441.0
 
+        let pile_done = false
         let rig: GraphicRig = if kind == "picture" {
             let pc = parse_picture_controls(mut p)?
             let use_mips = mut_mips
@@ -403,29 +531,147 @@ priv fn render_graphic_inner(
         } else if kind == "several" {
             let sc = parse_several_controls(mut p)?
             let ic = ensure_icons_loaded(sc.posts_dir, mut mut_icons_dir, mut mut_icons)?
-            let want_swap = sc.swap > 0.001 && !sc.swap_items.is_empty()
-            let sev_key = "${sc.items}||${if want_swap { sc.swap_items } else { "" }}||${sc.posts_dir}"
-            if mut_sev_key != sev_key {
-                let item_specs = parse_several_items(sc.items)
-                let swap_specs = if want_swap { parse_several_items(sc.swap_items) } else { [] }
-                mut_sev_items = resolve_several_list(
-                    item_specs, sc.posts_dir, mut shelf, mut mut_mips_map, mut mut_videos, mut mut_live, mut mut_posts,
-                )?
-                mut_sev_swap = if !swap_specs.is_empty() {
-                    resolve_several_list(
-                        swap_specs, sc.posts_dir, mut shelf, mut mut_mips_map, mut mut_videos, mut mut_live, mut mut_posts,
-                    )?
-                } else {
-                    []
-                }
-                mut_sev_key = sev_key
-            }
             if sc.layout_mode == 1i32 {
                 cam_drift_s = sc.drift.scale(clock)
                 cam_ax = FRAME_W * 0.5 + sc.pos_x
                 cam_ay = FRAME_H * 0.5 + sc.pos_y
             }
-            .Several { ready: sc.build_ready(mut_sev_items, mut_sev_swap, ic), clock }
+            let want_swap = sc.swap > 0.001 && !sc.swap_items.is_empty()
+            let item_specs = parse_several_items(sc.items)
+            let has_clip = for sp in item_specs {
+                if sp is .Clip { .. } { break true }
+            } else { false }
+            let can_pile_cache = gpu_mode && dst_mtl_tex != 0u64 && sc.layout_mode == 1i32
+                && !want_swap && cam_drift_s <= 1.0001 && !has_clip
+                && item_specs.len() > 0 && item_specs.len() <= 64
+            if can_pile_cache {
+                let p_items_key = "${sc.items}||${sc.posts_dir}"
+                if mut_pile_items_key != p_items_key {
+                    let (p_it, p_im) = resolve_pile_cards(item_specs, sc.posts_dir, mut mut_posts)?
+                    mut_pile_items = p_it
+                    mut_pile_item_images = p_im
+                    mut_pile_items_key = p_items_key.clone()
+                }
+                if mut_pile_cache == 0u64 {
+                    mut_pile_cache = pile_cache_open(spec.width_px, spec.height_px)
+                }
+                if mut_pile_cache != 0u64 {
+                    let ready = sc.build_ready(mut_pile_items, [], ic)
+                    let n = ready.items.len()
+                    let w_u32: u32 = spec.width_px
+                    let h_u32: u32 = spec.height_px
+                    let static_key = "$p_items_key|${w_u32}x${h_u32}|${sc.spread}|${sc.thin_outline}|${sc.outline_color}|${sc.box_width}|${sc.max_height}|${sc.pos_x}|${sc.pos_y}|${sc.corners}|${sc.shadow_radius}|${sc.theme}|${sc.paper_color}"
+                    if mut_pile_key != static_key {
+                        pile_cache_reset(mut_pile_cache, n.to_u32())
+                        mut_pile_key = static_key
+                    }
+                    let px = spec.scale.factor().to_f32()
+                    let drop_ts = pile_drop_times(n)
+                    let total_drop_s = if n > 0 { drop_ts[n - 1] + PILE_LAND_S } else { 1.0 }
+                    let params: Vec<f32> = Vec.with_capacity(n * 8)
+                    let vis_count: u32 = 0u32
+                    let landed_count: u32 = 0u32
+                    let prefix_landed = true
+                    for i in 0..n {
+                        let slot = ready.slots[i]
+                        let r = slot.rect
+                        let cx = r.x + r.w * 0.5
+                        let cy = r.y + r.h * 0.5
+                        let pose = pile_card_pose(sc, drop_ts.view_of(), total_drop_s, i, slot, px)
+                        if pose.visible {
+                            vis_count = (i + 1).to_u32()
+                            if prefix_landed && pose.landed {
+                                landed_count = (i + 1).to_u32()
+                            } else {
+                                prefix_landed = false
+                            }
+                        } else {
+                            prefix_landed = false
+                        }
+                        params.push(pose.ty_pt * px)
+                        params.push(pose.scale)
+                        params.push(pose.scale)
+                        params.push(pose.rot_deg)
+                        params.push(cx * px)
+                        params.push(cy * px)
+                        params.push(pose.opacity)
+                        params.push(pose.blur_px)
+                    }
+                    let blur = bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }
+                    let dim_align: u32 = if spec.scale is .FourX { 4u32 } else { 2u32 }
+                    let bake_ok = true
+                    for i in 0..vis_count.to_u64() {
+                        if !bake_ok { break }
+                        if pile_cache_has_card(mut_pile_cache, i.to_u32()) { continue }
+                        let (x0, y0, cw, ch) = pile_card_bake_bounds(
+                            ready.slots[i].rect, sc, px, w_u32, h_u32, dim_align,
+                        )
+                        if !(cw >= 16u32 && cw <= 7680u32 && cw % 2u32 == 0u32 && ch >= 16u32 && ch <= 7680u32 && ch % 2u32 == 0u32) {
+                            bake_ok = false
+                            break
+                        }
+                        let card_tex = pile_cache_prepare_card(mut_pile_cache, cw, ch)
+                        if card_tex == 0u64 {
+                            bake_ok = false
+                            break
+                        }
+                        let card_spec = bloodshot.CanvasSpec {
+                            width_px: bloodshot.EvenPx(cw)
+                            height_px: bloodshot.EvenPx(ch)
+                            ..spec
+                        }
+                        let used_imgs = collect_used_item_images(
+                            ready.items[i], ready.slots[i].rect, px, mut_pile_item_images[i].view_of(),
+                        )
+                        let bake_scene = bloodshot.Scene<GraphicRig> {
+                            title: "BF Pile Card"
+                            duration_ns: bloodshot.sec(1.0)
+                            tl: tl.clone()
+                            spec: card_spec
+                            auto_glide: true
+                            audio: []
+                            images: used_imgs
+                            fonts: fonts.clone()
+                            rig: .SeveralCardBake {
+                                ready: ready.clone()
+                                idx: i
+                                ox_pt: x0.to_f32() / px
+                                oy_pt: y0.to_f32() / px
+                            }
+                        }
+                        let card_r = bloodshot.SceneReader.open(bake_scene.clone(), card_spec)?
+                        let r_res = try card_r.render_mtl_texture(bake_scene, 0u64, blur, card_tex)
+                        card_r.close()
+                        r_res?
+                        if !pile_cache_commit_card(mut_pile_cache, i.to_u32(), x0, y0, cw, ch) {
+                            bake_ok = false
+                        }
+                    }
+                    if bake_ok && pile_cache_compose(mut_pile_cache, landed_count, vis_count, params.view_of(), dst_mtl_tex) {
+                        pile_done = true
+                    }
+                }
+            }
+            if pile_done {
+                .Several { ready: (SeveralCard {}).build_ready([], [], ic), clock }
+            } else {
+                let sev_key = "${sc.items}||${if want_swap { sc.swap_items } else { "" }}||${sc.posts_dir}"
+                if mut_sev_key != sev_key {
+                    let swap_specs = if want_swap { parse_several_items(sc.swap_items) } else { [] }
+                    mut_sev_items = resolve_several_list(
+                        item_specs, sc.posts_dir, mut shelf, mut mut_mips_map, mut mut_videos, mut mut_live, mut mut_posts,
+                    )?
+                    mut_sev_swap = if !swap_specs.is_empty() {
+                        resolve_several_list(
+                            swap_specs, sc.posts_dir, mut shelf, mut mut_mips_map, mut mut_videos, mut mut_live, mut mut_posts,
+                        )?
+                    } else {
+                        []
+                    }
+                    mut_sev_key = sev_key
+                }
+                .Several { ready: sc.build_ready(mut_sev_items, mut_sev_swap, ic), clock }
+            }
         } else if kind == "prompt" {
             .Prompt { ready: parse_prompt_controls(mut p)?.layout() }
         } else if kind == "camera_settings" {
@@ -434,38 +680,40 @@ priv fn render_graphic_inner(
             fail bloodshot.err(.InvalidInput, "unknown graphic kind: $kind")
         }
 
-        let need_reopen = shelf.images.len() > prev_imgs
-        if need_reopen {
-            mut_images = shelf.images.clone()
-        }
-        let (eff_tl, eff_cam): (bloodshot.CompiledTimeline, Option<bloodshot.CameraRig>) = if cam_drift_s > 1.0001 {
-            make_drift_camera(spec, cam_drift_s, cam_ax, cam_ay)?
-        } else {
-            (tl.clone(), .None)
-        }
-        let scene = bloodshot.Scene<GraphicRig> {
-            title: "BF Graphic"
-            duration_ns: bloodshot.sec(1.0)
-            tl: eff_tl
-            spec
-            auto_glide: true
-            audio: []
-            images: mut_images.clone()
-            fonts: fonts.clone()
-            camera: eff_cam
-            rig
-        }
-        if need_reopen {
-            let nr = bloodshot.SceneReader.open(scene.clone(), spec)?
-            let old_r = move mut_reader
-            old_r.close()
-            mut_reader = move nr
-        }
-        let blur = bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }
-        if gpu_mode {
-            mut_reader.render_mtl_texture(scene, 0u64, blur, dst_mtl_tex)?
-        } else {
-            mut_reader.read_bgra(scene, 0u64, blur, mut pixels)?
+        if !pile_done {
+            let need_reopen = shelf.images.len() > prev_imgs
+            if need_reopen {
+                mut_images = shelf.images.clone()
+            }
+            let (eff_tl, eff_cam): (bloodshot.CompiledTimeline, Option<bloodshot.CameraRig>) = if cam_drift_s > 1.0001 {
+                make_drift_camera(spec, cam_drift_s, cam_ax, cam_ay)?
+            } else {
+                (tl.clone(), .None)
+            }
+            let scene = bloodshot.Scene<GraphicRig> {
+                title: "BF Graphic"
+                duration_ns: bloodshot.sec(1.0)
+                tl: eff_tl
+                spec
+                auto_glide: true
+                audio: []
+                images: mut_images.clone()
+                fonts: fonts.clone()
+                camera: eff_cam
+                rig
+            }
+            if need_reopen {
+                let nr = bloodshot.SceneReader.open(scene.clone(), spec)?
+                let old_r = move mut_reader
+                old_r.close()
+                mut_reader = move nr
+            }
+            let blur = bloodshot.BlurConfig { mode: .Fixed { samples: bloodshot.SubSamples(1u8) } }
+            if gpu_mode {
+                mut_reader.render_mtl_texture(scene, 0u64, blur, dst_mtl_tex)?
+            } else {
+                mut_reader.read_bgra(scene, 0u64, blur, mut pixels)?
+            }
         }
         0i32
     } catch {
@@ -492,11 +740,17 @@ priv fn render_graphic_inner(
         sev_cache_key: move mut_sev_key
         sev_items: move mut_sev_items
         sev_swap_items: move mut_sev_swap
+        pile_cache: mut_pile_cache
+        pile_key: move mut_pile_key
+        pile_items_key: move mut_pile_items_key
+        pile_items: move mut_pile_items
+        pile_item_images: move mut_pile_item_images
     }
     match std.hot.try_box_put(handle, move put_back) {
         .None => status
         .Some(s) => {
-            let GraphicSession { reader: r, videos: vs, .. } = move s
+            let GraphicSession { reader: r, videos: vs, pile_cache: pc, .. } = move s
+            pile_cache_close(pc)
             r.close()
             vs.drain_with { move v => v.close() }
             3i32
@@ -505,22 +759,23 @@ priv fn render_graphic_inner(
 }
 
 pub fn stock_graphic_render_bgra(handle: u64, controls: [u8], mut pixels: [u8]) -> i32
-    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost }
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost, PileCacheHost }
 {
     render_graphic_inner(handle, controls, false, 0u64, mut pixels)
 }
 
 pub fn stock_graphic_render_gpu(handle: u64, controls: [u8], dst_mtl_tex: u64) -> i32
-    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost }
+    needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost, tweet.MipHost, PileCacheHost }
 {
     let empty: [u8; 0] = []
     render_graphic_inner(handle, controls, true, dst_mtl_tex, mut empty)
 }
 
-pub fn stock_graphic_close(handle: u64) -> i32 needs { ui.WindowHost, bloodshot.Host } {
+pub fn stock_graphic_close(handle: u64) -> i32 needs { ui.WindowHost, bloodshot.Host, PileCacheHost } {
     match std.hot.try_box_into_inner<GraphicSession>(handle) {
         .Some(s) => {
-            let GraphicSession { reader, videos, .. } = move s
+            let GraphicSession { reader, videos, pile_cache, .. } = move s
+            pile_cache_close(pile_cache)
             reader.close()
             videos.drain_with { move v => v.close() }
             0i32

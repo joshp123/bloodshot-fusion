@@ -9,4 +9,20 @@ Package {
         Dep { name: "ui", allow_ffi: true }
     ]
     caps: [.Fs, .Process, .Clock, .Env, .Stdio, .Net, .Scheduler]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "bf_pile_cache_open",
+            "bf_pile_cache_close",
+            "bf_pile_cache_reset",
+            "bf_pile_cache_has_card",
+            "bf_pile_cache_prepare_card",
+            "bf_pile_cache_commit_card",
+            "bf_pile_cache_compose",
+        ]
+        macos: Link {
+            c_sources: ["pile_cache_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-O2", "-Wall", "-Wextra"]
+            frameworks: ["Metal", "Foundation"]
+        }
+    } }
 }
