@@ -13,6 +13,7 @@ pub struct ArCheckReport {
     pub occluded_px: u64
     pub out_path: str
     pub crop_path: str
+    pub pair_path: str = ""
 }
 
 priv fn rd_u16_le(b: [u8], off: u64) -> u16 {
@@ -131,6 +132,22 @@ pub fn check_ar_sign_frame(
     focus_match: f32,
     out_path: str,
     crop_out_path: str,
+) -> ArCheckReport needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
+    check_ar_sign_frame_with_pair(spec_path, bsoc_path, frame_png, source_frame, progress_override, focus_match, out_path, crop_out_path, "")?
+}
+
+/// Same exact Metal-parity compositor as `check_ar_sign_frame`, plus optional 1:1 side-by-side
+/// `[RAW | COMPOSITE]` (or `[RAW | COMPOSITE | MATTE OVERLAY]` when occluded) diagnostic PNG.
+pub fn check_ar_sign_frame_with_pair(
+    spec_path: str,
+    bsoc_path: str,
+    frame_png: str,
+    source_frame: i32,
+    progress_override: f32,
+    focus_match: f32,
+    out_path: str,
+    crop_out_path: str,
+    pair_out_path: str,
 ) -> ArCheckReport needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
     let src_bytes = std.sys.Fs.read(frame_png) catch {
         _ => fail bloodshot.err(.Io, "cannot read frame PNG $frame_png")
@@ -485,7 +502,7 @@ pub fn check_ar_sign_frame(
         _ => fail bloodshot.err(.Io, "failed writing $out_path")
     }
 
-    if !crop_out_path.is_empty() && rw > 0 && rh > 0 {
+    if (!crop_out_path.is_empty() || !pair_out_path.is_empty()) && rw > 0 && rh > 0 {
         let pad_x = std.num.max<i64>(48, (rw.to_f32() * 0.20 / scale_x).to_i64())
         let pad_y = std.num.max<i64>(48, (rh.to_f32() * 0.30 / scale_y).to_i64())
         let cx0 = std.num.max<i64>(0, (rx.to_f32() / scale_x).to_i64() - pad_x)
@@ -494,23 +511,77 @@ pub fn check_ar_sign_frame(
         let cy1 = std.num.min<i64>(ih, ((ry + rh).to_f32() / scale_y).to_i64() + pad_y)
         let cw = (cx1 - cx0).to_u64()
         let ch = (cy1 - cy0).to_u64()
-        let crop_px: Vec<u8> = Vec.filled<u8>(cw * ch * 4, 255u8)
-        for y in 0..ch {
-            let sy = (cy0.to_u64() + y) * iw.to_u64() + cx0.to_u64()
-            for x in 0..cw {
-                let sidx = (sy + x) * 4
-                let didx = (y * cw + x) * 4
-                crop_px[didx + 0] = out_px[sidx + 0]
-                crop_px[didx + 1] = out_px[sidx + 1]
-                crop_px[didx + 2] = out_px[sidx + 2]
-                crop_px[didx + 3] = 255u8
+        if !crop_out_path.is_empty() {
+            let crop_px: Vec<u8> = Vec.filled<u8>(cw * ch * 4, 255u8)
+            for y in 0..ch {
+                let sy = (cy0.to_u64() + y) * iw.to_u64() + cx0.to_u64()
+                for x in 0..cw {
+                    let sidx = (sy + x) * 4
+                    let didx = (y * cw + x) * 4
+                    crop_px[didx + 0] = out_px[sidx + 0]
+                    crop_px[didx + 1] = out_px[sidx + 1]
+                    crop_px[didx + 2] = out_px[sidx + 2]
+                    crop_px[didx + 3] = 255u8
+                }
+            }
+            let cpng = image.png_encode(image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move crop_px }) catch {
+                _ => fail bloodshot.err(.Io, "png_encode failed for $crop_out_path")
+            }
+            std.sys.Fs.write(crop_out_path, cpng) catch {
+                _ => fail bloodshot.err(.Io, "failed writing $crop_out_path")
             }
         }
-        let cpng = image.png_encode(image.Image { w: cw.to_u32(), h: ch.to_u32(), pixels: move crop_px }) catch {
-            _ => fail bloodshot.err(.Io, "png_encode failed for $crop_out_path")
-        }
-        std.sys.Fs.write(crop_out_path, cpng) catch {
-            _ => fail bloodshot.err(.Io, "failed writing $crop_out_path")
+        if !pair_out_path.is_empty() {
+            let gap = 8u64
+            let panels = if has_matte { 3u64 } else { 2u64 }
+            let pw = cw * panels + gap * (panels - 1)
+            let pair_px: Vec<u8> = Vec.filled<u8>(pw * ch * 4, 24u8)
+            for y in 0..ch {
+                let py_src = cy0 + y.to_i64()
+                let sy = py_src.to_u64() * iw.to_u64() + cx0.to_u64()
+                for x in 0..cw {
+                    let px_src = cx0 + x.to_i64()
+                    let sidx = (sy + x) * 4
+                    // Panel 0: RAW source crop
+                    let d0 = (y * pw + x) * 4
+                    pair_px[d0 + 0] = src_img.pixels[sidx + 0]
+                    pair_px[d0 + 1] = src_img.pixels[sidx + 1]
+                    pair_px[d0 + 2] = src_img.pixels[sidx + 2]
+                    pair_px[d0 + 3] = 255u8
+                    // Panel 1: COMPOSITE crop
+                    let d1 = (y * pw + (cw + gap) + x) * 4
+                    pair_px[d1 + 0] = out_px[sidx + 0]
+                    pair_px[d1 + 1] = out_px[sidx + 1]
+                    pair_px[d1 + 2] = out_px[sidx + 2]
+                    pair_px[d1 + 3] = 255u8
+                    // Panel 2 (when occluded): MATTE OVERLAY (magenta = foreground W<255)
+                    if has_matte {
+                        let d2 = (y * pw + (cw + gap) * 2 + x) * 4
+                        let r0 = src_img.pixels[sidx + 0].to_f32()
+                        let g0 = src_img.pixels[sidx + 1].to_f32()
+                        let b0 = src_img.pixels[sidx + 2].to_f32()
+                        let fx = (px_src.to_f32() + 0.5) * scale_x
+                        let fy = (py_src.to_f32() + 0.5) * scale_y
+                        let mx = (fx - rx.to_f32()).to_i64()
+                        let my = (fy - ry.to_f32()).to_i64()
+                        let tint = 0.0f32
+                        if mx >= 0 && mx < rw.to_i64() && my >= 0 && my < rh.to_i64() {
+                            let wv = w_plane[my.to_u64() * rw.to_u64() + mx.to_u64()].to_f32() / 255.0
+                            tint = (1.0 - wv) * 0.65
+                        }
+                        pair_px[d2 + 0] = std.f32.clamp(r0 * (1.0 - tint) + 255.0 * tint, 0.0, 255.0).to_u8()
+                        pair_px[d2 + 1] = std.f32.clamp(g0 * (1.0 - tint) + 32.0 * tint, 0.0, 255.0).to_u8()
+                        pair_px[d2 + 2] = std.f32.clamp(b0 * (1.0 - tint) + 210.0 * tint, 0.0, 255.0).to_u8()
+                        pair_px[d2 + 3] = 255u8
+                    }
+                }
+            }
+            let ppng = image.png_encode(image.Image { w: pw.to_u32(), h: ch.to_u32(), pixels: move pair_px }) catch {
+                _ => fail bloodshot.err(.Io, "png_encode failed for $pair_out_path")
+            }
+            std.sys.Fs.write(pair_out_path, ppng) catch {
+                _ => fail bloodshot.err(.Io, "failed writing $pair_out_path")
+            }
         }
     }
 
@@ -522,5 +593,6 @@ pub fn check_ar_sign_frame(
         occluded_px: occl_px
         out_path: out_path.clone()
         crop_path: crop_out_path.clone()
+        pair_path: pair_out_path.clone()
     }
 }
