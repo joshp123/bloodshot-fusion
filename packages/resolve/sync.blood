@@ -540,7 +540,7 @@ else
   assert(placed and placed[1], "AppendToTimeline failed for " .. want_path)
   local clip = placed[1]
   clip:SetName(stable_name)
-  if clip:GetDuration() < ${mc.duration_frames} then
+  if clip:GetDuration() ~= ${mc.duration_frames} then
     clip:SetEnd(start0 + ${mc.at_frame} + ${mc.duration_frames})
   end
   result = { action = "placed_media", id = ${lua_quote(mc.id)}, name = stable_name, start = clip:GetStart(), end_frame = clip:GetEnd() }

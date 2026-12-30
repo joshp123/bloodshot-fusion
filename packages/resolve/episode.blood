@@ -747,6 +747,39 @@ priv fn validate_thing_assets(assets: EpisodeAssets, block_label: str, thing: Th
     }
 }
 
+/// Start a block at an explicit transcript-clock timestamp `at_s` (useful when overriding a spoken cue
+/// to match an existing edit cut without modifying the episode script).
+pub fn Episode.when_at(
+    mut ep: Episode,
+    speaker: str,
+    said: str,
+    at_s: f64,
+    body: (mut Moment) -> (),
+) fails { bloodshot.Error } {
+    ep.cursor_s = at_s
+    let label = "when $speaker \"$said\""
+
+    let moved_ep = std.mem.replace(mut ep, Episode {
+        show: Show.new(design.Look {}, 25u32)
+        transcript: Transcript { words: [] }
+        assets: EpisodeAssets {}
+    })
+    let m = Moment {
+        ep: move moved_ep
+        moment_s: at_s
+        speaker: speaker.clone()
+        said: said.clone()
+        label
+        next_clip_s: at_s
+    }
+    body(mut m)
+    let err = m.error.clone()
+    ep = move m.ep
+    if err is .Some(msg) {
+        fail bloodshot.err(.InvalidInput, msg)
+    }
+}
+
 /// Start a block at the exact word-level timestamp when `speaker` says `said`.
 pub fn Episode.when(
     mut ep: Episode,
@@ -757,28 +790,7 @@ pub fn Episode.when(
     let span = ep.transcript.find_phrase(speaker, said, ep.cursor_s, .None) catch {
         _ => ep.transcript.find_phrase(speaker, said, 0.0, .None)?
     }
-    ep.cursor_s = span.start_s
-    let label = "when $speaker \"$said\""
-
-    let moved_ep = std.mem.replace(mut ep, Episode {
-        show: Show.new(design.Look {}, 25u32)
-        transcript: Transcript { words: [] }
-        assets: EpisodeAssets {}
-    })
-    let m = Moment {
-        ep: move moved_ep
-        moment_s: span.start_s
-        speaker: speaker.clone()
-        said: said.clone()
-        label
-        next_clip_s: span.start_s
-    }
-    body(mut m)
-    let err = m.error.clone()
-    ep = move m.ep
-    if err is .Some(msg) {
-        fail bloodshot.err(.InvalidInput, msg)
-    }
+    ep.when_at(speaker, said, span.start_s, body)?
 }
 
 /// Actual transcript-clock start timestamp for the next placement inside `m`.
