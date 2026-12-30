@@ -5,6 +5,7 @@
 /// Subcommands:
 ///   bf templates --out <dir> [--schema <schema.json>]
 ///   bf fetch <url_or_id> --out <posts_dir>
+///   bf enrich-badges <url_or_id> --out <posts_dir>
 ///   bf list
 ///   bf inspect --id <stable_or_unique_id>
 ///   bf patch --id <stable_or_unique_id> [--set InputKey=Val ...] [--text-size N] [--box-width N] ...
@@ -69,6 +70,27 @@ priv fn cmd_fetch(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.E
     if urls.is_empty() { fail bloodshot.err(.Cli, "usage: bf fetch [--out <posts_dir>] <url_or_id> [url_or_id ...]") }
     for url in urls {
         let saved_path = x_fetch.ensure_post(out_dir, url) catch {
+            e => fail bloodshot.err(.Io, e.detail)
+        }
+        say(saved_path)
+    }
+}
+
+priv fn cmd_enrich_badges(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodshot.Error } {
+    let out_dir = arg_value(args, "--out", "posts")
+    let urls: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--out" {
+            i += 2
+            continue
+        }
+        urls.push(args[i].clone())
+        i += 1
+    }
+    if urls.is_empty() { fail bloodshot.err(.Cli, "usage: bf enrich-badges [--out <posts_dir>] <url_or_id> [url_or_id ...]") }
+    for url in urls {
+        let saved_path = x_fetch.enrich_post_badges(out_dir, url) catch {
             e => fail bloodshot.err(.Io, e.detail)
         }
         say(saved_path)
@@ -196,7 +218,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio
 } {
     if args.is_empty() {
-        say("usage: bf <templates|fetch|list|inspect|patch|sync-tweet> [flags]")
+        say("usage: bf <templates|fetch|enrich-badges|list|inspect|patch|sync-tweet> [flags]")
         return 1u8
     }
     let sub = args[0]
@@ -205,6 +227,8 @@ pub fn run(args: Vec<str>) -> u8 needs {
             cmd_templates(args)?
         } else if sub == "fetch" {
             cmd_fetch(args)?
+        } else if sub == "enrich-badges" {
+            cmd_enrich_badges(args)?
         } else if sub == "list" {
             say(describe_timeline()?)
         } else if sub == "inspect" {

@@ -476,22 +476,24 @@ pub fn TweetCard.layout(card: TweetCard, post: tweet.Post, mut shelf: tweet.Pict
         let orig_groups = count_matched_highlight_groups(laid)
         let fitted = false
         let has_long_quote = card.include_quoted_tweet && card.full_quote && !post.quoted.is_empty()
-        let full_floor: f32 = if has_long_quote { 27.0 } else { 23.5 }
-        // 1. Fit whole tweet by scaling text down cleanly within readable range.
-        if search_fit_text_size(post, card, full_floor, card.text_size, max_h, eff_pic, card.full_quote, card.fit_photo, mut shelf) is .Some((fl, fs)) {
-            laid = fl
-            scale = fs
-            fitted = true
-        }
-        // 2. If a long quoted tweet prevents comfortable text sizing, use X's 5-line quote preview
-        //    whenever all requested highlights still match.
-        if !fitted && has_long_quote {
+        // 1. When a quoted tweet is what makes the card too tall, shorten the quoted tweet
+        //    (5-line preview, omitting nested depth-2 quotes) BEFORE shrinking the main text,
+        //    as long as all requested highlights still match.
+        if has_long_quote {
             if search_fit_text_size(post, card, 24.0, card.text_size, max_h, eff_pic, false, card.fit_photo, mut shelf) is .Some((fl, fs)) {
                 if count_matched_highlight_groups(fl) >= orig_groups {
                     laid = fl
                     scale = fs
                     fitted = true
                 }
+            }
+        }
+        // 2. Otherwise fit the whole tweet by scaling text down cleanly within readable range.
+        if !fitted {
+            if search_fit_text_size(post, card, 23.5, card.text_size, max_h, eff_pic, card.full_quote, card.fit_photo, mut shelf) is .Some((fl, fs)) {
+                laid = fl
+                scale = fs
+                fitted = true
             }
         }
         // 3. If a tall photo prevents fitting at readable text size, fit the photo inside the card.

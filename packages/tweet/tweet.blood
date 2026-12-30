@@ -588,13 +588,15 @@ priv fn Tweet.quote_box(
         y += 10.0
         let height = inner * picture.height / std.num.max<f32>(1.0, picture.width)
         let rect = ui.Rect.new(left, y, inner, height)
-        t.push_mark(.Image { mips: shelf.mip_slot(picture.file), rect }, rect.y, rect.y + rect.h)
+        t.push_mark(.Image { mips: shelf.mip_slot(picture.file), rect }, rect.y, rect.y + rect.h, true)
         t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: true, is_video: picture.is_video })
         if t.quoted_picture_rect.h <= 0.0 { t.quoted_picture_rect = rect }
         y += height
     }
-    for deeper in post.quoted {
-        y = t.quote_strip(deeper, left, y + 10.0, inner, hl_places, mut matched, full_quote, mut shelf)
+    if full_quote {
+        for deeper in post.quoted {
+            y = t.quote_strip(deeper, left, y + 10.0, inner, hl_places, mut matched, full_quote, mut shelf)
+        }
     }
     let bottom = y + 12.0
     let qbox = ui.Rect.new(PAD, top, t.width - 2.0 * PAD, bottom - top)
@@ -626,8 +628,8 @@ priv fn Tweet.quote_strip(
     for picture in post.pictures {
         let thumb_path = if !picture.thumb.is_empty() { picture.thumb.clone() } else { picture.file.clone() }
         let rect = ui.Rect.new(x, top + 30.0, 60.0, 60.0)
-        t.push_mark(.Image { mips: shelf.mip_slot(thumb_path), rect }, rect.y, rect.y + rect.h)
-        t.push_mark(.Outline { rect, radius: 8.0 }, rect.y, rect.y + rect.h)
+        t.push_mark(.Image { mips: shelf.mip_slot(thumb_path), rect }, rect.y, rect.y + rect.h, true)
+        t.push_mark(.Outline { rect, radius: 8.0 }, rect.y, rect.y + rect.h, true)
         t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: true, is_video: picture.is_video })
         text_x = x + 68.0
     }
@@ -811,8 +813,8 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
             let x1 = x0 + height * a + 2.0
             let r0 = ui.Rect.new(x0, y, height * a, height)
             let r1 = ui.Rect.new(x1, y, height * b, height)
-            t.push_mark(.Image { mips: shelf.mip_slot(left.file), rect: r0 }, r0.y, r0.y + r0.h)
-            t.push_mark(.Image { mips: shelf.mip_slot(right.file), rect: r1 }, r1.y, r1.y + r1.h)
+            t.push_mark(.Image { mips: shelf.mip_slot(left.file), rect: r0 }, r0.y, r0.y + r0.h, true)
+            t.push_mark(.Image { mips: shelf.mip_slot(right.file), rect: r1 }, r1.y, r1.y + r1.h, true)
             t.pictures.push(ImageBox { file: left.file.clone(), rect: r0, is_quoted: false, is_video: left.is_video })
             t.pictures.push(ImageBox { file: right.file.clone(), rect: r1, is_quoted: false, is_video: right.is_video })
             t.picture_rect = ui.Rect.new(x0, y, total_w, height)
@@ -826,8 +828,8 @@ pub fn lay_out(post: Post, width: f32, include: Include, highlight_phrase: str, 
                 let draw_w = std.num.min<f32>(inner, height * aspect)
                 let draw_x = PAD + std.num.max<f32>(0.0, (inner - draw_w) * 0.5)
                 let rect = ui.Rect.new(draw_x, y, draw_w, height)
-                t.push_mark(.Image { mips: shelf.mip_slot(picture.file), rect }, rect.y, rect.y + rect.h)
-                t.push_mark(.Outline { rect, radius: 2.0 }, rect.y, rect.y + rect.h)
+                t.push_mark(.Image { mips: shelf.mip_slot(picture.file), rect }, rect.y, rect.y + rect.h, true)
+                t.push_mark(.Outline { rect, radius: 2.0 }, rect.y, rect.y + rect.h, true)
                 t.pictures.push(ImageBox { file: picture.file.clone(), rect, is_quoted: false, is_video: picture.is_video })
                 if t.picture_rect.h <= 0.0 { t.picture_rect = rect }
                 y += height
@@ -1082,7 +1084,9 @@ priv fn rest_alpha_for_band(
     let clipped_top = vis_lo > 1.0 && b.y0 < vis_lo + 3.0 && b.y1 > vis_lo + 3.0
     let clipped_bot = vis_hi < total_h - 2.0 && b.y0 < vis_hi - 4.0 && b.y1 > vis_hi - 4.0
     if b.structural {
-        if clipped_bot { return 1.0 - rest_blend }
+        // Keep pictures and continuing quote frames visible at the edge so cards never go blank;
+        // only suppress a quote/note frame stub whose header itself is sliced at the bottom.
+        if bh <= 48.0 && clipped_bot { return 1.0 - rest_blend }
         return 1.0
     }
     if clipped_top || clipped_bot { 1.0 - rest_blend } else { 1.0 }
@@ -1256,9 +1260,8 @@ pub fn Tweet.draw_play_buttons(
     for pic in t.pictures {
         if !pic.is_video { continue }
         if pic.rect.y + pic.rect.h < vis_top || pic.rect.y > vis_bottom { continue }
-        let ra = rest_alpha_for_band(RestBand { y0: pic.rect.y, y1: pic.rect.y + pic.rect.h }, vis_lo, vis_hi, t.height, rest_blend)
-        if ra <= 0.01 { continue }
-        icons.draw_play_button(mut stage, mut v, place.rect(pic.rect), ra)
+        let _ = rest_blend
+        icons.draw_play_button(mut stage, mut v, place.rect(pic.rect), 1.0)
     }
 }
 
@@ -1278,6 +1281,7 @@ pub fn Tweet.draw_image_highlights(
     rest_blend: f32 = 1.0,
 ) {
     if t.image_highlights.is_empty() { return }
+    let _ = rest_blend
     let place = Placement { x: window.x, y: window.y - scroll_css * scale, scale }
     let vis_lo = scroll_css
     let vis_hi = scroll_css + window.h / scale
@@ -1285,23 +1289,14 @@ pub fn Tweet.draw_image_highlights(
     let vis_bottom = vis_hi + 32.0
     for i in 0..t.image_highlights.len() {
         let hm = t.image_highlights[i]
-        let pb = RestBand { y0: hm.pic_y0, y1: hm.pic_y1 }
-        let ra = rest_alpha_for_band(pb, vis_lo, vis_hi, t.height, rest_blend)
-        if ra <= 0.01 { continue }
         let hl_p = group_wipe_progress(highlight_progress, hm.group, t.highlight_group_count)
         if hl_p > 0.005 && hm.rect.y + hm.rect.h >= vis_top && hm.rect.y <= vis_bottom {
             let span = std.num.max<f32>(0.001, hm.frac_hi - hm.frac_lo)
             let seg_p = std.num.clamp<f32>((hl_p - hm.frac_lo) / span, 0.0, 1.0)
             if seg_p > 0.005 {
                 let sweep = ui.Rect.new(hm.rect.x, hm.rect.y, hm.rect.w * seg_p, hm.rect.h)
-                let col = ui.Color {
-                    r: 1.0 - (1.0 - multiply_color.r) * ra
-                    g: 1.0 - (1.0 - multiply_color.g) * ra
-                    b: 1.0 - (1.0 - multiply_color.b) * ra
-                    a: 1.0
-                }
                 draw_signed_panel(mut stage, mut v, "$key-imghl-$i", place.rect(sweep), bloodshot.PanelSpec {
-                    radius: hm.radius * scale, fill: col
+                    radius: hm.radius * scale, fill: multiply_color
                 })
             }
         }

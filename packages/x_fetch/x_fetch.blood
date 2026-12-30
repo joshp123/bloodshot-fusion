@@ -46,6 +46,8 @@ pub struct Post {
     pub likes: str = ""
     pub bookmarks: str = ""
     pub community_note: str = ""
+    /// Legacy alias preserved if present in older saved post JSONs.
+    pub note: str = ""
     pub pictures: Vec<Picture> = []
     pub quoted: Vec<Post> = []
 }
@@ -526,6 +528,92 @@ pub fn refresh_post(posts_dir: str, url_or_id: str) -> str
     dst
 }
 
+priv fn infer_id_from_avatar(avatar: str) -> str {
+    let base = avatar.clone()
+    let parts = base.split("/")
+    for p in parts {
+        if !p.is_empty() { base = p.clone() }
+    }
+    let segs = base.split("-avatar.")
+    if segs.len() >= 2 && is_all_digits(segs[0]) {
+        return segs[0].clone()
+    }
+    ""
+}
+
+/// Apply badge and video-flag metadata onto an existing saved `Post` in place without modifying its
+/// text, community note, timestamps, or engagement counts.
+priv fn apply_badge_fields(mut post: Post, badge_file: str, info: GuestBadgeInfo) {
+    if !badge_file.is_empty() {
+        post.affiliate_badge = badge_file.clone()
+    }
+    if info.business { post.business = true }
+    if info.government { post.government = true }
+    for i in 0..post.pictures.len() {
+        if !post.pictures[i].is_video && post.pictures[i].file.contains("-vid-thumb.") {
+            post.pictures[i].is_video = true
+        }
+    }
+}
+
+priv fn enrich_post_tree(
+    mut post: Post,
+    posts_dir: str,
+    status_id: str,
+    guest_token: str,
+    fallback: GuestBadgeInfo,
+) needs { std.sys.Fs, std.sys.Process } {
+    let (main_info, quoted_info) = if !status_id.is_empty() && !guest_token.is_empty() {
+        fetch_x_guest_badges(status_id, guest_token)
+    } else {
+        (fallback.clone(), GuestBadgeInfo {})
+    }
+    let eff = if !main_info.badge_url.is_empty() || main_info.business || main_info.government {
+        main_info
+    } else {
+        fallback.clone()
+    }
+    let badge_id = if !status_id.is_empty() { status_id.clone() } else { infer_id_from_avatar(post.avatar) }
+    let badge_file = download_badge_file(posts_dir, badge_id, eff.badge_url)
+    apply_badge_fields(mut post, badge_file, eff)
+
+    let empty_fb = GuestBadgeInfo {}
+    for i in 0..post.quoted.len() {
+        let q = post.quoted[i].clone()
+        let qid = infer_id_from_avatar(q.avatar)
+        if i == 0 {
+            enrich_post_tree(mut q, posts_dir, qid, guest_token, quoted_info)
+        } else {
+            enrich_post_tree(mut q, posts_dir, qid, guest_token, empty_fb)
+        }
+        post.quoted[i] = move q
+    }
+}
+
+/// Add company/affiliate badges and verification types to an already-saved `<posts_dir>/<id>.json`
+/// in place WITHOUT modifying its text, community note, timestamps, or engagement counts.
+pub fn enrich_post_badges(posts_dir: str, url_or_id: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Error }
+{
+    let trimmed = url_or_id.trim()
+    let (dst, id) = if trimmed.ends_with(".json") {
+        (trimmed.clone(), extract_status_id(trimmed)?)
+    } else {
+        let sid = extract_status_id(trimmed)?
+        ("$posts_dir/$sid.json", sid)
+    }
+    let raw = try { std.sys.Fs.read_text(dst)? } catch {
+        _ => fail fail_msg("no saved tweet JSON at $dst")
+    }
+    let post = try { std.json.decode<Post>(raw)? } catch {
+        _ => fail fail_msg("invalid tweet JSON at $dst")
+    }
+    let guest_token = activate_x_guest_token()
+    enrich_post_tree(mut post, posts_dir, id, guest_token, GuestBadgeInfo {})
+    write_post_json(dst, post)?
+    dst
+}
+
 /// Ensure `<posts_dir>/<id>.json` (and its avatars/media + recursive quoted tweets) exists locally.
 /// Order:
 ///   1. Local cache hit (`<posts_dir>/<id>.json`)
@@ -586,6 +674,24 @@ test "x_fetch: normalizes U+2028/U+2029/CRLF and preserves video + affiliate_bad
     let dec = std.json.decode<Post>(enc)?
     assert dec.affiliate_badge == "1-badge.jpg"
     assert dec.pictures.len() == 1 && dec.pictures[0].is_video
+
+    let saved = Post {
+        name: "Example"
+        handle: "@example"
+        avatar: "42-avatar.jpg"
+        verified: true
+        text: "Frozen approved wording"
+        views: "1.2M"
+        community_note: "Frozen approved note"
+        pictures: [Picture { file: "42-vid-thumb.jpg", width: 1280.0, height: 720.0, is_video: false }]
+    }
+    apply_badge_fields(mut saved, "42-badge.jpg", GuestBadgeInfo { government: true })
+    assert saved.text == "Frozen approved wording"
+    assert saved.community_note == "Frozen approved note"
+    assert saved.views == "1.2M"
+    assert saved.affiliate_badge == "42-badge.jpg"
+    assert saved.government
+    assert saved.pictures[0].is_video
 }
 
 test "x_fetch: formats counts and RFC created_at timestamps cleanly" {
