@@ -11,6 +11,11 @@ pub enum GraphicRig {
     Note { ready: ReadyNote }
 }
 
+/// Predicate for combined downstream OpenFX hosts routing stock vs show graphic kinds.
+pub fn is_stock_graphic_kind(kind: str) -> bool {
+    kind == "picture" || kind == "chart" || kind == "passage" || kind == "speaker" || kind == "note"
+}
+
 impl bloodshot.Painter for GraphicRig {
     fn draw(rig: GraphicRig, _sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
         let root = v.style(ui.Style { bg: .None })

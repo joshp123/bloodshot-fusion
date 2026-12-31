@@ -146,6 +146,14 @@ priv fn perceptual_rgb_rgba(img: [u8], iw: i64, ih: i64, x: i64, y: i64) -> [f32
     ]
 }
 
+pub struct ArCheckOptions {
+    pub prep_path: str = ""
+    pub cue_frame: f32 = -1.0
+    pub cue_duration: f32 = -1.0
+    pub progress_override: f32 = -1.0
+    pub focus_match: f32 = 1.0
+}
+
 /// Composite one real 4K frame PNG with a Bloodshot `SignSpec` + `.bsoc` v2 occlusion cache
 /// and optional focus-softness matching, writing full-frame and optional cropped PNGs.
 pub fn check_ar_sign_frame(
@@ -158,7 +166,11 @@ pub fn check_ar_sign_frame(
     out_path: str,
     crop_out_path: str,
 ) -> ArCheckReport needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
-    check_ar_sign_frame_with_pair(spec_path, bsoc_path, frame_png, source_frame, progress_override, focus_match, out_path, crop_out_path, "")?
+    check_ar_sign_frame_opts(
+        spec_path, bsoc_path, frame_png, source_frame,
+        ArCheckOptions { progress_override, focus_match },
+        out_path, crop_out_path, "",
+    )?
 }
 
 /// Same exact Metal-parity compositor as `check_ar_sign_frame`, plus optional 1:1 side-by-side
@@ -174,6 +186,27 @@ pub fn check_ar_sign_frame_with_pair(
     crop_out_path: str,
     pair_out_path: str,
 ) -> ArCheckReport needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
+    check_ar_sign_frame_opts(
+        spec_path, bsoc_path, frame_png, source_frame,
+        ArCheckOptions { progress_override, focus_match },
+        out_path, crop_out_path, pair_out_path,
+    )?
+}
+
+/// Full Metal-parity 4K composite verifier accepting separated `SignTrackPrep` (`.prep.json`)
+/// and declarative `SignPlacement` (`cue_frame`, `cue_duration`) alongside pure visual `SignSpec`.
+pub fn check_ar_sign_frame_opts(
+    spec_path: str,
+    bsoc_path: str,
+    frame_png: str,
+    source_frame: i32,
+    opts: ArCheckOptions,
+    out_path: str,
+    crop_out_path: str,
+    pair_out_path: str,
+) -> ArCheckReport needs { std.sys.Fs, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
+    let progress_override = opts.progress_override
+    let focus_match = opts.focus_match
     let src_bytes = std.sys.Fs.read(frame_png) catch {
         _ => fail bloodshot.err(.Io, "cannot read frame PNG $frame_png")
     }
@@ -264,6 +297,9 @@ pub fn check_ar_sign_frame_with_pair(
         has_matte = true
     }
 
+    let (prep, legacy_shift_mode, legacy_clip_start) = load_track_prep_or_legacy(opts.prep_path, bsoc_path, spec_path)?
+    let place = resolve_sign_placement(spec_path, opts.cue_frame, opts.cue_duration, frame_start, frame_start + num_frames.to_i32() - 1)
+
     let sess = open_ar_sign_session(spec_path, 0u32, 0u32)?
     let ArSignSession {
         reader, canvas_spec, tl, sign_spec, fonts, images, layer_slots,
@@ -272,13 +308,13 @@ pub fn check_ar_sign_frame_with_pair(
 
     let prog = if progress_override >= 0.0 {
         std.f32.clamp(progress_override, 0.0, 1.0)
-    } else if sign_spec.cue_duration > 0.0 {
-        std.f32.clamp((source_frame.to_f32() - sign_spec.cue_frame) / sign_spec.cue_duration, 0.0, 1.0)
+    } else if place.cue_duration > 0.0 {
+        std.f32.clamp((source_frame.to_f32() - place.cue_frame) / place.cue_duration, 0.0, 1.0)
     } else {
-        if source_frame.to_f32() >= sign_spec.cue_frame { 1.0 } else { 0.0 }
+        if source_frame.to_f32() >= place.cue_frame { 1.0 } else { 0.0 }
     }
-    let rep_gain = eval_repair_gain(sign_spec.repair_gain_keys, source_frame.to_f32())
-    let has_rep_gain = !sign_spec.repair_gain_keys.is_empty() &&
+    let rep_gain = eval_repair_gain(prep.repair_gain_keys, source_frame.to_f32())
+    let has_rep_gain = !prep.repair_gain_keys.is_empty() &&
         (std.f32.abs(rep_gain[0] - 1.0) > 1.0e-4 || std.f32.abs(rep_gain[1] - 1.0) > 1.0e-4 || std.f32.abs(rep_gain[2] - 1.0) > 1.0e-4)
     // Match OpenFX Metal parity: settled frames use the 2-texture cached split (`ref + (gain - 1) * rep_contrib`),
     // while animated reveals (`progress < 0.999`) apply gain inside the single Bloodshot shader pass!
@@ -460,9 +496,10 @@ pub fn check_ar_sign_frame_with_pair(
         if blur_px < floor_px { blur_px = floor_px }
     }
 
-    let par_split = sign_spec.parallax.split_v
-    let sub_shift_u = if sign_spec.ref_w > 1.0 && !sign_spec.parallax.shift_x_keys.is_empty() {
-        eval_shift_x(sign_spec.parallax.shift_x_keys, source_frame.to_f32() - sign_spec.clip_start) / sign_spec.ref_w
+    let par_split = if prep.parallax_split_v > 0.001 { prep.parallax_split_v } else { sign_spec.parallax_split_v }
+    let shift_eval_x = if legacy_shift_mode { source_frame.to_f32() - legacy_clip_start } else { source_frame.to_f32() }
+    let sub_shift_u = if sign_spec.ref_w > 1.0 && !prep.parallax_shift_x_keys.is_empty() {
+        eval_shift_x(prep.parallax_shift_x_keys, shift_eval_x) / sign_spec.ref_w
     } else {
         0.0
     }

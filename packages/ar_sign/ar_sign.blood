@@ -3,8 +3,8 @@
 /// comes directly from a runtime `SignSpec` JSON with live Inspector overrides.
 namespace ar_sign
 
-/// Allocated inside v0.4's downstream show font-slot registry (`32..=63`), well clear of `walks` (`32..=41`).
-pub const SIGN_FONT_SLOT: u8 = 48u8
+/// Allocated inside stock font-slot registry (`16..=31`), leaving `32..=63` 100% free for downstream shows.
+pub const SIGN_FONT_SLOT: u8 = design.STOCK_FONT_SLOT_END
 
 pub struct ArSignOverrides {
     pub text: str = ""

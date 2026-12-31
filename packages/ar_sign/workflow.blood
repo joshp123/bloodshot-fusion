@@ -20,6 +20,7 @@ pub struct ArScoutReport {
 @derive(std.Json)
 pub struct ArInitReport {
     pub spec_path: str
+    pub prep_path: str
     pub rect_ref_path: str
     pub rect_ctx_path: str
     pub rect_drift_path: str
@@ -492,11 +493,13 @@ pub fn ar_init(
     }
     std.sys.Fs.write(repair_path, rep_png) catch { _ => fail bloodshot.err(.Io, "failed writing $repair_path") }
 
-    // Set sensible cue timing inside [first_valid..last_valid]
+    // Suggest sensible reveal placement timing inside [first_valid..last_valid] (returned in report,
+    // NEVER baked into pure visual SignSpec v2!), and write companion `<bsoc_stem>.prep.json`.
     let span_len = last_valid - first_valid
     let cue_dur = std.num.clamp<i32>(span_len / 5, 16, 28)
     let cue_f = first_valid + std.num.min<i32>(18, std.num.max<i32>(4, span_len / 8))
     let spec = SignSpec {
+        version: 2u32
         ref_w: ref_w.to_f32()
         ref_h: ref_h.to_f32()
         render_w
@@ -512,17 +515,33 @@ pub fn ar_init(
         ]
         repair_png: "${id}_repair.png"
         repair_alpha: 1.0
-        clip_start: first_valid.to_f32()
-        cue_frame: cue_f.to_f32()
-        cue_duration: cue_dur.to_f32()
     }
     let spec_path = "$out_dir/${id}.json"
     std.sys.Fs.write(spec_path, std.bytes.of_str(std.json.encode(spec))) catch {
         _ => fail bloodshot.err(.Io, "failed writing $spec_path")
     }
+    let prep_path = default_prep_path_for_bsoc(bsoc_path)
+    let base_prep = if !prep_path.is_empty() && (std.sys.Fs.exists(prep_path) ?? false) {
+        let existing_opt: Option<str> = try std.sys.Fs.read_text(prep_path)
+        let existing_raw = existing_opt ?? ""
+        (try std.json.decode<SignTrackPrep>(existing_raw)).ok() ?? SignTrackPrep {}
+    } else {
+        SignTrackPrep {}
+    }
+    let prep_out = SignTrackPrep {
+        source_frame_start: first_valid
+        source_frame_end: last_valid
+        ..base_prep
+    }
+    if !prep_path.is_empty() {
+        std.sys.Fs.write(prep_path, std.bytes.of_str(std.json.encode(prep_out))) catch {
+            _ => fail bloodshot.err(.Io, "failed writing $prep_path")
+        }
+    }
 
     ArInitReport {
         spec_path
+        prep_path
         rect_ref_path
         rect_ctx_path
         rect_drift_path
@@ -540,10 +559,13 @@ pub fn ar_init(
 pub struct ArCheckVideoArgs {
     pub spec_path: str
     pub bsoc_path: str
+    pub prep_path: str = ""
     pub video: str
     pub frames_arg: str = "auto"
     pub fps: f64 = 50.0
     pub focus_match: f32 = 1.0
+    pub cue_frame: f32 = -1.0
+    pub cue_duration: f32 = -1.0
     pub out_dir: str
 }
 
@@ -582,19 +604,24 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
 
     let first_valid = -1i32
     let last_valid = -1i32
+    for i in 0..num_frames.to_u64() {
+        let e = table_off + i * 64u64
+        if rd_u32_le(bsoc.view_of(), e) != 0u32 {
+            let f = frame_start + i.to_i32()
+            if first_valid < 0 { first_valid = f }
+            last_valid = f
+        }
+    }
+    if first_valid < 0 { fail bloodshot.err(.InvalidInput, "bsoc has zero valid frames") }
+    let place = resolve_sign_placement(spec_path, a.cue_frame, a.cue_duration, first_valid, last_valid)
     let peak_occl_any_f = -1i32
     let peak_occl_any_px = 0u64
     let peak_occl_vis_f = -1i32
     let peak_occl_vis_px = 0u64
-    let vis_min_f = spec.cue_frame.to_i32() + (spec.cue_duration * 0.25).to_i32()
+    let vis_min_f = place.cue_frame.to_i32() + (place.cue_duration * 0.25).to_i32()
     for i in 0..num_frames.to_u64() {
         let e = table_off + i * 64u64
-        let valid = rd_u32_le(bsoc.view_of(), e) != 0u32
         let f = frame_start + i.to_i32()
-        if valid {
-            if first_valid < 0 { first_valid = f }
-            last_valid = f
-        }
         // Rank peak occlusion by actual decoded occluded pixel count (W < 128), preferring visible artwork frames!
         let occ = count_bsoc_tile_fg_px(bsoc.view_of(), e)
         if occ > peak_occl_any_px {
@@ -607,7 +634,6 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
         }
     }
     let peak_occl_f = if peak_occl_vis_f >= 0 { peak_occl_vis_f } else { peak_occl_any_f }
-    if first_valid < 0 { fail bloodshot.err(.InvalidInput, "bsoc has zero valid frames") }
 
     // Shift-left preflight warnings (all 4 repair borders checked!)
     let warnings: Vec<str> = []
@@ -641,11 +667,11 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
             warnings.push("box_rect extends outside ref_w x ref_h (${spec.ref_w}x${spec.ref_h})")
         }
     }
-    if spec.cue_frame.to_i32() < first_valid || spec.cue_frame.to_i32() > last_valid {
-        warnings.push("cue_frame ${spec.cue_frame.to_i32()} outside valid bsoc span [$first_valid..$last_valid]")
+    if place.cue_frame.to_i32() < first_valid || place.cue_frame.to_i32() > last_valid {
+        warnings.push("cue_frame ${place.cue_frame.to_i32()} outside valid bsoc span [$first_valid..$last_valid]")
     }
-    if spec.cue_duration <= 0.0 {
-        warnings.push("cue_duration <= 0 (${spec.cue_duration}): instant step cut instead of reveal")
+    if place.cue_duration <= 0.0 {
+        warnings.push("cue_duration <= 0 (${place.cue_duration}): instant step cut instead of reveal")
     }
     // Check whether the sign is still well inside the 4K frame at last_valid (catches premature cache cutoffs!)
     let bsoc_w_f = rd_u32_le(bsoc.view_of(), 8).to_f64()
@@ -676,8 +702,8 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
     // Resolve target diagnostic frames (never silently drop peak_occl when occluded!)
     let targets: Vec<(str, i32)> = []
     if frames_arg.is_empty() || frames_arg == "auto" {
-        let rev_mid = std.num.clamp<i32>(spec.cue_frame.to_i32() + (spec.cue_duration * 0.5).to_i32(), first_valid, last_valid)
-        let settled = std.num.clamp<i32>(std.num.max<i32>((first_valid + last_valid) / 2, spec.cue_frame.to_i32() + spec.cue_duration.to_i32() + 6), first_valid, last_valid)
+        let rev_mid = std.num.clamp<i32>(place.cue_frame.to_i32() + (place.cue_duration * 0.5).to_i32(), first_valid, last_valid)
+        let settled = std.num.clamp<i32>(std.num.max<i32>((first_valid + last_valid) / 2, place.cue_frame.to_i32() + place.cue_duration.to_i32() + 6), first_valid, last_valid)
         targets.push(("start", first_valid))
         if rev_mid != first_valid { targets.push(("reveal_mid", rev_mid)) }
         if settled != first_valid && settled != rev_mid { targets.push(("settled", settled)) }
@@ -718,7 +744,17 @@ pub fn ar_check_video(a: ArCheckVideoArgs) -> ArBatchCheckReport needs {
         let out_full = "$out_dir/check_${role}_f${f}.png"
         let pair_png = "$out_dir/pair_${role}_f${f}.png"
         extract_frame_rgb24(video, fps, f, tmp_src)?
-        let rep = check_ar_sign_frame_with_pair(spec_path, bsoc_path, tmp_src, f, -1.0, focus_match, out_full, "", pair_png)?
+        let rep = check_ar_sign_frame_opts(
+            spec_path, bsoc_path, tmp_src, f,
+            ArCheckOptions {
+                prep_path: a.prep_path.clone()
+                cue_frame: place.cue_frame
+                cue_duration: place.cue_duration
+                progress_override: -1.0
+                focus_match
+            },
+            out_full, "", pair_png,
+        )?
         std.sys.Fs.remove(tmp_src) catch { _ => fail bloodshot.err(.Io, "failed removing temp $tmp_src") }
         items.push(ArCheckFrameItem {
             role: role.clone()
@@ -781,7 +817,8 @@ pub struct ArExposureKeyReport {
 @derive(std.Json)
 pub struct ArFitExposureReport {
     pub ref_frame: i32
-    pub wrote_spec: bool
+    pub prep_path: str
+    pub wrote_prep: bool
     pub keys: Vec<ArExposureKeyReport>
 }
 
@@ -873,6 +910,7 @@ priv fn sample_exposure_grid_frame(
 
 /// Fit source-frame linear RGB exposure gain keys (`repair_gain_keys`) from tracked, untouched pixels
 /// inside the sign quad (`repair_alpha < 8` and `W > 204`), validated against a 50/50 withheld split!
+/// Writes strictly to the tracking sidecar `<bsoc_stem>.prep.json` (or `prep_out_path`) without mutating `SignSpec`.
 pub fn ar_fit_exposure(
     spec_path: str,
     bsoc_path: str,
@@ -880,7 +918,8 @@ pub fn ar_fit_exposure(
     ref_frame_in: i32,
     num_samples: u32,
     fps: f64,
-    write_spec: bool,
+    write_prep: bool,
+    prep_out_path: str,
 ) -> ArFitExposureReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bloodshot.Error } {
     let spec = load_sign_spec(spec_path)?
     if spec.repair_png.is_empty() {
@@ -1065,16 +1104,33 @@ pub fn ar_fit_exposure(
         err => std.sys.Stdio.eprintln("bf ar fit-exposure cleanup warning: ${err.kind}")
     }
 
+    let target_prep = if !prep_out_path.trim().is_empty() {
+        prep_out_path.trim().clone()
+    } else {
+        default_prep_path_for_bsoc(bsoc_path)
+    }
     let wrote = false
-    if write_spec {
-        let raw_txt = std.sys.Fs.read_text(spec_path) catch { _ => fail bloodshot.err(.Io, "cannot re-read $spec_path") }
-        let raw_spec = std.json.decode<SignSpec>(raw_txt) catch { _ => fail bloodshot.err(.InvalidInput, "invalid JSON in $spec_path") }
-        let updated = SignSpec { repair_gain_keys: move out_keys, ..raw_spec }
-        std.sys.Fs.write(spec_path, std.bytes.of_str(std.json.encode(updated))) catch {
-            _ => fail bloodshot.err(.Io, "failed writing updated $spec_path")
+    if write_prep {
+        if target_prep.is_empty() {
+            fail bloodshot.err(.InvalidInput, "cannot derive .prep.json path for bsoc '$bsoc_path'")
+        }
+        let existing = if std.sys.Fs.exists(target_prep) ?? false {
+            let txt = std.sys.Fs.read_text(target_prep) catch { _ => fail bloodshot.err(.Io, "cannot read existing $target_prep") }
+            std.json.decode<SignTrackPrep>(txt) catch { _ => fail bloodshot.err(.InvalidInput, "invalid JSON in existing $target_prep") }
+        } else {
+            SignTrackPrep {}
+        }
+        let updated = SignTrackPrep {
+            source_frame_start: first_valid
+            source_frame_end: last_valid
+            repair_gain_keys: move out_keys
+            ..existing
+        }
+        std.sys.Fs.write(target_prep, std.bytes.of_str(std.json.encode(updated))) catch {
+            _ => fail bloodshot.err(.Io, "failed writing $target_prep")
         }
         wrote = true
     }
 
-    ArFitExposureReport { ref_frame: ref_f, wrote_spec: wrote, keys: reports }
+    ArFitExposureReport { ref_frame: ref_f, prep_path: target_prep, wrote_prep: wrote, keys: reports }
 }

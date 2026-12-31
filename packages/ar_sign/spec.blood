@@ -1,5 +1,11 @@
-/// Declarative runtime `SignSpec` JSON schema for composable, Bitter-Lesson AR shop signs.
-/// One compiled Bloodshot rig renders any sign from its private JSON spec (zero hardcoded shop presets).
+/// Orthogonal declarative schemas for composable, Bitter-Lesson AR shop signs:
+///   1. `SignSpec` (v2): pure visual graphic primitive (typography, materials, lighting, layers,
+///      normalized `0..1` reveal choreography, and optional `parallax_split_v`). Strictly zero
+///      timeline placement or per-shot tracking/exposure state.
+///   2. `SignTrackPrep` (`<bsoc_stem>.prep.json`): per-source-frame tracking & camera prep sidecar
+///      (`repair_gain_keys` and `parallax_shift_x_keys` keyed strictly on raw camera source frames).
+///   3. `SignPlacement`: episode/timeline placement inputs (`clip_start`, `cue_frame`, `cue_duration`,
+///      optional `text_override`) owned by the declarative film or Resolve Inspector.
 namespace ar_sign
 
 @derive(std.Json)
@@ -57,17 +63,12 @@ pub struct SignLayer {
     pub alpha: f32 = 1.0
 }
 
-@derive(std.Json)
-pub struct SignParallax {
-    /// Vertical UV split (`0..1`) below which horizontal parallax shift applies in GPU warp (`0` = off)
-    pub split_v: f32 = 0.0
-    /// Keyframe pairs `[clip_offset_frame, shift_x_ref_px]`
-    pub shift_x_keys: Vec<Vec<f32>> = []
-}
-
+/// Pure visual AR sign graphic primitive (v2).
+/// Contains ZERO timeline placement (`clip_start`, `cue_frame`, `cue_duration`) and ZERO
+/// per-shot camera/exposure state (`repair_gain_keys`, `parallax_shift_x_keys`).
 @derive(std.Json)
 pub struct SignSpec {
-    pub version: u32 = 1u32
+    pub version: u32 = 2u32
     /// Logical reference slab dimensions (matching track/repair coordinates)
     pub ref_w: f32 = 1024.0
     pub ref_h: f32 = 425.0
@@ -100,19 +101,55 @@ pub struct SignSpec {
     pub repair_png: str = ""
     pub repair_alpha: f32 = 1.0
     pub repair_fade_in: Vec<f32> = [0.0, 0.45]
-    /// Optional source-frame linear RGB exposure gain keys (`[[source_frame, r, g, b], ...]`)
-    /// applied strictly to the repair board contribution (independent of `cue_frame`/`cue_duration`).
-    pub repair_gain_keys: Vec<Vec<f32>> = []
+    /// Vertical UV split (`0..1`) below which sub-plaque horizontal parallax applies (`0` = off)
+    pub parallax_split_v: f32 = 0.0
     /// Material & lighting parameters
     pub material: SignMaterial = SignMaterial {}
     /// Ordered `Stage.image` layers (e.g. original sign cutout, bilingual plaque, delayed ornament)
     pub layers: Vec<SignLayer> = []
-    /// Optional sub-plaque horizontal parallax handled in the GPU warp kernel
-    pub parallax: SignParallax = SignParallax {}
-    /// Default source timing (overridable live in Resolve Inspector)
+}
+
+/// Camera-frame tracking & exposure sidecar stored alongside `.bsoc` (`<bsoc_stem>.prep.json`).
+/// All keyframe X coordinates are raw camera source frames on the original media clock.
+@derive(std.Json)
+pub struct SignTrackPrep {
+    pub version: u32 = 1u32
+    /// Valid camera source-frame span covered by the companion `.bsoc`
+    pub source_frame_start: i32 = 0
+    pub source_frame_end: i32 = -1
+    /// Source-frame linear RGB exposure gain keys (`[[source_frame, r, g, b], ...]`)
+    /// applied strictly to the repair board contribution.
+    pub repair_gain_keys: Vec<Vec<f32>> = []
+    /// Optional sub-plaque UV split override (`<= 0` inherits `SignSpec.parallax_split_v`)
+    pub parallax_split_v: f32 = 0.0
+    /// Sub-plaque horizontal parallax keys on the raw source-frame clock (`[[source_frame, shift_x_ref_px], ...]`)
+    pub parallax_shift_x_keys: Vec<Vec<f32>> = []
+}
+
+/// Episode / timeline placement inputs owned by the declarative film or Resolve Inspector.
+@derive(std.Json)
+pub struct SignPlacement {
     pub clip_start: f32 = 0.0
     pub cue_frame: f32 = 0.0
     pub cue_duration: f32 = 24.0
+    pub text_override: str = ""
+}
+
+/// Internal legacy v1 reader structures so older v1 JSON files stay readable without polluting `SignSpec`.
+@derive(std.Json)
+priv struct LegacySignParallax {
+    split_v: f32 = 0.0
+    shift_x_keys: Vec<Vec<f32>> = []
+}
+
+@derive(std.Json)
+priv struct LegacySignSpecMeta {
+    version: u32 = 1u32
+    repair_gain_keys: Vec<Vec<f32>> = []
+    parallax: LegacySignParallax = LegacySignParallax {}
+    clip_start: f32 = 0.0
+    cue_frame: f32 = -1.0
+    cue_duration: f32 = -1.0
 }
 
 pub fn vec3_or(v: Vec<f32>, def: [f32; 3]) -> [f32; 3] {
@@ -136,6 +173,16 @@ priv fn parent_dir_of(path: str) -> str {
     if last_slash <= 0 { "" } else { path[0..last_slash.to_u64()].clone() }
 }
 
+/// Derive the default sidecar path `<bsoc_stem>.prep.json` next to a `.bsoc` file.
+pub fn default_prep_path_for_bsoc(bsoc_path: str) -> str {
+    let clean = bsoc_path.trim()
+    if clean.is_empty() { return "" }
+    if clean.ends_with(".bsoc") {
+        return "${clean[0..(clean.len() - 5)]}.prep.json"
+    }
+    "${clean}.prep.json"
+}
+
 /// Resolve a relative asset path against `base_dir` (empty or absolute paths pass through unchanged).
 pub fn resolve_asset_path(base_dir: str, p: str) -> str {
     let clean = p.trim()
@@ -145,6 +192,7 @@ pub fn resolve_asset_path(base_dir: str, p: str) -> str {
 }
 
 /// Load a `SignSpec` JSON file from disk and resolve all relative asset paths against its directory.
+/// Transparently preserves `parallax.split_v` when reading legacy v1 files.
 pub fn load_sign_spec(spec_path: str) -> SignSpec needs { std.sys.Fs } fails { bloodshot.Error } {
     let trimmed = spec_path.trim()
     if trimmed.is_empty() {
@@ -155,6 +203,14 @@ pub fn load_sign_spec(spec_path: str) -> SignSpec needs { std.sys.Fs } fails { b
     }
     let s = std.json.decode<SignSpec>(raw) catch {
         _ => fail bloodshot.err(.InvalidInput, "ar_sign: invalid SignSpec JSON at '$trimmed'")
+    }
+    let split_v = s.parallax_split_v
+    if split_v <= 0.0 {
+        if (try std.json.decode<LegacySignSpecMeta>(raw)) is .Ok(lm) {
+            if lm.parallax.split_v > 0.0 {
+                split_v = lm.parallax.split_v
+            }
+        }
     }
     let base = parent_dir_of(trimmed)
     let resolved_layers: Vec<SignLayer> = []
@@ -168,9 +224,88 @@ pub fn load_sign_spec(spec_path: str) -> SignSpec needs { std.sys.Fs } fails { b
     SignSpec {
         font_file: resolve_asset_path(base, s.font_file)
         repair_png: resolve_asset_path(base, s.repair_png)
+        parallax_split_v: split_v
         layers: move resolved_layers
         ..s
     }
+}
+
+/// Load `SignTrackPrep` from an explicit `prep_path`, or auto-discover `<bsoc_stem>.prep.json`,
+/// falling back to legacy v1 tracking fields inside `spec_path` only if no sidecar exists.
+/// Returns `(prep, legacy_clip_offset_mode, legacy_clip_start)`.
+pub fn load_track_prep_or_legacy(
+    prep_path: str,
+    bsoc_path: str,
+    spec_path: str,
+) -> (SignTrackPrep, bool, f32) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let chosen = prep_path.trim()
+    if !chosen.is_empty() {
+        let raw = std.sys.Fs.read_text(chosen) catch {
+            _ => fail bloodshot.err(.Io, "ar_sign: cannot read SignTrackPrep at '$chosen'")
+        }
+        let prep = std.json.decode<SignTrackPrep>(raw) catch {
+            _ => fail bloodshot.err(.InvalidInput, "ar_sign: invalid SignTrackPrep JSON at '$chosen'")
+        }
+        return (move prep, false, 0.0)
+    }
+    let auto_p = default_prep_path_for_bsoc(bsoc_path)
+    if !auto_p.is_empty() && (std.sys.Fs.exists(auto_p) ?? false) {
+        let raw = std.sys.Fs.read_text(auto_p) catch {
+            _ => fail bloodshot.err(.Io, "ar_sign: cannot read auto SignTrackPrep at '$auto_p'")
+        }
+        let prep = std.json.decode<SignTrackPrep>(raw) catch {
+            _ => fail bloodshot.err(.InvalidInput, "ar_sign: invalid auto SignTrackPrep JSON at '$auto_p'")
+        }
+        return (move prep, false, 0.0)
+    }
+    // Legacy v1 fallback when no `.prep.json` sidecar exists alongside `.bsoc`.
+    if !spec_path.trim().is_empty() {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(spec_path.trim())
+        if raw_opt is .Some(raw) {
+            if (try std.json.decode<LegacySignSpecMeta>(raw)) is .Ok(lm) {
+                let prep = SignTrackPrep {
+                    repair_gain_keys: lm.repair_gain_keys
+                    parallax_split_v: lm.parallax.split_v
+                    parallax_shift_x_keys: lm.parallax.shift_x_keys
+                }
+                return (move prep, true, lm.clip_start)
+            }
+        }
+    }
+    (SignTrackPrep {}, false, 0.0)
+}
+
+/// Resolve reveal placement timing: explicit caller inputs (`>= 0`) win, falling back to legacy v1
+/// spec fields if present, or a sensible default reveal inside `[first_valid..last_valid]`.
+pub fn resolve_sign_placement(
+    spec_path: str,
+    cue_frame_in: f32,
+    cue_duration_in: f32,
+    first_valid: i32,
+    last_valid: i32,
+) -> SignPlacement needs { std.sys.Fs } {
+    let span_len = std.num.max<i32>(0, last_valid - first_valid)
+    let def_dur = std.num.clamp<i32>(span_len / 5, 16, 28).to_f32()
+    let def_cue = (first_valid + std.num.min<i32>(18, std.num.max<i32>(4, span_len / 8))).to_f32()
+
+    let leg_clip = first_valid.to_f32()
+    let leg_cue = -1.0f32
+    let leg_dur = -1.0f32
+    if !spec_path.trim().is_empty() {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(spec_path.trim())
+        if raw_opt is .Some(raw) {
+            if (try std.json.decode<LegacySignSpecMeta>(raw)) is .Ok(lm) {
+                if lm.version <= 1u32 {
+                    leg_clip = lm.clip_start
+                    leg_cue = lm.cue_frame
+                    leg_dur = lm.cue_duration
+                }
+            }
+        }
+    }
+    let cue_f = if cue_frame_in >= 0.0 { cue_frame_in } else if leg_cue >= 0.0 { leg_cue } else { def_cue }
+    let cue_d = if cue_duration_in >= 0.0 { cue_duration_in } else if leg_dur >= 0.0 { leg_dur } else { def_dur }
+    SignPlacement { clip_start: leg_clip, cue_frame: cue_f, cue_duration: cue_d }
 }
 
 pub fn smoothstep_range(t0: f32, t1: f32, x: f32) -> f32 {
@@ -204,22 +339,62 @@ pub fn eval_layer(l: SignLayer, progress: f32, ref_w: f32, ref_h: f32, canvas_w:
     (op, ui.Rect.new(rx, ry, rw, rh))
 }
 
-test "SignSpec JSON round-trip with reveal wipe and parallax" {
+test "SignSpec v2 is pure visual with zero timeline or tracking fields" {
     let s = SignSpec {
         text: "TEST SIGN"
         skew_x: 0.075
         crown_px: 14.0
         reveal_dir: [1.0, 0.0]
         reveal_soft: 0.30
-        parallax: SignParallax {
-            split_v: 0.685
-            shift_x_keys: [[0.0, -21.0], [170.0, 5.0], [289.0, 23.0]]
-        }
+        parallax_split_v: 0.685
     }
     let encoded = std.json.encode(s)
+    assert(!encoded.contains("clip_start"))
+    assert(!encoded.contains("cue_frame"))
+    assert(!encoded.contains("cue_duration"))
+    assert(!encoded.contains("repair_gain_keys"))
+    assert(!encoded.contains("shift_x_keys"))
     let decoded = (try std.json.decode<SignSpec>(encoded)).ok() ?? SignSpec {}
+    assert(decoded.version == 2u32)
     assert(decoded.text == "TEST SIGN")
     assert((decoded.skew_x - 0.075).abs() < 0.001)
     assert(decoded.reveal_dir.len() == 2 && (decoded.reveal_dir[0] - 1.0).abs() < 0.001)
-    assert((decoded.parallax.split_v - 0.685).abs() < 0.001)
+    assert((decoded.parallax_split_v - 0.685).abs() < 0.001)
+}
+
+test "SignTrackPrep round-trip and bsoc sidecar path" {
+    let p = SignTrackPrep {
+        source_frame_start: 12284
+        source_frame_end: 12680
+        repair_gain_keys: [[12284.0, 1.0, 1.0, 1.0], [12600.0, 0.85, 0.88, 0.92]]
+        parallax_split_v: 0.685
+        parallax_shift_x_keys: [[12284.0, -21.0], [12454.0, 5.0], [12573.0, 23.0]]
+    }
+    let enc = std.json.encode(p)
+    let dec = (try std.json.decode<SignTrackPrep>(enc)).ok() ?? SignTrackPrep {}
+    assert(dec.source_frame_start == 12284 && dec.source_frame_end == 12680)
+    assert(dec.repair_gain_keys.len() == 2 && dec.parallax_shift_x_keys.len() == 3)
+    assert(default_prep_path_for_bsoc("/tmp/foo/bar.bsoc") == "/tmp/foo/bar.prep.json")
+}
+
+test "AR sign font slot stays inside stock 16..=31 registry" {
+    assert(SIGN_FONT_SLOT >= design.STOCK_FONT_SLOT_START)
+    assert(SIGN_FONT_SLOT <= design.STOCK_FONT_SLOT_END)
+    assert(SIGN_FONT_SLOT != design.DISPLAY_FONT)
+    assert(SIGN_FONT_SLOT < design.SHOW_FONT_SLOT_START)
+}
+
+test "Legacy v1 SignSpec JSON decodes cleanly with parallax, gain keys, and timing" {
+    let v1_json = """
+{"version":1,"text":"OLD","parallax":{"split_v":0.685,"shift_x_keys":[[0.0,-21.0],[289.0,23.0]]},"repair_gain_keys":[[100.0,0.9,1.0,1.1]],"clip_start":12284.0,"cue_frame":12424.0,"cue_duration":28.0}
+"""
+    let s = (try std.json.decode<SignSpec>(v1_json)).ok() ?? SignSpec {}
+    assert(s.text == "OLD")
+    let lm = (try std.json.decode<LegacySignSpecMeta>(v1_json)).ok() ?? LegacySignSpecMeta {}
+    assert((lm.parallax.split_v - 0.685).abs() < 0.001)
+    assert(lm.parallax.shift_x_keys.len() == 2)
+    assert(lm.repair_gain_keys.len() == 1)
+    assert((lm.clip_start - 12284.0).abs() < 0.01)
+    assert((lm.cue_frame - 12424.0).abs() < 0.01)
+    assert((lm.cue_duration - 28.0).abs() < 0.01)
 }

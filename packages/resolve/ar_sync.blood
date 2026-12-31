@@ -10,6 +10,12 @@ pub struct ArSignItem {
     pub name: str
     pub spec_path: str
     pub bsoc_path: str
+    /// Optional explicit `<bsoc_stem>.prep.json` sidecar (blank = auto-discover beside `bsoc_path`)
+    pub prep_path: str = ""
+    /// Declarative placement timing on raw camera source-frame clock (`< 0` = inherit clip/default)
+    pub clip_start_f: i64 = -1
+    pub cue_frame: i64 = -1
+    pub cue_duration: i64 = -1
     /// Offset in frames from the clip's timeline start where the Cyan review marker lands
     pub cue_offset_f: i64 = 0
 }
@@ -150,7 +156,7 @@ assert(cur_tl and cur_tl:GetName() == $tname, "Active timeline mismatch after Se
         let signs_lua: Vec<str> = []
         for sg in cg.signs {
             signs_lua.push(
-                "{ id = ${lua_quote(sg.id)}, name = ${lua_quote(sg.name)}, spec = ${lua_quote(sg.spec_path)}, bsoc = ${lua_quote(sg.bsoc_path)}, cue = ${sg.cue_offset_f} }"
+                "{ id = ${lua_quote(sg.id)}, name = ${lua_quote(sg.name)}, spec = ${lua_quote(sg.spec_path)}, bsoc = ${lua_quote(sg.bsoc_path)}, prep = ${lua_quote(sg.prep_path)}, clip_start = ${sg.clip_start_f}, cue_frame = ${sg.cue_frame}, cue_dur = ${sg.cue_duration}, cue = ${sg.cue_offset_f} }"
             )
         }
         let sjoin = join_csv(signs_lua)
@@ -267,10 +273,14 @@ for _, cg in ipairs(plan_clips) do
       node:SetAttrs({ TOOLS_Name = "AR_" .. sg.id })
       node:SetInput("SpecPath", sg.spec)
       node:SetInput("BsocPath", sg.bsoc)
+      if sg.prep ~= "" then node:SetInput("TrackPrepPath", sg.prep) end
+      if sg.clip_start >= 0 then node:SetInput("ClipStart", sg.clip_start) end
+      if sg.cue_frame >= 0 then node:SetInput("CueFrame", sg.cue_frame) end
+      if sg.cue_dur >= 0 then node:SetInput("CueDuration", sg.cue_dur) end
       node:SetInput("ColorSpace", 0)
       node:SetInput("FocusMatch", 1.0)
       node.SourceOffset:SetExpression("-MediaIn1.GlobalIn")
-      node:SetData("BF_SYNC_AR", { id = sg.id, spec = sg.spec, bsoc = sg.bsoc })
+      node:SetData("BF_SYNC_AR", { id = sg.id, spec = sg.spec, bsoc = sg.bsoc, prep = sg.prep, clip_start = sg.clip_start, cue_frame = sg.cue_frame, cue_dur = sg.cue_dur })
       assert(node:ConnectInput("Source", prev_out), "ConnectInput Source failed on " .. sg.id)
       prev_out = node:FindMainOutput(1)
       placed_n = placed_n + 1
@@ -278,6 +288,10 @@ for _, cg in ipairs(plan_clips) do
       local meta = node:GetData("BF_SYNC_AR") or {}
       if meta.spec ~= sg.spec then node:SetInput("SpecPath", sg.spec); meta.spec = sg.spec end
       if meta.bsoc ~= sg.bsoc then node:SetInput("BsocPath", sg.bsoc); meta.bsoc = sg.bsoc end
+      if meta.prep ~= sg.prep then node:SetInput("TrackPrepPath", sg.prep); meta.prep = sg.prep end
+      if sg.clip_start >= 0 and meta.clip_start ~= sg.clip_start then node:SetInput("ClipStart", sg.clip_start); meta.clip_start = sg.clip_start end
+      if sg.cue_frame >= 0 and meta.cue_frame ~= sg.cue_frame then node:SetInput("CueFrame", sg.cue_frame); meta.cue_frame = sg.cue_frame end
+      if sg.cue_dur >= 0 and meta.cue_dur ~= sg.cue_dur then node:SetInput("CueDuration", sg.cue_dur); meta.cue_dur = sg.cue_dur end
       node:SetData("BF_SYNC_AR", meta)
       updated_n = updated_n + 1
     end

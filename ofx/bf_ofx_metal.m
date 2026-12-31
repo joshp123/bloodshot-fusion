@@ -526,19 +526,30 @@ static void bfLogPerf(const char *kind, double time, int w, int h, BOOL hit, dou
 @property (nonatomic, assign) int renderW;
 @property (nonatomic, assign) int renderH;
 @property (nonatomic, assign) float refW;
+@property (nonatomic, assign) BOOL hasLegacyTiming;
 @property (nonatomic, assign) double clipStart;
 @property (nonatomic, assign) double cueFrame;
 @property (nonatomic, assign) double cueDuration;
 @property (nonatomic, assign) float parallaxSplitV;
+@property (nonatomic, strong) NSArray<NSArray<NSNumber *> *> *legacyShiftKeys;
+@property (nonatomic, strong) NSArray<NSArray<NSNumber *> *> *legacyGainKeys;
+@end
+@implementation BFArSpecMeta
+@end
+
+@interface BFArPrepMeta : NSObject
+@property (nonatomic, assign) uint64_t mtime;
+@property (nonatomic, assign) float parallaxSplitV;
 @property (nonatomic, strong) NSArray<NSArray<NSNumber *> *> *shiftKeys;
 @property (nonatomic, strong) NSArray<NSArray<NSNumber *> *> *gainKeys;
 @end
-@implementation BFArSpecMeta
+@implementation BFArPrepMeta
 @end
 
 static pthread_mutex_t gAuxMu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSString *, BFBsocFile *> *gBsocCache = nil;
 static NSMutableDictionary<NSString *, BFArSpecMeta *> *gSpecMetaCache = nil;
+static NSMutableDictionary<NSString *, BFArPrepMeta *> *gPrepMetaCache = nil;
 
 static uint64_t bfFileMtimeKey(NSString *path) {
     if (!path.length) return 0;
@@ -568,18 +579,55 @@ static BFArSpecMeta *bfLoadSpecMeta(NSString *specPath) {
     m.renderW = [d[@"render_w"] intValue] ?: 1536;
     m.renderH = [d[@"render_h"] intValue] ?: 638;
     m.refW = [d[@"ref_w"] floatValue] ?: 1024.0f;
+    int ver = (d[@"version"] != nil) ? [d[@"version"] intValue] : 1;
+    m.hasLegacyTiming = (ver <= 1 || d[@"clip_start"] != nil || d[@"cue_frame"] != nil || d[@"cue_duration"] != nil);
     m.clipStart = [d[@"clip_start"] doubleValue];
-    m.cueFrame = [d[@"cue_frame"] doubleValue];
+    m.cueFrame = (d[@"cue_frame"] != nil) ? [d[@"cue_frame"] doubleValue] : 0.0;
     m.cueDuration = (d[@"cue_duration"] != nil) ? [d[@"cue_duration"] doubleValue] : 24.0;
     NSDictionary *par = [d[@"parallax"] isKindOfClass:[NSDictionary class]] ? d[@"parallax"] : nil;
-    m.parallaxSplitV = par ? [par[@"split_v"] floatValue] : 0.0f;
-    m.shiftKeys = (par && [par[@"shift_x_keys"] isKindOfClass:[NSArray class]]) ? par[@"shift_x_keys"] : nil;
-    m.gainKeys = [d[@"repair_gain_keys"] isKindOfClass:[NSArray class]] ? d[@"repair_gain_keys"] : nil;
+    float splitV = (d[@"parallax_split_v"] != nil) ? [d[@"parallax_split_v"] floatValue] : 0.0f;
+    if (splitV <= 0.0f && par) splitV = [par[@"split_v"] floatValue];
+    m.parallaxSplitV = splitV;
+    m.legacyShiftKeys = (par && [par[@"shift_x_keys"] isKindOfClass:[NSArray class]]) ? par[@"shift_x_keys"] : nil;
+    m.legacyGainKeys = [d[@"repair_gain_keys"] isKindOfClass:[NSArray class]] ? d[@"repair_gain_keys"] : nil;
     pthread_mutex_lock(&gAuxMu);
     if (gSpecMetaCache.count >= 32) [gSpecMetaCache removeAllObjects];
     gSpecMetaCache[specPath] = m;
     pthread_mutex_unlock(&gAuxMu);
     return m;
+}
+
+static NSString *bfDefaultPrepPathForBsoc(NSString *bsocPath) {
+    if (!bsocPath.length) return @"";
+    if ([bsocPath hasSuffix:@".bsoc"]) {
+        return [[bsocPath substringToIndex:bsocPath.length - 5] stringByAppendingString:@".prep.json"];
+    }
+    return [bsocPath stringByAppendingString:@".prep.json"];
+}
+
+static BFArPrepMeta *bfLoadPrepMeta(NSString *prepPath) {
+    if (!prepPath.length) return nil;
+    uint64_t mtime = bfFileMtimeKey(prepPath);
+    if (mtime == 0) return nil;
+    pthread_mutex_lock(&gAuxMu);
+    if (!gPrepMetaCache) gPrepMetaCache = [NSMutableDictionary new];
+    BFArPrepMeta *cached = gPrepMetaCache[prepPath];
+    if (cached && cached.mtime == mtime) { pthread_mutex_unlock(&gAuxMu); return cached; }
+    pthread_mutex_unlock(&gAuxMu);
+    NSData *data = [NSData dataWithContentsOfFile:prepPath];
+    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![obj isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *d = (NSDictionary *)obj;
+    BFArPrepMeta *p = [BFArPrepMeta new];
+    p.mtime = mtime;
+    p.parallaxSplitV = [d[@"parallax_split_v"] floatValue];
+    p.shiftKeys = [d[@"parallax_shift_x_keys"] isKindOfClass:[NSArray class]] ? d[@"parallax_shift_x_keys"] : nil;
+    p.gainKeys = [d[@"repair_gain_keys"] isKindOfClass:[NSArray class]] ? d[@"repair_gain_keys"] : nil;
+    pthread_mutex_lock(&gAuxMu);
+    if (gPrepMetaCache.count >= 32) [gPrepMetaCache removeAllObjects];
+    gPrepMetaCache[prepPath] = p;
+    pthread_mutex_unlock(&gAuxMu);
+    return p;
 }
 
 static float bfEvalShiftX(NSArray<NSArray<NSNumber *> *> *keys, double clipOffset) {
@@ -1113,8 +1161,8 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
         NSString *backdropParamName = pdef[@"backdrop_param"] ?: @"";
         NSString *displayFontParamName = pdef[@"display_font_param"] ?: @"DisplayFont";
 
-        NSString *postsDir = @"", *fontsDir = @"", *displayFont = @"", *assetOrUrl = @"", *backdropImg = @"", *bsocPath = @"";
-        double cueFrame = -1.0, cueDur = 0.0, clipStart = -1.0, srcOffset = 0.0, progOv = -1.0, occlStr = 1.0, focusMatch = 1.0;
+        NSString *postsDir = @"", *fontsDir = @"", *displayFont = @"", *assetOrUrl = @"", *backdropImg = @"", *bsocPath = @"", *trackPrepPath = @"";
+        double cueFrame = -1.0, cueDur = -1.0, clipStart = -1.0, srcOffset = 0.0, progOv = -1.0, occlStr = 1.0, focusMatch = 1.0;
         int colorSpace = 0, compositeOver = 0;
         NSMutableString *kv = [NSMutableString new];
 
@@ -1132,6 +1180,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 NSString *clean = bfSanitize(val);
                 if ([pname isEqualToString:@"FontsDir"]) fontsDir = clean;
                 if ([pname isEqualToString:@"BsocPath"]) bsocPath = clean;
+                if ([pname isEqualToString:@"TrackPrepPath"]) trackPrepPath = clean;
                 if (displayFontParamName.length && [pname isEqualToString:displayFontParamName]) displayFont = clean;
                 if (postsParamName.length && [pname isEqualToString:postsParamName]) postsDir = clean;
                 if (assetParamName.length && [pname isEqualToString:assetParamName]) assetOrUrl = clean;
@@ -1168,16 +1217,18 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
         }
 
         if ([pdef[@"pass_time"] boolValue]) {
-            double fps = 25.0;
+            double fps = 0.0;
             double frameRange[2] = {0.0, 0.0};
             OfxPropertySetHandle clipProps = NULL;
-            if (inst->srcClip && gEffectSuite->clipGetPropertySet(inst->srcClip, &clipProps) == kOfxStatOK && clipProps) {
-                gPropSuite->propGetDouble(clipProps, kOfxImageEffectPropFrameRate, 0, &fps);
-                gPropSuite->propGetDoubleN(clipProps, kOfxImageEffectPropFrameRange, 2, frameRange);
-            } else if (gEffectSuite->clipGetPropertySet(inst->dstClip, &clipProps) == kOfxStatOK && clipProps) {
+            if (srcImg && inst->srcClip && gEffectSuite->clipGetPropertySet(inst->srcClip, &clipProps) == kOfxStatOK && clipProps) {
                 gPropSuite->propGetDouble(clipProps, kOfxImageEffectPropFrameRate, 0, &fps);
                 gPropSuite->propGetDoubleN(clipProps, kOfxImageEffectPropFrameRange, 2, frameRange);
             }
+            if (fps <= 0.0 && gEffectSuite->clipGetPropertySet(inst->dstClip, &clipProps) == kOfxStatOK && clipProps) {
+                gPropSuite->propGetDouble(clipProps, kOfxImageEffectPropFrameRate, 0, &fps);
+                gPropSuite->propGetDoubleN(clipProps, kOfxImageEffectPropFrameRange, 2, frameRange);
+            }
+            if (fps <= 0.0) fps = 25.0;
             [kv appendFormat:@"host_time_f=%.6f\nhost_fps=%.6f\nhost_clip_start_f=%.6f\n", time, fps, frameRange[0]];
         }
 
@@ -1211,9 +1262,18 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 gEffectSuite->clipReleaseImage(dstImg);
                 return kOfxStatFailed;
             }
-            double cStart = (clipStart >= 0.0) ? clipStart : meta.clipStart;
-            double cFrame = (cueFrame >= 0.0) ? cueFrame : meta.cueFrame;
-            double cDur = (cueDur > 0.0) ? cueDur : meta.cueDuration;
+            NSString *resolvedPrepPath = trackPrepPath.length ? trackPrepPath : bfDefaultPrepPathForBsoc(bsocPath);
+            BFArPrepMeta *prep = bfLoadPrepMeta(resolvedPrepPath);
+            if (trackPrepPath.length && !prep) {
+                fprintf(stderr, "bf_ofx_metal: ar_sign fail-closed missing explicit TrackPrepPath='%s'\n", trackPrepPath.UTF8String);
+                fflush(stderr);
+                if (srcImg) gEffectSuite->clipReleaseImage(srcImg);
+                gEffectSuite->clipReleaseImage(dstImg);
+                return kOfxStatFailed;
+            }
+            double cStart = (clipStart >= 0.0) ? clipStart : (meta.hasLegacyTiming ? meta.clipStart : 0.0);
+            double cFrame = (cueFrame >= 0.0) ? cueFrame : (meta.hasLegacyTiming ? meta.cueFrame : (double)bsoc.frameStart);
+            double cDur = (cueDur >= 0.0) ? cueDur : meta.cueDuration;
             int32_t srcFrame = (int32_t)llround(cStart + time + srcOffset);
             double progress = (progOv >= 0.0) ? progOv : ((cDur > 0.0) ? ((double)srcFrame - cFrame) / cDur : (((double)srcFrame >= cFrame) ? 1.0 : 0.0));
             if (progress < 0.0) progress = 0.0; if (progress > 1.0) progress = 1.0;
@@ -1258,10 +1318,13 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
             int rw = (int)bfReadU16LE(ep + 44), rh = (int)bfReadU16LE(ep + 46);
             uint64_t dataOff = bfReadU64LE(ep + 48);
             uint32_t compBytes = bfReadU32LE(ep + 56);
+            NSArray<NSArray<NSNumber *> *> *activeGainKeys = prep ? prep.gainKeys : meta.legacyGainKeys;
+            NSArray<NSArray<NSNumber *> *> *activeShiftKeys = prep ? prep.shiftKeys : meta.legacyShiftKeys;
+            float activeSplitV = (prep && prep.parallaxSplitV > 0.001f) ? prep.parallaxSplitV : meta.parallaxSplitV;
             float repGain[3] = {1.0f, 1.0f, 1.0f};
-            bfEvalRepairGain(meta.gainKeys, (double)srcFrame, repGain);
-            BOOL wantGain = (meta.gainKeys.count > 0 && (fabsf(repGain[0] - 1.0f) > 1e-4f || fabsf(repGain[1] - 1.0f) > 1e-4f || fabsf(repGain[2] - 1.0f) > 1e-4f));
-            BOOL splitCached = (meta.gainKeys.count > 0 && progress >= 0.999);
+            bfEvalRepairGain(activeGainKeys, (double)srcFrame, repGain);
+            BOOL wantGain = (activeGainKeys.count > 0 && (fabsf(repGain[0] - 1.0f) > 1e-4f || fabsf(repGain[1] - 1.0f) > 1e-4f || fabsf(repGain[2] - 1.0f) > 1e-4f));
+            BOOL splitCached = (activeGainKeys.count > 0 && progress >= 0.999);
             [kv appendFormat:@"progress=%.3f\n", progress];
             if (wantGain && !splitCached) {
                 // During animated reveals, apply gain directly in the existing single Bloodshot render!
@@ -1326,7 +1389,8 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 [ft replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)hw, (NSUInteger)hh) mipmapLevel:0 withBytes:fRgba.bytes bytesPerRow:(NSUInteger)(hw * 4)];
                 wTex = wt; fTex = ft; hasMatte = 1;
             }
-            float subShiftU = (meta.refW > 1.0f) ? (bfEvalShiftX(meta.shiftKeys, (double)srcFrame - cStart) / meta.refW) : 0.0f;
+            double shiftEvalX = prep ? (double)srcFrame : ((double)srcFrame - cStart);
+            float subShiftU = (meta.refW > 1.0f) ? (bfEvalShiftX(activeShiftKeys, shiftEvalX) / meta.refW) : 0.0f;
             float scaleX = (bsoc.videoW > 0u && texW > 0) ? ((float)bsoc.videoW / (float)texW) : 1.0f;
             float scaleY = (bsoc.videoH > 0u && texH > 0) ? ((float)bsoc.videoH / (float)texH) : 1.0f;
             BFArUniforms auni = {
@@ -1336,7 +1400,7 @@ static OfxStatus bfRender(int idx, OfxImageEffectHandle effect, OfxPropertySetHa
                 .h00 = hInv[0], .h01 = hInv[1], .h02 = hInv[2], .h10 = hInv[3], .h11 = hInv[4], .h12 = hInv[5],
                 .h20 = hInv[6], .h21 = hInv[7], .h22 = hInv[8],
                 .rx = rx, .ry = ry, .rw = rw, .rh = rh, .hasMatte = hasMatte,
-                .occlStrength = (float)occlStr, .parallaxSplitV = meta.parallaxSplitV, .subShiftU = subShiftU, .focusMatch = (float)focusMatch,
+                .occlStrength = (float)occlStr, .parallaxSplitV = activeSplitV, .subShiftU = subShiftU, .focusMatch = (float)focusMatch,
                 .scaleX = scaleX, .scaleY = scaleY,
                 .gainR = repGain[0], .gainG = repGain[1], .gainB = repGain[2], .hasRepairContrib = hasRepContrib,
                 .hp00 = hPrev[0], .hp01 = hPrev[1], .hp02 = hPrev[2], .hp10 = hPrev[3], .hp11 = hPrev[4], .hp12 = hPrev[5], .hp20 = hPrev[6], .hp21 = hPrev[7], .hp22 = hPrev[8],

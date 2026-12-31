@@ -259,20 +259,26 @@ priv fn cmd_ar(args: Vec<str>) needs {
     } else if verb == "check" {
         let spec = arg_value(args, "--spec", "")
         let bsoc = arg_value(args, "--bsoc", "")
+        let prep = arg_value(args, "--prep", "")
         let video = arg_value(args, "--video", "")
         let out_dir = arg_value(args, "--out-dir", "")
         if spec.is_empty() || bsoc.is_empty() || video.is_empty() || out_dir.is_empty() {
-            fail bloodshot.err(.Cli, "usage: bf ar check --spec <sign.json> --bsoc <sign.bsoc> --video <mp4> [--frames auto|f1,f2,...] [--fps 50] [--focus-match 1.0] --out-dir <dir>")
+            fail bloodshot.err(.Cli, "usage: bf ar check --spec <sign.json> --bsoc <sign.bsoc> [--prep <sign.prep.json>] --video <mp4> [--cue-frame N] [--cue-duration N] [--frames auto|f1,f2,...] [--fps 50] [--focus-match 1.0] --out-dir <dir>")
         }
         let frames_arg = arg_value(args, "--frames", "auto")
         let focus_m = parse_f32_or(arg_value(args, "--focus-match", "1.0"), 1.0)
+        let cue_f = parse_f32_or(arg_value(args, "--cue-frame", "-1.0"), -1.0)
+        let cue_d = parse_f32_or(arg_value(args, "--cue-duration", "-1.0"), -1.0)
         let rep = ar_sign.ar_check_video(ar_sign.ArCheckVideoArgs {
             spec_path: spec
             bsoc_path: bsoc
+            prep_path: prep
             video
             frames_arg
             fps
             focus_match: focus_m
+            cue_frame: cue_f
+            cue_duration: cue_d
             out_dir
         })?
         say(std.json.encode(rep))
@@ -281,11 +287,12 @@ priv fn cmd_ar(args: Vec<str>) needs {
         let bsoc = arg_value(args, "--bsoc", "")
         let video = arg_value(args, "--video", "")
         if spec.is_empty() || bsoc.is_empty() || video.is_empty() {
-            fail bloodshot.err(.Cli, "usage: bf ar fit-exposure --spec <sign.json> --bsoc <sign.bsoc> --video <mp4> [--ref-frame N] [--samples 9] [--fps 50] [--write]")
+            fail bloodshot.err(.Cli, "usage: bf ar fit-exposure --spec <sign.json> --bsoc <sign.bsoc> --video <mp4> [--ref-frame N] [--samples 9] [--fps 50] [--write] [--prep-out <sign.prep.json>]")
         }
         let ref_f = parse_i64_or(arg_value(args, "--ref-frame", "-1"), -1).to_i32()
         let samples = parse_i64_or(arg_value(args, "--samples", "9"), 9).to_u32()
-        let rep = ar_sign.ar_fit_exposure(spec, bsoc, video, ref_f, samples, fps, has_flag(args, "--write"))?
+        let prep_out = arg_value(args, "--prep-out", "")
+        let rep = ar_sign.ar_fit_exposure(spec, bsoc, video, ref_f, samples, fps, has_flag(args, "--write"), prep_out)?
         say(std.json.encode(rep))
     } else {
         fail bloodshot.err(.Cli, "unknown bf ar verb '$verb' (expected scout, init, check, or fit-exposure)")
@@ -295,17 +302,30 @@ priv fn cmd_ar(args: Vec<str>) needs {
 priv fn cmd_ar_check(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost } fails { bloodshot.Error } {
     let spec_path = arg_value(args, "--spec", "")
     let bsoc_path = arg_value(args, "--bsoc", "")
+    let prep_path = arg_value(args, "--prep", "")
     let frame_png = arg_value(args, "--frame", "")
     let out_path = arg_value(args, "--out", "")
     let crop_out = arg_value(args, "--crop-out", "")
     let src_f_s = arg_value(args, "--source-frame", "")
     if spec_path.is_empty() || bsoc_path.is_empty() || frame_png.is_empty() || out_path.is_empty() || src_f_s.is_empty() {
-        fail bloodshot.err(.Cli, "usage: bf ar-check --spec <sign.json> --bsoc <sign.bsoc> --frame <src4k.png> --source-frame <N> --out <out.png> [--crop-out <crop.png>] [--progress P] [--focus-match 1.0]")
+        fail bloodshot.err(.Cli, "usage: bf ar-check --spec <sign.json> --bsoc <sign.bsoc> [--prep <sign.prep.json>] --frame <src4k.png> --source-frame <N> --out <out.png> [--crop-out <crop.png>] [--cue-frame N] [--cue-duration N] [--progress P] [--focus-match 1.0]")
     }
     let src_f = (try std.num.parse_i64(src_f_s)).ok() ?? fail bloodshot.err(.Cli, "invalid --source-frame '$src_f_s'")
     let prog_ov = parse_f32_or(arg_value(args, "--progress", "-1.0"), -1.0)
     let focus_m = parse_f32_or(arg_value(args, "--focus-match", "1.0"), 1.0)
-    let rep = ar_sign.check_ar_sign_frame(spec_path, bsoc_path, frame_png, src_f.to_i32(), prog_ov, focus_m, out_path, crop_out)?
+    let cue_f = parse_f32_or(arg_value(args, "--cue-frame", "-1.0"), -1.0)
+    let cue_d = parse_f32_or(arg_value(args, "--cue-duration", "-1.0"), -1.0)
+    let rep = ar_sign.check_ar_sign_frame_opts(
+        spec_path, bsoc_path, frame_png, src_f.to_i32(),
+        ar_sign.ArCheckOptions {
+            prep_path
+            cue_frame: cue_f
+            cue_duration: cue_d
+            progress_override: prog_ov
+            focus_match: focus_m
+        },
+        out_path, crop_out, "",
+    )?
     say(std.json.encode(rep))
 }
 

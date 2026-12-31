@@ -7,7 +7,7 @@ pub const FRAME_W: f32 = 1920.0
 pub const FRAME_H: f32 = 1080.0
 
 /// Central font-slot registry so stock primitives and channel extensions never collide:
-///   16..=31 reserved for stock `tweet` + `design` (16=CHIRP, 17=CHIRP_BOLD, 18=DISPLAY_FONT)
+///   16..=31 reserved for stock `tweet` + `design` + `ar_sign` (16=CHIRP, 17=CHIRP_BOLD, 18=DISPLAY_FONT, 31=SIGN_FONT_SLOT)
 ///   32..=63 available for downstream show extensions (custom operator/brand typefaces)
 pub const STOCK_FONT_SLOT_START: u8 = 16u8
 pub const DISPLAY_FONT: u8 = 18u8
