@@ -117,6 +117,10 @@ pub struct SignTrackPrep {
     /// Valid camera source-frame span covered by the companion `.bsoc`
     pub source_frame_start: i32 = 0
     pub source_frame_end: i32 = -1
+    /// Camera shutter angle in degrees (`0..=360`, default `180.0` = 180-deg cinema shutter).
+    /// Bright daylight auto-shutter footage (e.g. `1/3750s` at 24p = `2.3°`) uses a small angle so
+    /// directional pan blur matches the real sensor exposure instead of smearing crisp daylight plates.
+    pub shutter_angle_deg: f32 = 180.0
     /// Source-frame linear RGB exposure gain keys (`[[source_frame, r, g, b], ...]`)
     /// applied strictly to the repair board contribution.
     pub repair_gain_keys: Vec<Vec<f32>> = []
@@ -366,6 +370,7 @@ test "SignTrackPrep round-trip and bsoc sidecar path" {
     let p = SignTrackPrep {
         source_frame_start: 12284
         source_frame_end: 12680
+        shutter_angle_deg: 2.3
         repair_gain_keys: [[12284.0, 1.0, 1.0, 1.0], [12600.0, 0.85, 0.88, 0.92]]
         parallax_split_v: 0.685
         parallax_shift_x_keys: [[12284.0, -21.0], [12454.0, 5.0], [12573.0, 23.0]]
@@ -373,8 +378,15 @@ test "SignTrackPrep round-trip and bsoc sidecar path" {
     let enc = std.json.encode(p)
     let dec = (try std.json.decode<SignTrackPrep>(enc)).ok() ?? SignTrackPrep {}
     assert(dec.source_frame_start == 12284 && dec.source_frame_end == 12680)
+    assert((dec.shutter_angle_deg - 2.3).abs() < 0.01)
     assert(dec.repair_gain_keys.len() == 2 && dec.parallax_shift_x_keys.len() == 3)
     assert(default_prep_path_for_bsoc("/tmp/foo/bar.bsoc") == "/tmp/foo/bar.prep.json")
+    // Backward compatibility: older .prep.json omitting shutter_angle_deg defaults to 180.0.
+    let old_json = """
+{"version":1,"source_frame_start":10,"source_frame_end":20}
+"""
+    let old_prep = (try std.json.decode<SignTrackPrep>(old_json)).ok() ?? SignTrackPrep {}
+    assert((old_prep.shutter_angle_deg - 180.0).abs() < 0.01)
 }
 
 test "AR sign font slot stays inside stock 16..=31 registry" {

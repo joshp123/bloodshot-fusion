@@ -509,8 +509,10 @@ pub fn check_ar_sign_frame_opts(
     let rep_alpha_map: Vec<u8> = if need_pair { Vec.filled<u8>(iw.to_u64() * ih.to_u64(), 0u8) } else { [] }
     let sw = canvas_spec.width_px.to_u64()
     let sh = canvas_spec.height_px.to_u64()
-    let pad = if has_prev || has_next { 56i64 } else { 24i64 }
-    let uv_pad = if has_prev || has_next { 0.18f32 } else { 0.02f32 }
+    let shutter_frac = std.f32.clamp(prep.shutter_angle_deg, 0.0, 360.0) / 360.0
+    let want_shutter = (has_prev || has_next) && shutter_frac > 0.001
+    let pad = if want_shutter { 56i64 } else { 24i64 }
+    let uv_pad = if want_shutter { 0.18f32 } else { 0.02f32 }
     let bx0 = std.num.max<i64>(0, ((rx.to_f32() / scale_x) - pad.to_f32()).to_i64())
     let by0 = std.num.max<i64>(0, ((ry.to_f32() / scale_y) - pad.to_f32()).to_i64())
     let bx1 = std.num.min<i64>(iw, (((rx + rw).to_f32() / scale_x) + pad.to_f32()).to_i64())
@@ -532,11 +534,12 @@ pub fn check_ar_sign_frame_opts(
             let dvx = (h_inv[3] - h_inv[6] * sv) / pw
             let duy = (h_inv[1] - h_inv[7] * su) / pw
             let dvy = (h_inv[4] - h_inv[7] * sv) / pw
-            // Per-pixel 180-deg shutter half-exposure UV displacement (exact parity with Metal BFArCompositeKernel).
+            // Per-pixel shutter half-exposure UV displacement scaled by shutter_angle_deg / 360
+            // (exact parity with Metal BFArWarpOccludeKernel).
             let duv_u = 0.0f32
             let duv_v = 0.0f32
             let vel_px = 0.0f32
-            if has_prev || has_next {
+            if want_shutter {
                 let ok_p = false
                 let ok_n = false
                 let up = su; let vp = sv
@@ -560,25 +563,25 @@ pub fn check_ar_sign_frame_opts(
                     }
                 }
                 if ok_p && ok_n {
-                    duv_u = 0.125 * (un - up)
-                    duv_v = 0.125 * (vn - vp)
+                    duv_u = (0.25 * shutter_frac) * (un - up)
+                    duv_v = (0.25 * shutter_frac) * (vn - vp)
                 } else if ok_n {
-                    duv_u = 0.25 * (un - su)
-                    duv_v = 0.25 * (vn - sv)
+                    duv_u = (0.5 * shutter_frac) * (un - su)
+                    duv_v = (0.5 * shutter_frac) * (vn - sv)
                 } else if ok_p {
-                    duv_u = 0.25 * (su - up)
-                    duv_v = 0.25 * (sv - vp)
+                    duv_u = (0.5 * shutter_frac) * (su - up)
+                    duv_v = (0.5 * shutter_frac) * (sv - vp)
                 }
                 let det = dux * dvy - dvx * duy
                 if std.f32.abs(det) > 1.0e-12 {
                     let dx_s = (dvy * duv_u - duy * duv_v) / det
                     let dy_s = (-dvx * duv_u + dux * duv_v) / det
                     vel_px = std.f32.sqrt(dx_s * dx_s + dy_s * dy_s)
-                    if vel_px > 24.0 {
-                        let sc = 24.0 / vel_px
+                    if vel_px > 48.0 {
+                        let sc = 48.0 / vel_px
                         duv_u *= sc
                         duv_v *= sc
-                        vel_px = 24.0
+                        vel_px = 48.0
                     }
                 } else {
                     duv_u = 0.0; duv_v = 0.0
@@ -586,7 +589,7 @@ pub fn check_ar_sign_frame_opts(
             }
 
             let s = if vel_px > 0.75 {
-                let half_t = std.num.clamp<i32>(std.f32.ceil(vel_px * 1.25).to_i32(), 3i32, 18i32)
+                let half_t = std.num.clamp<i32>(std.f32.ceil(vel_px * 1.25).to_i32(), 3i32, 24i32)
                 let n_t = 2 * half_t + 1
                 let inv_h = 1.0 / half_t.to_f32()
                 let acc = [0.0f32; 4]
@@ -626,7 +629,7 @@ pub fn check_ar_sign_frame_opts(
             }
             if use_split_gain {
                 let rc_s = if vel_px > 0.75 {
-                    let half_t = std.num.clamp<i32>(std.f32.ceil(vel_px * 1.25).to_i32(), 3i32, 18i32)
+                    let half_t = std.num.clamp<i32>(std.f32.ceil(vel_px * 1.25).to_i32(), 3i32, 24i32)
                     let n_t = 2 * half_t + 1
                     let inv_h = 1.0 / half_t.to_f32()
                     let acc = [0.0f32; 4]

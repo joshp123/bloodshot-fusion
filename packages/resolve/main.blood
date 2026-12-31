@@ -217,6 +217,14 @@ priv fn cmd_ar_preview(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, ui.Win
     say("Rendered ${out_paths.len()} AR sign preview(s)")
 }
 
+priv fn resolve_ar_fps(fps_arg: str, vid: str) -> f64 needs { std.sys.Process } fails { bloodshot.Error } {
+    if fps_arg.is_empty() || fps_arg == "auto" {
+        ar_sign.probe_video_fps(vid)?
+    } else {
+        ar_sign.parse_fps_str(fps_arg) ?? fail bloodshot.err(.Cli, "invalid --fps '$fps_arg' (expected decimal or rational like 24000/1001)")
+    }
+}
+
 priv fn cmd_ar(args: Vec<str>) needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, ui.WindowHost, bloodshot.Host, bloodshot.TextHost
 } fails { bloodshot.Error } {
@@ -232,14 +240,15 @@ priv fn cmd_ar(args: Vec<str>) needs {
             return
         }
     }
-    let fps = std.num.parse_f64(arg_value(args, "--fps", "50")) ?? 50.0
+    let fps_arg = arg_value(args, "--fps", "auto")
     if verb == "scout" {
         let video = arg_value(args, "--video", "")
         let frame_s = arg_value(args, "--frame", "")
         let out_dir = arg_value(args, "--out-dir", "")
         if video.is_empty() || frame_s.is_empty() || out_dir.is_empty() {
-            fail bloodshot.err(.Cli, "usage: bf ar scout --video <mp4> --frame <N> [--box x0,y0,x1,y1] [--span 80] [--fps 50] --out-dir <dir>")
+            fail bloodshot.err(.Cli, "usage: bf ar scout --video <mp4> --frame <N> [--box x0,y0,x1,y1] [--span 80] [--fps auto|24000/1001|50] --out-dir <dir>")
         }
+        let fps = resolve_ar_fps(fps_arg, video)?
         let frame = (try std.num.parse_i64(frame_s)).ok() ?? fail bloodshot.err(.Cli, "invalid --frame '$frame_s'")
         let span = parse_i64_or(arg_value(args, "--span", "80"), 80).to_i32()
         let rep = ar_sign.ar_scout(video, frame.to_i32(), arg_value(args, "--box", ""), span, fps, out_dir)?
@@ -251,10 +260,12 @@ priv fn cmd_ar(args: Vec<str>) needs {
         let text = arg_value(args, "--text", "Sign")
         let out_dir = arg_value(args, "--out-dir", "")
         if video.is_empty() || bsoc.is_empty() || id.is_empty() || out_dir.is_empty() {
-            fail bloodshot.err(.Cli, "usage: bf ar init --video <mp4> --bsoc <sign.bsoc> --id <name> [--ref-frame N] [--text \"...\"] [--font <ttf>] [--fps 50] --out-dir <dir>")
+            fail bloodshot.err(.Cli, "usage: bf ar init --video <mp4> --bsoc <sign.bsoc> --id <name> [--ref-frame N] [--text \"...\"] [--font <ttf>] [--fps auto|24000/1001|50] [--shutter-angle 180] --out-dir <dir>")
         }
+        let fps = resolve_ar_fps(fps_arg, video)?
         let ref_f = parse_i64_or(arg_value(args, "--ref-frame", "-1"), -1).to_i32()
-        let rep = ar_sign.ar_init(video, bsoc, ref_f, id, text, arg_value(args, "--font", ""), fps, out_dir)?
+        let shutter_deg = parse_f32_or(arg_value(args, "--shutter-angle", "180.0"), 180.0)
+        let rep = ar_sign.ar_init(video, bsoc, ref_f, id, text, arg_value(args, "--font", ""), fps, shutter_deg, out_dir)?
         say(std.json.encode(rep))
     } else if verb == "check" {
         let spec = arg_value(args, "--spec", "")
@@ -263,8 +274,9 @@ priv fn cmd_ar(args: Vec<str>) needs {
         let video = arg_value(args, "--video", "")
         let out_dir = arg_value(args, "--out-dir", "")
         if spec.is_empty() || bsoc.is_empty() || video.is_empty() || out_dir.is_empty() {
-            fail bloodshot.err(.Cli, "usage: bf ar check --spec <sign.json> --bsoc <sign.bsoc> [--prep <sign.prep.json>] --video <mp4> [--cue-frame N] [--cue-duration N] [--frames auto|f1,f2,...] [--fps 50] [--focus-match 1.0] --out-dir <dir>")
+            fail bloodshot.err(.Cli, "usage: bf ar check --spec <sign.json> --bsoc <sign.bsoc> [--prep <sign.prep.json>] --video <mp4> [--cue-frame N] [--cue-duration N] [--frames auto|f1,f2,...] [--fps auto|24000/1001|50] [--focus-match 1.0] --out-dir <dir>")
         }
+        let fps = resolve_ar_fps(fps_arg, video)?
         let frames_arg = arg_value(args, "--frames", "auto")
         let focus_m = parse_f32_or(arg_value(args, "--focus-match", "1.0"), 1.0)
         let cue_f = parse_f32_or(arg_value(args, "--cue-frame", "-1.0"), -1.0)
@@ -287,8 +299,9 @@ priv fn cmd_ar(args: Vec<str>) needs {
         let bsoc = arg_value(args, "--bsoc", "")
         let video = arg_value(args, "--video", "")
         if spec.is_empty() || bsoc.is_empty() || video.is_empty() {
-            fail bloodshot.err(.Cli, "usage: bf ar fit-exposure --spec <sign.json> --bsoc <sign.bsoc> --video <mp4> [--ref-frame N] [--samples 9] [--fps 50] [--write] [--prep-out <sign.prep.json>]")
+            fail bloodshot.err(.Cli, "usage: bf ar fit-exposure --spec <sign.json> --bsoc <sign.bsoc> --video <mp4> [--ref-frame N] [--samples 9] [--fps auto|24000/1001|50] [--write] [--prep-out <sign.prep.json>]")
         }
+        let fps = resolve_ar_fps(fps_arg, video)?
         let ref_f = parse_i64_or(arg_value(args, "--ref-frame", "-1"), -1).to_i32()
         let samples = parse_i64_or(arg_value(args, "--samples", "9"), 9).to_u32()
         let prep_out = arg_value(args, "--prep-out", "")
